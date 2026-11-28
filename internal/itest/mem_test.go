@@ -215,3 +215,76 @@ func TestMemUsage(t *testing.T) {
 		t.Fatalf("the day of the user: %+v", today)
 	}
 }
+
+// FTR.NAB.MEM-0002 R1-R4: the exact duplicate across notes, the third direction, the closing across threads and the
+// separate block of the digest.
+func TestMEM2Commitments(t *testing.T) {
+	ctx := context.Background()
+	s := commStore(t)
+	u := newUser(t, "mem2@x.org")
+	ivanov := comm.PersonIn{Email: "ivanov@x.org", Name: "Иванов"}
+	petrova := comm.PersonIn{Email: "petrova@x.org", Name: "Петрова"}
+	saveNote(t, s, u, "t1", "Смета", "Иванов пришлёт смету.", []comm.PersonIn{ivanov}, nil,
+		comm.Message{ID: "a1", SentAt: at(12, 9)})
+	saveNote(t, s, u, "t2", "Смета снова", "Напомнили про смету.", []comm.PersonIn{ivanov, petrova}, nil,
+		comm.Message{ID: "b1", SentAt: at(13, 9)})
+	save := func(thread, text, direction, person, basis string, sameAs *uuid.UUID) uuid.UUID {
+		t.Helper()
+		id, err := s.SaveCommitment(ctx, u, comm.SaveCommitment{ItemID: commItem, Source: "gmail", ThreadKey: thread, Text: text,
+			Direction: direction, PersonEmail: person, BasisMessageID: basis, SameAs: sameAs})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	first := save("t1", "Иванов пришлёт смету до пятницы", comm.Theirs, "ivanov@x.org", "a1", nil)
+	// the same words in another note, a different case and punctuation: one open commitment
+	if again := save("t2", "иванов пришлёт смету, до пятницы!", comm.Theirs, "ivanov@x.org", "b1", nil); again != first {
+		t.Fatalf("a duplicate was created: %s != %s", again, first)
+	}
+	// the same words with another person: two promises
+	if other := save("t2", "Иванов пришлёт смету до пятницы", comm.Theirs, "petrova@x.org", "b1", nil); other == first {
+		t.Fatal("promises of different people are merged")
+	}
+	// without a person the duplicate is not merged
+	n1 := save("t1", "пришлю отчёт", comm.Mine, "", "a1", nil)
+	n2 := save("t2", "пришлю отчёт", comm.Mine, "", "b1", nil)
+	if n1 == n2 {
+		t.Fatal("a promise without a person was merged")
+	}
+	// FTR.NAB.MEM-0002 R3, R4: the third direction
+	sub := save("t2", "Мария согласует смету", comm.Subordinate, "petrova@x.org", "b1", nil)
+	open, err := s.Commitments(ctx, u, comm.CommitmentFilter{State: comm.Open, Direction: comm.Subordinate}, 10)
+	if err != nil || len(open) != 1 || open[0].ID != sub {
+		t.Fatalf("subordinate: %+v %v", open, err)
+	}
+	// R2: any open commitment is closed by a message of another thread
+	done := comm.Done
+	if _, err := s.UpdateCommitment(ctx, u, first, comm.CommitmentPatch{State: &done, CloseBasisMessageID: "b1"}, comm.ByCollector); err != nil {
+		t.Fatal(err)
+	}
+	open, _ = s.Commitments(ctx, u, comm.CommitmentFilter{State: comm.Open}, 50)
+	for _, c := range open {
+		if c.ID == first {
+			t.Fatal("a closed commitment is open again")
+		}
+	}
+	// R6: the digest has a separate block of subordinates; a day overdue
+	yesterday := comm.Date{Time: time.Now().AddDate(0, 0, -1)}
+	if _, err := s.UpdateCommitment(ctx, u, sub, comm.CommitmentPatch{SetDue: true, Due: &yesterday}, comm.ByUser); err != nil {
+		t.Fatal(err)
+	}
+	items, err := s.Digest(ctx, u, "day", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, it := range items {
+		if it.ID == sub && it.Group == comm.GroupSubordinate {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("no subordinate block: %+v", items)
+	}
+}

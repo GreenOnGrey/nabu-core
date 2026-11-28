@@ -16,10 +16,11 @@ import (
 
 // Levels counts records by level.
 type Levels struct {
-	Day    int `json:"day"`
-	Week   int `json:"week"`
-	Month  int `json:"month"`
-	Thread int `json:"thread"`
+	Day     int `json:"day"`
+	Week    int `json:"week"`
+	Month   int `json:"month"`
+	Thread  int `json:"thread"`
+	Meeting int `json:"meeting"`
 }
 
 func (l *Levels) add(level string, n int) {
@@ -32,6 +33,8 @@ func (l *Levels) add(level string, n int) {
 		l.Month += n
 	case LevelThread:
 		l.Thread += n
+	case LevelMeeting:
+		l.Meeting += n
 	}
 }
 
@@ -50,6 +53,23 @@ type UsageRow struct {
 	LastCompactAt   *time.Time   `json:"lastCompactAt"`
 	CompactBroken   bool         `json:"compactBroken"`
 	OpenCommitments int          `json:"openCommitments"`
+	// Meetings and MeetingMinutes are the recordings of meetings of the user in the month (FTR.NAB.MEM-0003 R8).
+	Meetings       int `json:"meetings"`
+	MeetingMinutes int `json:"meetingMinutes"`
+}
+
+// UsageMeetings is the block «Meetings» of the usage (FTR.NAB.MEM-0003 R8): numbers only.
+type UsageMeetings struct {
+	Count   int     `json:"count"`
+	Minutes int     `json:"minutes"`
+	CostUSD float64 `json:"costUsd"`
+	Failed  int     `json:"failed"`
+}
+
+// MeetingChartDay is a day of the chart «Compacted voice recordings»: the recordings of meetings and their minutes.
+type MeetingChartDay struct {
+	Records int `json:"records"`
+	Minutes int `json:"minutes"`
 }
 
 // LastCollect is the outcome of the last tick of the collection.
@@ -118,6 +138,20 @@ func (s *Service) Usage(ctx context.Context, first time.Time, brokenOnly bool) (
 	out["enabledUsers"], out["activeUsers"], out["notes"], out["costUsd"] = enabled, active, notes, cost
 	out["cost"] = map[string]float64{"collect": cost - compactCost, "compact": compactCost}
 	out["compaction"] = compaction
+
+	// FTR.NAB.MEM-0003 R8: the recordings of meetings of the month — count, minutes, cost and failures, no text
+	var meetings UsageMeetings
+	if err := s.Pool.QueryRow(ctx, `SELECT count(*) FILTER (WHERE status = 'ready'),
+			COALESCE(sum(duration_seconds) FILTER (WHERE status = 'ready'), 0) / 60,
+			COALESCE(sum(cost_usd), 0)::float8, count(*) FILTER (WHERE status = 'failed')
+		FROM comm_meetings WHERE meeting_at >= $1 AND meeting_at < $2`, first, next).
+		Scan(&meetings.Count, &meetings.Minutes, &meetings.CostUSD, &meetings.Failed); err != nil {
+		return nil, err
+	}
+	out["meetings"] = meetings
+	if c, ok := out["cost"].(map[string]float64); ok {
+		c["meetings"] = meetings.CostUSD
+	}
 
 	// the records by level and the commitments: the last snapshot of the month (the current one — the latest)
 	levels := Levels{}
@@ -274,17 +308,40 @@ func (s *Service) usageRows(ctx context.Context, first, next time.Time, limit fl
 			x.Levels.add(level, n)
 		}
 	}
-	return items, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	// FTR.NAB.MEM-0003 R8: the meetings of every user in the month
+	mrows, err := s.Pool.Query(ctx, `SELECT user_id, count(*) FILTER (WHERE status = 'ready'),
+			COALESCE(sum(duration_seconds) FILTER (WHERE status = 'ready'), 0) / 60
+		FROM comm_meetings WHERE user_id = ANY($1) AND meeting_at >= $2 AND meeting_at < $3 GROUP BY user_id`, ids, first, next)
+	if err != nil {
+		return nil, err
+	}
+	defer mrows.Close()
+	for mrows.Next() {
+		var uid uuid.UUID
+		var n, minutes int
+		if err := mrows.Scan(&uid, &n, &minutes); err != nil {
+			return nil, err
+		}
+		if i, ok := by[uid]; ok {
+			items[i].Meetings, items[i].MeetingMinutes = n, minutes
+		}
+	}
+	return items, mrows.Err()
 }
 
 // UsageDay is a day of the charts of the usage.
 type UsageDay struct {
-	Day         string  `json:"day"`
-	CostCollect float64 `json:"costCollect"`
-	CostCompact float64 `json:"costCompact"`
-	Messages    int     `json:"messages"`
-	Created     int     `json:"created"`
-	Levels      Levels  `json:"levels"`
+	Day         string          `json:"day"`
+	CostCollect float64         `json:"costCollect"`
+	CostCompact float64         `json:"costCompact"`
+	Messages    int             `json:"messages"`
+	Created     int             `json:"created"`
+	Levels      Levels          `json:"levels"`
+	Meetings    MeetingChartDay `json:"meetings"`
 }
 
 // UsageDaily gives every day of a month for the charts (FTR.NAB.MEM-0001 R26): of the instance, or of one user.
@@ -349,5 +406,26 @@ func (s *Service) UsageDaily(ctx context.Context, first time.Time, user *uuid.UU
 		}
 		at(d).Levels.add(level, n)
 	}
-	return days, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	// FTR.NAB.MEM-0003 R8: the separate chart «Compacted voice recordings» — the recordings of meetings by day and
+	// their minutes; it does not mix with the levels of the records.
+	mrows, err := s.Pool.Query(ctx, `SELECT (meeting_at AT TIME ZONE 'UTC')::date, count(*) FILTER (WHERE status = 'ready'),
+			COALESCE(sum(duration_seconds) FILTER (WHERE status = 'ready'), 0) / 60
+		FROM comm_meetings WHERE meeting_at >= $1 AND meeting_at < $2 AND ($3::uuid IS NULL OR user_id = $3) GROUP BY 1`, first, next, user)
+	if err != nil {
+		return nil, err
+	}
+	defer mrows.Close()
+	for mrows.Next() {
+		var d time.Time
+		var n, minutes int
+		if err := mrows.Scan(&d, &n, &minutes); err != nil {
+			return nil, err
+		}
+		at(d).Meetings = MeetingChartDay{Records: n, Minutes: minutes}
+	}
+	return days, mrows.Err()
 }

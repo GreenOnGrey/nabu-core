@@ -3,7 +3,10 @@ package comm
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -14,6 +17,10 @@ import (
 )
 
 // SourceState is a source of communications as the user sees it (tech §3.1).
+// SourceMeeting is the source of a record of a meeting (FTR.NAB.MEM-0003 R4): not a catalog item but a record the
+// user uploaded; the table filters it as a source.
+const SourceMeeting = "meeting"
+
 type SourceState struct {
 	ItemID    uuid.UUID `json:"itemId"`
 	Source    string    `json:"source"`
@@ -49,6 +56,10 @@ type API struct {
 	Semantic func(ctx context.Context) bool
 	// OnDeleteAll switches the memory tasks of the user off (R24).
 	OnDeleteAll func(ctx context.Context, uid uuid.UUID)
+	// Subordinates reports the block of the collection settings (FTR.NAB.MEM-0002 R3): off or on and how many.
+	Subordinates func(ctx context.Context, uid uuid.UUID) (enabled bool, count int, err error)
+	// Meetings reports whether the recordings of meetings are available and how many are in the queue.
+	Meetings func(ctx context.Context, uid uuid.UUID) (enabled bool, active, queued int, err error)
 	// Graph are MEMORY_GRAPH_MAX_NODES, MEMORY_GRAPH_NODE_EDGES and MEMORY_GRAPH_MAX_EDGES.
 	Graph GraphLimits
 	// CallSource calls a tool of a source with the personal access of the
@@ -155,8 +166,10 @@ func (a *API) Routes(r chi.Router) {
 			return err
 		}
 		out := map[string]any{"allowed": st.Enabled, "available": st.Enabled, "retentionMonths": st.RetentionMonths, "retentionDays": st.RetentionDays, "semantic": false,
-			"compact": map[string]any{"lastAt": nil},
-			"sources": []SourceState{}, "collect": CollectState{Status: "off"}, "consentAt": nil, "counts": map[string]int{"notes": 0, "openCommitments": 0}}
+			"compact":      map[string]any{"lastAt": nil},
+			"subordinates": map[string]any{"enabled": false, "count": 0},
+			"meetings":     map[string]any{"enabled": false, "active": 0, "queued": 0},
+			"sources":      []SourceState{}, "collect": CollectState{Status: "off"}, "consentAt": nil, "counts": map[string]int{"notes": 0, "openCommitments": 0}}
 		us, err := a.Store.State(ctx, p.UserID)
 		if err != nil {
 			return err
@@ -196,6 +209,23 @@ func (a *API) Routes(r chi.Router) {
 				return err
 			}
 			out["collect"] = c
+		}
+		if a.Subordinates != nil {
+			enabled, n, err := a.Subordinates(ctx, p.UserID)
+			if err != nil {
+				return err
+			}
+			out["subordinates"] = map[string]any{"enabled": enabled, "count": n}
+		}
+		if a.Meetings != nil {
+			enabled, active, queued, err := a.Meetings(ctx, p.UserID)
+			if err != nil {
+				return err
+			}
+			out["meetings"] = map[string]any{"enabled": enabled, "active": active, "queued": queued}
+			if enabled {
+				out["sources"] = append(out["sources"].([]SourceState), SourceState{Source: SourceMeeting, Title: "Meetings", Connected: true, Enabled: true})
+			}
 		}
 		httpx.JSON(w, 200, out)
 		return nil
@@ -364,7 +394,8 @@ func (a *API) Routes(r chi.Router) {
 			if err != nil {
 				return err
 			}
-			l, err := a.Store.Tags(r.Context(), uid, kind, r.URL.Query().Get("q"), limit, id)
+			hasEmail := r.URL.Query().Get("hasEmail") == "true"
+			l, err := a.Store.TagsFiltered(r.Context(), uid, kind, r.URL.Query().Get("q"), limit, id, hasEmail)
 			if err != nil {
 				return err
 			}
@@ -373,6 +404,22 @@ func (a *API) Routes(r chi.Router) {
 		})
 	}
 	r.Get("/comm/people", tags(KindPerson))
+	r.Post("/comm/people", a.user(func(w http.ResponseWriter, r *http.Request, uid uuid.UUID) error {
+		// FTR.NAB.MEM-0003 R6: a person of a meeting commitment may be known only by a name
+		var in struct {
+			Name  string `json:"name"`
+			Email string `json:"email"`
+		}
+		if err := httpx.Decode(r, &in); err != nil {
+			return err
+		}
+		t, err := a.Store.CreatePerson(r.Context(), uid, in.Name, in.Email)
+		if err != nil {
+			return err
+		}
+		httpx.JSON(w, 201, t)
+		return nil
+	}))
 	r.Get("/comm/topics", tags(KindTopic))
 	r.Patch("/comm/topics/{id}", a.user(func(w http.ResponseWriter, r *http.Request, uid uuid.UUID) error {
 		id, err := httpx.ParamUUID(r, "id")
@@ -417,6 +464,140 @@ func (a *API) Routes(r chi.Router) {
 			return err
 		}
 		httpx.NoContent(w)
+		return nil
+	}))
+
+	// FTR.NAB.MEM-0003: the recordings of meetings.
+	r.Post("/comm/meetings", a.user(func(w http.ResponseWriter, r *http.Request, uid uuid.UUID) error {
+		if !a.Store.MeetingsAvailable() {
+			return apperr.Unprocessable(ErrMeetingNoModel, "the recordings of meetings are not configured")
+		}
+		if r.ContentLength > a.Store.MeetingCfg.MaxBytes+1<<20 {
+			return apperr.TooLarge(ErrMeetingTooLarge, "the recording is too large").With("maxBytes", a.Store.MeetingCfg.MaxBytes)
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, a.Store.MeetingCfg.MaxBytes+1<<20)
+		if err := r.ParseMultipartForm(32 << 20); err != nil {
+			return apperr.BadRequest("invalid_multipart", "send the recording as multipart form field file")
+		}
+		file, head, err := r.FormFile("file")
+		if err != nil {
+			return apperr.BadRequest("invalid_file", "the field file is required")
+		}
+		defer file.Close()
+		in := UploadMeeting{File: file, Filename: head.Filename, Size: head.Size, Title: r.FormValue("title"), Language: r.FormValue("language")}
+		if v := strings.TrimSpace(r.FormValue("meetingAt")); v != "" {
+			at, err := time.Parse(time.RFC3339, v)
+			if err != nil {
+				return apperr.BadRequest("invalid_meeting_at", "meetingAt is RFC3339")
+			}
+			in.MeetingAt = &at
+		}
+		m, err := a.Store.UploadMeeting(r.Context(), uid, in)
+		if err != nil {
+			return err
+		}
+		httpx.JSON(w, 202, map[string]any{"meeting": m})
+		return nil
+	}))
+	r.Get("/comm/meetings", a.user(func(w http.ResponseWriter, r *http.Request, uid uuid.UUID) error {
+		l, err := a.Store.Meetings(r.Context(), uid, r.URL.Query().Get("status"))
+		if err != nil {
+			return err
+		}
+		httpx.JSON(w, 200, map[string]any{"items": l})
+		return nil
+	}))
+	r.Get("/comm/meetings/{id}", a.user(func(w http.ResponseWriter, r *http.Request, uid uuid.UUID) error {
+		id, err := httpx.ParamUUID(r, "id")
+		if err != nil {
+			return err
+		}
+		m, err := a.Store.Meeting(r.Context(), uid, id)
+		if err != nil {
+			return err
+		}
+		httpx.JSON(w, 200, m)
+		return nil
+	}))
+	r.Get("/comm/meetings/{id}/audio", a.user(func(w http.ResponseWriter, r *http.Request, uid uuid.UUID) error {
+		id, err := httpx.ParamUUID(r, "id")
+		if err != nil {
+			return err
+		}
+		rc, f, mimeType, err := a.Store.Audio(r.Context(), uid, id)
+		if err != nil {
+			return err
+		}
+		defer rc.Close()
+		w.Header().Set("Content-Type", mimeType)
+		w.Header().Set("Accept-Ranges", "bytes")
+		start, length := int64(0), f.Size
+		if v := r.Header.Get("Range"); strings.HasPrefix(v, "bytes=") {
+			var end int64 = -1
+			if _, err := fmt.Sscanf(strings.TrimPrefix(v, "bytes="), "%d-%d", &start, &end); err != nil {
+				start = 0
+			}
+			if start < 0 || start >= f.Size {
+				w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+				return nil
+			}
+			if end < 0 || end >= f.Size {
+				end = f.Size - 1
+			}
+			length = end - start + 1
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, f.Size))
+			w.Header().Set("Content-Length", fmt.Sprint(length))
+			w.WriteHeader(http.StatusPartialContent)
+		} else {
+			w.Header().Set("Content-Length", fmt.Sprint(length))
+		}
+		if start > 0 {
+			if _, err := io.CopyN(io.Discard, rc, start); err != nil {
+				return nil
+			}
+		}
+		_, _ = io.CopyN(w, rc, length)
+		return nil
+	}))
+	r.Post("/comm/meetings/{id}/cancel", a.user(func(w http.ResponseWriter, r *http.Request, uid uuid.UUID) error {
+		id, err := httpx.ParamUUID(r, "id")
+		if err != nil {
+			return err
+		}
+		if err := a.Store.CancelMeeting(r.Context(), uid, id); err != nil {
+			return err
+		}
+		httpx.NoContent(w)
+		return nil
+	}))
+	r.Post("/comm/meetings/{id}/retry", a.user(func(w http.ResponseWriter, r *http.Request, uid uuid.UUID) error {
+		id, err := httpx.ParamUUID(r, "id")
+		if err != nil {
+			return err
+		}
+		m, err := a.Store.RetryMeeting(r.Context(), uid, id)
+		if err != nil {
+			return err
+		}
+		httpx.JSON(w, 202, map[string]any{"meeting": m})
+		return nil
+	}))
+	r.Post("/comm/meetings/{id}/commitments", a.user(func(w http.ResponseWriter, r *http.Request, uid uuid.UUID) error {
+		id, err := httpx.ParamUUID(r, "id")
+		if err != nil {
+			return err
+		}
+		var in struct {
+			Items []ConfirmItem `json:"items"`
+		}
+		if err := httpx.Decode(r, &in); err != nil {
+			return err
+		}
+		m, err := a.Store.ConfirmMeetingCommitments(r.Context(), uid, id, in.Items)
+		if err != nil {
+			return err
+		}
+		httpx.JSON(w, 200, m)
 		return nil
 	}))
 

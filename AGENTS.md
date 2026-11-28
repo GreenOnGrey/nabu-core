@@ -11,7 +11,8 @@ Nabu is three repositories checked out side by side, next to Hammurapi:
 | `nabu-core` (this one) | Go backend: one binary with modes, migrations, the agent operator, `relay`, sandboxes |
 | `nabu-web` | React SPA |
 | `nabu` | Docs and the reusable deploy workflow `deploy-component.yml` |
-| `hammurapi-specs` | Source of truth: `specs/NAB/CMN/FTR.NAB.CMN-0001`, `FTR.NAB.CMN-0002` (channels and accounts), `FTR.NAB.CMN-0003` (memory of communications) and `FTR.HMR.CMN-0006` for Hammurapi |
+| `nabu-asr` | Speech recognition service: `nabu-asr` image, Whisper and GigaAM, live and batch lanes |
+| `hammurapi-specs` | Source of truth: `specs/NAB/CMN/FTR.NAB.CMN-0001`, `FTR.NAB.CMN-0002` (channels and accounts), `FTR.NAB.CMN-0003` (memory of communications), `FTR.NAB.MEM-0001`–`0003` (compaction, commitments, meetings) and `FTR.HMR.CMN-0006` for Hammurapi |
 | `installer` | The stand: charts `nabu-core`/`nabu-web` and `bin/nabu-deploy` next to those of Hammurapi |
 
 - Every change implements a feature specification from `hammurapi-specs/specs/NAB/<GROUP>/FTR.NAB.<GROUP>-NNNN/`.
@@ -126,3 +127,9 @@ signature, Trivy, then the reusable `deploy-component.yml` of the `nabu` repo pi
 `DEPLOY_WORKFLOW_REF`; `CHART_VERSION` is the `installer` release whose charts are installed
 (as in hammurapi-core). When a change needs a new chart: tag `installer`; a new deploy
 workflow: tag `nabu`; then bump `deploy/versions.env` here (`deploy/sync-ref.sh`) → tag core.
+
+## Commits and pull requests
+
+Every commit and every pull request is written in English. The subject of a commit starts with the feature id,
+for example `FTR.NAB.MEM-0003: hide the chart table button by default`; a change of several features names the
+primary one in the subject and the rest in the body.

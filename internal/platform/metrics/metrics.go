@@ -257,11 +257,18 @@ var (
 		Name: "nabu_transcription_seconds", Help: "Duration of a voice recognition.",
 		Buckets: []float64{0.5, 1, 2, 3, 5, 8, 12, 20, 30, 60, 120},
 	})
+	// FTR.NAB.MEM-0003 R8: recordings of meetings and their cost.
+	Meetings = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "nabu_meetings_total", Help: "Recordings of meetings by status.",
+	}, []string{"status"})
+	MeetingCost = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "nabu_meeting_cost_usd", Help: "Cost of the summaries of meetings in US dollars.",
+	})
 )
 
 func init() {
 	Registry.MustRegister(ContextEvents, SkillInvocations, Notices, ProductMCPCalls, PromptImages, ModelsRefresh, GigaChatBridge, GigaChatTokens,
-		Transcriptions, TranscriptionSeconds)
+		Transcriptions, TranscriptionSeconds, Meetings, MeetingCost)
 }
 
 // FTR.NAB.CMN-0008 tech §7.10: sandbox profiles and requests of libraries.

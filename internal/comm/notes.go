@@ -602,9 +602,40 @@ func uniqueTopics(in []string) []string {
 
 func upsertPerson(ctx context.Context, tx pgx.Tx, uid uuid.UUID, email, name string) (uuid.UUID, error) {
 	var id uuid.UUID
+	email = strings.ToLower(strings.TrimSpace(email))
 	name = clipRunes(strings.TrimSpace(name), 120)
+	// FTR.NAB.MEM-0003 R6, tech §8: a person known only by a name gets the email instead of a second person
+	if name != "" {
+		if err := tx.QueryRow(ctx, `SELECT id FROM comm_people WHERE user_id = $1 AND name_key = lower(replace($2,'ё','е')) AND email IS NULL LIMIT 1`,
+			uid, name).Scan(&id); err == nil {
+			_, err := tx.Exec(ctx, `UPDATE comm_people SET email = $3, name = COALESCE(NULLIF(name,''), $4) WHERE user_id = $1 AND id = $2`, uid, id, email, name)
+			return id, err
+		} else if !postgres.IsNoRows(err) {
+			return uuid.Nil, err
+		}
+	}
 	err := tx.QueryRow(ctx, `INSERT INTO comm_people (user_id, email, name) VALUES ($1, $2, NULLIF($3,''))
 		ON CONFLICT (user_id, email) DO UPDATE SET name = COALESCE(NULLIF(comm_people.name,''), EXCLUDED.name) RETURNING id`, uid, email, name).Scan(&id)
+	return id, err
+}
+
+// upsertPersonNamed finds a person without an email by the name, or creates one (FTR.NAB.MEM-0003 R6): a meeting
+// commitment may name a person the memory has never seen an address for.
+func upsertPersonNamed(ctx context.Context, tx pgx.Tx, uid uuid.UUID, name string) (uuid.UUID, error) {
+	name = clipRunes(strings.Join(strings.Fields(name), " "), 120)
+	if name == "" {
+		return uuid.Nil, apperr.Unprocessable("invalid_person", "the name is required").With("field", "name")
+	}
+	var id uuid.UUID
+	err := tx.QueryRow(ctx, `SELECT id FROM comm_people WHERE user_id = $1 AND name_key = lower(replace($2,'ё','е')) AND email IS NULL ORDER BY id LIMIT 1`,
+		uid, name).Scan(&id)
+	if err == nil {
+		return id, nil
+	}
+	if !postgres.IsNoRows(err) {
+		return uuid.Nil, err
+	}
+	err = tx.QueryRow(ctx, `INSERT INTO comm_people (user_id, email, name) VALUES ($1, NULL, $2) RETURNING id`, uid, name).Scan(&id)
 	return id, err
 }
 
@@ -787,13 +818,31 @@ func deleteNotes(ctx context.Context, tx pgx.Tx, uid uuid.UUID, cond string, arg
 
 // Delete deletes a note of the user.
 func (s *Service) Delete(ctx context.Context, uid, id uuid.UUID) error {
+	var meeting *uuid.UUID
 	err := s.as(ctx, uid, func(tx pgx.Tx) error {
 		n, err := deleteNotes(ctx, tx, uid, `n.id = $2`, id)
 		if err == nil && n == 0 {
 			return apperr.NotFound("not_found", "note not found")
 		}
-		return err
+		if err != nil {
+			return err
+		}
+		// FTR.NAB.MEM-0003 R7: the audio of a meeting goes with its note. No meeting is not an error: the
+		// transaction must commit the deletion.
+		var mid uuid.UUID
+		err = tx.QueryRow(ctx, `SELECT id FROM comm_meetings WHERE user_id = $1 AND note_id = $2`, uid, id).Scan(&mid)
+		if postgres.IsNoRows(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		meeting = &mid
+		return nil
 	})
+	if err == nil && meeting != nil {
+		s.DeleteMeetingAudio(ctx, uid, *meeting)
+	}
 	if err == nil {
 		s.publish(ctx, events.CommChanged, uid)
 		s.publish(ctx, events.CommitmentsChanged, uid)
@@ -808,12 +857,33 @@ func (s *Service) DeleteByTag(ctx context.Context, uid uuid.UUID, kind string, t
 		return 0, apperr.BadRequest("confirmation_required", `send {"confirm":"<tag id>"} to delete every note with the tag`)
 	}
 	var n int
+	var meetings []uuid.UUID
 	err := s.as(ctx, uid, func(tx pgx.Tx) error {
 		var err error
+		rows, err := tx.Query(ctx, `SELECT m.id FROM comm_meetings m JOIN comm_notes n ON n.user_id = m.user_id AND n.id = m.note_id
+			WHERE n.user_id = $1 AND EXISTS (SELECT 1 FROM comm_note_tags t WHERE t.user_id = n.user_id AND t.note_id = n.id AND t.kind = $2 AND t.tag_id = $3)`, uid, kind, tag)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var id uuid.UUID
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return err
+			}
+			meetings = append(meetings, id)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
 		n, err = deleteNotes(ctx, tx, uid, `EXISTS (SELECT 1 FROM comm_note_tags t WHERE t.user_id = n.user_id AND t.note_id = n.id AND t.kind = $2 AND t.tag_id = $3)`, kind, tag)
 		return err
 	})
 	if err == nil && n > 0 {
+		for _, id := range meetings {
+			s.DeleteMeetingAudio(ctx, uid, id)
+		}
 		s.publish(ctx, events.CommChanged, uid)
 		s.publish(ctx, events.CommitmentsChanged, uid)
 	}
@@ -826,20 +896,31 @@ func (s *Service) DeleteByTag(ctx context.Context, uid uuid.UUID, kind string, t
 // (FTR.NAB.MEM-0001 R20, R22); q narrows by a part of the name or the email, regardless of case and «ё»; id gives one
 // tag.
 func (s *Service) Tags(ctx context.Context, uid uuid.UUID, kind, q string, limit int, id *uuid.UUID) ([]Tag, error) {
+	return s.TagsFiltered(ctx, uid, kind, q, limit, id, false)
+}
+
+// TagsFiltered is Tags with the people without an email left out when hasEmail is set: the choice of subordinates
+// only takes people the collector can match by address (FTR.NAB.MEM-0002 R3).
+func (s *Service) TagsFiltered(ctx context.Context, uid uuid.UUID, kind, q string, limit int, id *uuid.UUID, hasEmail bool) ([]Tag, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 200
 	}
 	out := []Tag{}
 	err := s.as(ctx, uid, func(tx pgx.Tx) error {
 		days := `(SELECT count(DISTINCT d.day) FROM comm_tag_days d WHERE d.user_id = p.user_id AND d.kind = '` + kind + `' AND d.tag_id = p.id)`
-		sql := `SELECT p.id, COALESCE(NULLIF(p.name,''), p.email), p.email, ` + days + `
+		sql := `SELECT p.id, COALESCE(NULLIF(p.name,''), p.email), COALESCE(p.email,''), ` + days + `
 			FROM comm_people p WHERE p.user_id = $1 AND ($2 = '' OR ` + foldE("p.email") + ` LIKE '%' || ` + foldE("$2") + ` || '%' OR ` + foldE("p.name") + ` LIKE '%' || ` + foldE("$2") + ` || '%')`
 		if kind == KindTopic {
 			sql = `SELECT p.id, p.name, '', ` + days + `
 			FROM comm_topics p WHERE p.user_id = $1 AND ($2 = '' OR ` + foldE("p.name") + ` LIKE '%' || ` + foldE("$2") + ` || '%')`
 		}
 		sql += ` AND ($4::uuid IS NULL OR p.id = $4)`
-		rows, err := tx.Query(ctx, sql+` ORDER BY 4 DESC, 2 LIMIT $3`, uid, strings.TrimSpace(q), limit, id)
+		if kind == KindPerson {
+			sql += ` AND (NOT $5 OR COALESCE(p.email,'') <> '')`
+		} else {
+			sql += ` AND (NOT $5 OR TRUE)`
+		}
+		rows, err := tx.Query(ctx, sql+` ORDER BY 4 DESC, 2 LIMIT $3`, uid, strings.TrimSpace(q), limit, id, hasEmail)
 		if err != nil {
 			return err
 		}
@@ -855,6 +936,49 @@ func (s *Service) Tags(ctx context.Context, uid uuid.UUID, kind, q string, limit
 		return rows.Err()
 	})
 	return out, err
+}
+
+// personName finds the name of a person by the email; empty when there is none.
+func (s *Service) personName(ctx context.Context, uid uuid.UUID, email string) (string, error) {
+	var name string
+	err := s.as(ctx, uid, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT COALESCE(name,'') FROM comm_people WHERE user_id = $1 AND email = $2`, uid, strings.ToLower(strings.TrimSpace(email))).Scan(&name)
+	})
+	if postgres.IsNoRows(err) {
+		return "", nil
+	}
+	return name, err
+}
+
+// CreatePerson creates a person by a name, with an email or without one (FTR.NAB.MEM-0003 R6); a repeated name
+// without an email returns the person already there.
+func (s *Service) CreatePerson(ctx context.Context, uid uuid.UUID, name, email string) (*Tag, error) {
+	name = clipRunes(strings.Join(strings.Fields(name), " "), 120)
+	email = strings.ToLower(strings.TrimSpace(email))
+	if name == "" && email == "" {
+		return nil, apperr.Unprocessable("invalid_person", "the name or the email is required").With("field", "name")
+	}
+	var t Tag
+	err := s.as(ctx, uid, func(tx pgx.Tx) error {
+		var id uuid.UUID
+		var err error
+		if email != "" {
+			id, err = upsertPerson(ctx, tx, uid, email, name)
+		} else {
+			id, err = upsertPersonNamed(ctx, tx, uid, name)
+		}
+		if err != nil {
+			return err
+		}
+		t = Tag{ID: id, Kind: KindPerson}
+		return tx.QueryRow(ctx, `SELECT COALESCE(NULLIF(name,''), COALESCE(email,'')), COALESCE(email,'') FROM comm_people WHERE user_id = $1 AND id = $2`,
+			uid, id).Scan(&t.Label, &t.Email)
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.publish(ctx, events.CommChanged, uid)
+	return &t, nil
 }
 
 // RenameTopic renames a topic (R9).

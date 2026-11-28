@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
 	"github.com/jackc/pgx/v5"
 
 	"github.com/GreenOnGrey/nabu-core/internal/platform/postgres"
@@ -25,6 +26,10 @@ type Purged struct {
 // It is the maintenance of the cleaner: it sees the rows of every user.
 func (s *Service) Purge(ctx context.Context) (Purged, error) {
 	var out Purged
+	var meetings []struct {
+		uid uuid.UUID
+		id  uuid.UUID
+	}
 	st, err := s.LoadSettings(ctx)
 	if err != nil {
 		return out, err
@@ -52,6 +57,28 @@ func (s *Service) Purge(ctx context.Context) (Purged, error) {
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
+			return err
+		}
+		// FTR.NAB.MEM-0003 R7: the recordings of the meetings that go are removed from the space after the
+		// transaction; the rows go with their notes.
+		mrows, err := tx.Query(ctx, `SELECT m.user_id, m.id FROM comm_meetings m
+			JOIN comm_notes n ON n.user_id = m.user_id AND n.id = m.note_id WHERE `+doomed, st.RetentionMonths)
+		if err != nil {
+			return err
+		}
+		for mrows.Next() {
+			var x struct {
+				uid uuid.UUID
+				id  uuid.UUID
+			}
+			if err := mrows.Scan(&x.uid, &x.id); err != nil {
+				mrows.Close()
+				return err
+			}
+			meetings = append(meetings, x)
+		}
+		mrows.Close()
+		if err := mrows.Err(); err != nil {
 			return err
 		}
 		// the counters of the users go down with their notes
@@ -94,5 +121,8 @@ func (s *Service) Purge(ctx context.Context) (Purged, error) {
 		}
 		return nil
 	})
+	for _, m := range meetings {
+		s.DeleteMeetingAudio(ctx, m.uid, m.id)
+	}
 	return out, err
 }

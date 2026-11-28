@@ -190,6 +190,22 @@ func newCore(ctx context.Context, cfg *config.Config) (*core, error) {
 	}
 	c.space = &space.Service{Pool: pool, S3: s3, Signer: signer, Events: pub, Quota: cfg.SpaceQuota, MaxFile: cfg.UploadMaxBytes,
 		Enabled: cfg.SandboxExecutor == "k8s"}
+	// FTR.NAB.MEM-0003: the recordings of meetings use the personal space, the batch lane of the recogniser and
+	// the model of the memory (the model of the compaction, else the one of the collection).
+	c.comm.Space = c.space
+	c.comm.Bus = producer
+	c.comm.MeetingCfg = comm.MeetingConfig{MaxBytes: cfg.MeetingMaxBytes, MaxMinutes: cfg.MeetingMaxMinutes, ASRTimeout: cfg.MeetingASRTimeout,
+		TranscriptTTL: cfg.MeetingTranscriptTTL, Retries: cfg.MeetingRetries, SummaryChars: cfg.MeetingSummaryChars}
+	if cfg.ASRBatchURL != "" {
+		c.comm.ASRBatch = whisper.New(cfg.ASRBatchURL)
+	}
+	c.comm.Complete = func(ctx context.Context, ch comm.Choice, system, user string) (string, float64, error) {
+		st, err := c.comm.LoadSettings(ctx)
+		if err != nil {
+			return "", 0, err
+		}
+		return c.completeCompaction(ctx, ch, st.ThinkingOff, system, user)
+	}
 	c.profiles = &sandboxprofile.Service{Pool: pool, Cfg: sandboxprofile.Config{Profiles: cfg.SandboxProfiles, Defaults: cfg.SandboxDefaults,
 		LegacyImage: cfg.SandboxImage, CustomImages: cfg.SandboxCustomImages, Prefixes: cfg.SandboxImagePrefixes, ProfilesDir: "/opt/nabu/profiles"}}
 	c.pkgs = &pkgsignals.Service{Pool: pool, Profiles: c.profiles, Signer: signer}
@@ -239,8 +255,8 @@ func newCore(ctx context.Context, cfg *config.Config) (*core, error) {
 	c.chatAPI = &chat.API{Store: c.chat, Pool: pool, Users: c.users, Models: c.models, Bus: producer, Events: pub, S3: s3, MaxFile: cfg.UploadMaxBytes,
 		// FTR.NAB.CHAT-0001 R20: 5 minutes of opus at up to 192 kbit/s
 		MaxVoiceSeconds: cfg.TranscribeMaxSeconds, QueueMax: cfg.ChatQueueMax, TurnTimeout: cfg.TurnTimeout}
-	if cfg.WhisperURL != "" { // the site (api) and the voice messages of messengers (api, worker)
-		c.chatAPI.Whisper = whisper.New(cfg.WhisperURL)
+	if cfg.ASRURL != "" { // the site (api) and the voice messages of messengers (api, worker)
+		c.chatAPI.Whisper = whisper.New(cfg.ASRURL)
 	}
 	c.chatAPI.Skills = func(ctx context.Context, uid uuid.UUID) ([]chat.Skill, error) {
 		return ChatSkills(ctx, c.catalog, c.groups, uid)
@@ -269,6 +285,12 @@ func newCore(ctx context.Context, cfg *config.Config) (*core, error) {
 	c.chatAPI.Channels = c.chanAPI.Mine
 	// results of tasks go only to channels that can deliver now (R5)
 	c.tasks.Deliverable = (&engine.Engine{Pool: pool, Users: c.users, Registry: c.registry, Keys: c.keys, Groups: c.groups}).Deliverable
+	// FTR.NAB.MEM-0003 R7: the size chosen by the installer reaches every user, not only the new ones
+	if cfg.SpaceQuota > 0 {
+		if _, err := pool.Exec(ctx, `UPDATE spaces SET quota_bytes = $1 WHERE quota_bytes <> $1`, cfg.SpaceQuota); err != nil {
+			slog.Warn("space quota: reconcile", "err", err)
+		}
+	}
 	return c, nil
 }
 
@@ -652,9 +674,13 @@ func RunAPI(ctx context.Context, cfg *config.Config, version string) error {
 			}
 			return actorOf(r.Context(), p.UserID)
 		}, c.models.ModelInfo)
-		// FTR.NAB.CHAT-0001 R22: the state of the recognizer of speech
+		// FTR.NAB.CHAT-0001 R22, FTR.NAB.MEM-0003 R8: the state of both lanes of the recognizer of speech
 		wc, _ := c.chatAPI.Whisper.(*whisper.Client)
-		r.Get("/voice", whisper.StatusHandler(cfg.WhisperURL, wc))
+		var bc *whisper.Client
+		if b, ok := c.comm.ASRBatch.(*whisper.Client); ok {
+			bc = b
+		}
+		r.Get("/voice", whisper.StatusHandlerLanes(cfg.ASRURL, cfg.ASRBatchURL, wc, bc))
 		c.catalog.AdminRoutes(r, cfg.SecretsKey)
 		c.services.AdminRoutes(r)
 		c.profiles.AdminRoutes(r)
@@ -842,6 +868,34 @@ func RunWorker(ctx context.Context, cfg *config.Config) error {
 	})
 	g.Go(func() error {
 		return kafka.ConsumeParallel(gctx, cfg.KafkaBrokers, "nabu-worker", kafka.TopicMemoryCollect, cfg.MemoryCollectConcurrency, eng.HandleCollectBatch)
+	})
+	// FTR.NAB.MEM-0003: the recordings of meetings — the queue is the source of truth, Kafka only wakes a worker
+	g.Go(func() error {
+		return kafka.ConsumeParallel(gctx, cfg.KafkaBrokers, "nabu-meeting", kafka.TopicMemoryMeeting, max(1, cfg.MeetingConcurrency),
+			func(ctx context.Context, _, _ []byte) error {
+				if !c.comm.MeetingsAvailable() {
+					return nil
+				}
+				j, err := c.comm.ClaimMeeting(ctx)
+				if err != nil || j == nil {
+					return err
+				}
+				return c.comm.RunMeeting(ctx, j)
+			})
+	})
+	g.Go(func() error { // the queue that no message reached, the stuck recordings and the expired transcripts
+		t := time.NewTicker(time.Minute)
+		defer t.Stop()
+		for {
+			select {
+			case <-gctx.Done():
+				return nil
+			case <-t.C:
+				if err := c.comm.SweepMeetings(gctx); err != nil {
+					slog.WarnContext(gctx, "meetings: housekeeping", "err", err)
+				}
+			}
+		}
 	})
 	g.Go(func() error { // FTR.NAB.CMN-0003 R17: resume the collections whose pause is over
 		t := time.NewTicker(cfg.MemoryHousekeepingEvery)
@@ -1184,6 +1238,26 @@ func (c *core) commAPI(cfg *config.Config) *comm.API {
 			if err := c.tasks.DisableMemoryTasks(ctx, uid); err != nil {
 				slog.ErrorContext(ctx, "switch the memory tasks off", "user", uid, "err", err)
 			}
+		},
+		Subordinates: func(ctx context.Context, uid uuid.UUID) (bool, int, error) {
+			mt, err := c.tasks.MemoryTaskOf(ctx, uid, tasks.KindCollect)
+			if err != nil {
+				return false, 0, err
+			}
+			var set tasks.CollectSettings
+			_ = json.Unmarshal(mt.Settings, &set)
+			return set.Subordinates.Enabled, len(set.Subordinates.People), nil
+		},
+		Meetings: func(ctx context.Context, uid uuid.UUID) (bool, int, int, error) {
+			if !c.comm.MeetingsAvailable() {
+				return false, 0, 0, nil
+			}
+			var active, queued int
+			if err := c.pool.QueryRow(ctx, `SELECT count(*) FILTER (WHERE status IN ('transcribing','summarizing')),
+					count(*) FILTER (WHERE status = 'queued') FROM comm_meetings WHERE user_id = $1`, uid).Scan(&active, &queued); err != nil {
+				return false, 0, 0, err
+			}
+			return true, active, queued, nil
 		}}
 }
 
