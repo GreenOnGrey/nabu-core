@@ -115,3 +115,16 @@ func TestStatusLanesStream(t *testing.T) {
 		}
 	}
 }
+
+// MET-ASR-03: the batch call has no timeout of its own; MEETING_ASR_TIMEOUT bounds it. A meeting of ten
+// minutes takes longer than the two-minute backstop of a voice message, and cutting it puts it back in the
+// queue for ever.
+func TestLongCallOutlivesTheVoiceBackstop(t *testing.T) {
+	c := New("http://asr-batch.nabu.svc:9000")
+	if c.long.Timeout != 0 {
+		t.Fatalf("the long client has a timeout of %s, want none", c.long.Timeout)
+	}
+	if c.http.Timeout == 0 {
+		t.Fatal("the voice client lost its backstop")
+	}
+}

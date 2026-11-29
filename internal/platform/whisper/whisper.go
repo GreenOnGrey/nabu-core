@@ -66,8 +66,13 @@ type StreamHealth struct {
 
 // Client talks to onerahmet/openai-whisper-asr-webservice (POST /asr).
 type Client struct {
-	url  string
+	url string
+	// http answers a voice message: seconds, so two minutes is a backstop of its own.
 	http *http.Client
+	// long answers a meeting (FTR.NAB.MEM-0003 R3): minutes of audio take tens of minutes on CPU, and the
+	// caller bounds the call with MEETING_ASR_TIMEOUT; a timeout of its own would cut the meeting at two
+	// minutes and put it back in the queue (v0.3.39).
+	long *http.Client
 }
 
 // StreamURL is the WebSocket address of live dictation (FTR.NAB.CHAT-0007 R1): the address of the lane with
@@ -92,7 +97,11 @@ func (c *Client) StreamURL() string {
 
 // New creates a client for the service at baseURL.
 func New(baseURL string) *Client {
-	return &Client{url: baseURL, http: &http.Client{Timeout: 2 * time.Minute, Transport: otelhttp.NewTransport(http.DefaultTransport)}}
+	return &Client{
+		url:  baseURL,
+		http: &http.Client{Timeout: 2 * time.Minute, Transport: otelhttp.NewTransport(http.DefaultTransport)},
+		long: &http.Client{Transport: otelhttp.NewTransport(http.DefaultTransport)},
+	}
 }
 
 // Transcribe sends the audio and returns the recognized text. The language
@@ -206,7 +215,7 @@ func (c *Client) TranscribeLong(ctx context.Context, audio io.Reader, filename, 
 		return nil, err
 	}
 	req.Header.Set("Content-Type", mw.FormDataContentType())
-	resp, err := c.http.Do(req)
+	resp, err := c.long.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("whisper: %w", err)
 	}
