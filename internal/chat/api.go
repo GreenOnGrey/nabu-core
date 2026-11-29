@@ -23,6 +23,7 @@ import (
 	"github.com/GreenOnGrey/nabu-core/internal/apperr"
 	"github.com/GreenOnGrey/nabu-core/internal/channels"
 	"github.com/GreenOnGrey/nabu-core/internal/domain"
+	"github.com/GreenOnGrey/nabu-core/internal/ledger"
 	"github.com/GreenOnGrey/nabu-core/internal/models"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/events"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/httpx"
@@ -78,7 +79,9 @@ type API struct {
 	Events   events.Publisher
 	S3       storage.Storage
 	Whisper  whisper.Transcriber
-	MaxFile  int64
+	// Ledger writes the row of a recognition to the audit (FTR.NAB.MEM-0003 R9); nil — no audit.
+	Ledger  *ledger.Ledger
+	MaxFile int64
 	// Skills lists the skills the user may call (FTR.NAB.CHAT-0001 R4); nil: none.
 	Skills func(ctx context.Context, uid uuid.UUID) ([]Skill, error)
 	// MaxVoiceSeconds bounds a voice recording (R20: TRANSCRIBE_MAX_SECONDS,

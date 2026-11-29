@@ -20,6 +20,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GreenOnGrey/nabu-core/internal/apperr"
+	"github.com/GreenOnGrey/nabu-core/internal/ledger"
 	"github.com/GreenOnGrey/nabu-core/internal/models"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/events"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/kafka"
@@ -132,8 +133,10 @@ type Service struct {
 	CollectDefaults Limits
 	// The recordings of meetings (FTR.NAB.MEM-0003): the personal space stores the audio, the batch lane of the
 	// recogniser transcribes it, the model of the memory writes the summary, Kafka wakes the worker.
-	Space      *space.Service
-	ASRBatch   whisper.LongTranscriber
+	Space    *space.Service
+	ASRBatch whisper.LongTranscriber
+	// Ledger writes the row of a recognition to the audit (FTR.NAB.MEM-0003 R9); nil — no audit.
+	Ledger     *ledger.Ledger
 	MeetingCfg MeetingConfig
 	Complete   MeetingCompleter
 	Bus        kafka.Publisher
