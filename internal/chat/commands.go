@@ -18,6 +18,7 @@ import (
 	"github.com/GreenOnGrey/nabu-core/internal/apperr"
 	"github.com/GreenOnGrey/nabu-core/internal/channels"
 	"github.com/GreenOnGrey/nabu-core/internal/domain"
+	"github.com/GreenOnGrey/nabu-core/internal/ledger"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/kafka"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/metrics"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/storage"
@@ -248,9 +249,10 @@ func (a *API) voice(ctx context.Context, uid uuid.UUID, ch string, att uuid.UUID
 		if rerr != nil {
 			return "", false
 		}
-		text, err = a.recognize(ctx, channelLabel(ch), data, name, lang)
+		text, err = a.recognize(ctx, uid, channelLabel(ch), data, name, lang)
 	} else {
 		metrics.Transcriptions.WithLabelValues(channelLabel(ch), "too_long").Inc()
+		a.auditRecognition(ctx, uid, channelLabel(ch), time.Now(), size, lang, errTooLong)
 	}
 	if err != nil {
 		if !errors.Is(err, errTooLong) {
@@ -280,9 +282,10 @@ func (a *API) transcribe(ctx context.Context, uid uuid.UUID, f io.Reader, name s
 	}
 	text, err := "", errTooLong
 	if int64(len(data)) <= a.voiceReadLimit() {
-		text, err = a.recognize(ctx, "web", data, name, a.Users.Language(ctx, uid))
+		text, err = a.recognize(ctx, uid, "web", data, name, a.Users.Language(ctx, uid))
 	} else {
 		metrics.Transcriptions.WithLabelValues("web", "too_long").Inc()
+		a.auditRecognition(ctx, uid, "web", time.Now(), int64(len(data)), a.Users.Language(ctx, uid), errTooLong)
 	}
 	switch {
 	case errors.Is(err, errTooLong):
@@ -304,22 +307,28 @@ const (
 
 var errTooLong = errors.New("the recording is too long")
 
+// errNoWords: the recogniser answered with an empty text.
+var errNoWords = errors.New("no words recognized")
+
 // recognize turns a recording into text within the limits: longer than
 // TRANSCRIBE_MAX_SECONDS — errTooLong; no answer in 60 seconds or no
 // words — an error.
-func (a *API) recognize(ctx context.Context, label string, data []byte, name, lang string) (string, error) {
+func (a *API) recognize(ctx context.Context, uid uuid.UUID, label string, data []byte, name, lang string) (string, error) {
+	start := time.Now()
+	var text string
+	var err error
+	defer func() { a.auditRecognition(ctx, uid, label, start, int64(len(data)), lang, err) }()
 	if a.tooLong(data) {
 		metrics.Transcriptions.WithLabelValues(label, "too_long").Inc()
 		return "", errTooLong
 	}
-	start := time.Now()
 	tctx, cancel := context.WithTimeout(ctx, recognizeTimeout)
 	defer cancel()
-	text, err := a.Whisper.Transcribe(tctx, bytes.NewReader(data), name, lang)
+	text, err = a.Whisper.Transcribe(tctx, bytes.NewReader(data), name, lang)
 	metrics.TranscriptionSeconds.Observe(time.Since(start).Seconds())
 	text = strings.TrimSpace(text)
 	if err == nil && text == "" {
-		err = errors.New("no words recognized")
+		err = errNoWords
 	}
 	if err != nil {
 		metrics.Transcriptions.WithLabelValues(label, "error").Inc()
@@ -368,4 +377,29 @@ func (a *API) maxVoiceSeconds() int {
 // voiceReadLimit bounds what is read of a recording: the limit as WAV.
 func (a *API) voiceReadLimit() int64 {
 	return int64(a.maxVoiceSeconds())*wavRate + 1<<10
+}
+
+// auditRecognition writes the row of a recognition to the audit (FTR.NAB.MEM-0003 R9, FTR.NAB.CHAT-0001 R22): the
+// lane, the size and the language, never the audio and never the text. A failure carries its class.
+func (a *API) auditRecognition(ctx context.Context, uid uuid.UUID, channel string, started time.Time, size int64, lang string, err error) {
+	if a.Ledger == nil {
+		return
+	}
+	e := ledger.Entry{AgentKind: "personal", Agent: "nabu", UserID: &uid, Channel: channel, Tool: "asr.voice", Result: "ok"}
+	if err != nil {
+		class := "asr"
+		switch {
+		case errors.Is(err, errTooLong):
+			class = "too_long"
+		case errors.Is(err, errNoWords):
+			class = "no_words"
+		case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+			class = "timeout"
+		}
+		e.Result, e.Error = "error", &class
+	}
+	args, _ := json.Marshal(map[string]any{
+		"lane": "live", "seconds": time.Since(started).Seconds(), "bytes": size, "language": lang,
+	})
+	a.Ledger.Audit(ctx, e, string(args), nil)
 }

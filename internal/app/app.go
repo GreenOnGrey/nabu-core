@@ -252,7 +252,8 @@ func newCore(ctx context.Context, cfg *config.Config) (*core, error) {
 	c.tg = channels.NewTelegram(cfg.TelegramAPIURL, "", "")
 	c.tg.TableMaxCols = cfg.TGTableMaxCols
 	c.vk = channels.NewVKTeams()
-	c.chatAPI = &chat.API{Store: c.chat, Pool: pool, Users: c.users, Models: c.models, Bus: producer, Events: pub, S3: s3, MaxFile: cfg.UploadMaxBytes,
+	c.chatAPI = &chat.API{Store: c.chat, Pool: pool, Users: c.users, Models: c.models, Bus: producer, Events: pub, S3: s3,
+		Ledger: c.ledger, MaxFile: cfg.UploadMaxBytes,
 		// FTR.NAB.CHAT-0001 R20: 5 minutes of opus at up to 192 kbit/s
 		MaxVoiceSeconds: cfg.TranscribeMaxSeconds, QueueMax: cfg.ChatQueueMax, TurnTimeout: cfg.TurnTimeout}
 	if cfg.ASRURL != "" { // the site (api) and the voice messages of messengers (api, worker)
@@ -261,6 +262,7 @@ func newCore(ctx context.Context, cfg *config.Config) (*core, error) {
 	c.chatAPI.Skills = func(ctx context.Context, uid uuid.UUID) ([]chat.Skill, error) {
 		return ChatSkills(ctx, c.catalog, c.groups, uid)
 	}
+	c.comm.Ledger = c.ledger
 	c.accounts = &accounts.Service{Pool: pool, S3: s3, Events: pub, Ledger: c.ledger}
 	c.groups = &groups.Service{Pool: pool, Registry: c.registry, Users: c.users, Inbox: c.chatAPI,
 		RetentionDays: c.accounts.Retention, DeleteData: c.accounts.DeleteUserData}

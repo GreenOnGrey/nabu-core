@@ -22,10 +22,12 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/GreenOnGrey/nabu-core/internal/apperr"
+	"github.com/GreenOnGrey/nabu-core/internal/ledger"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/events"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/kafka"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/metrics"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/postgres"
+	"github.com/GreenOnGrey/nabu-core/internal/platform/whisper"
 	"github.com/GreenOnGrey/nabu-core/internal/space"
 )
 
@@ -627,9 +629,18 @@ func (s *Service) RunMeeting(ctx context.Context, j *MeetingJob) error {
 			return s.failMeeting(ctx, j, "asr", err)
 		}
 		tctx, cancel := context.WithTimeout(ctx, s.MeetingCfg.ASRTimeout)
+		started := time.Now()
 		tr, err := s.ASRBatch.TranscribeLong(tctx, rc, filepath.Base(f.Path), j.Language)
 		cancel()
 		rc.Close()
+		// FTR.NAB.MEM-0003 R9: every recognition, successful or not, leaves a row in the audit
+		if err != nil {
+			s.auditRecognition(ctx, j, started, nil, "asr")
+		} else if strings.TrimSpace(tr.Text) == "" {
+			s.auditRecognition(ctx, j, started, tr, "no_words")
+		} else {
+			s.auditRecognition(ctx, j, started, tr, "")
+		}
 		if err != nil {
 			return s.failMeeting(ctx, j, "asr", err)
 		}
@@ -1020,4 +1031,23 @@ func (s *Service) DeleteMeetingAudio(ctx context.Context, uid uuid.UUID, meeting
 			_ = s.Space.Delete(ctx, uid, transcript)
 		}
 	}
+}
+
+// auditRecognition writes the row of a meeting recognition to the audit (FTR.NAB.MEM-0003 R9): the lane, the
+// engine, the model and the length of the tape, never the text and never the audio. class is empty on success.
+func (s *Service) auditRecognition(ctx context.Context, j *MeetingJob, started time.Time, tr *whisper.Transcript, class string) {
+	if s.Ledger == nil {
+		return
+	}
+	e := ledger.Entry{AgentKind: "service", Agent: "nabu-asr", UserID: &j.UserID, Channel: "task:meeting",
+		Tool: "memory.meeting", Result: "ok"}
+	args := map[string]any{"lane": "batch", "meeting": j.ID, "seconds": time.Since(started).Seconds()}
+	if tr != nil {
+		args["engine"], args["model"], args["audioSeconds"] = tr.Engine, tr.Model, tr.Duration
+	}
+	if class != "" {
+		e.Result, e.Error = "error", &class
+	}
+	b, _ := json.Marshal(args)
+	s.Ledger.Audit(ctx, e, string(b), nil)
 }
