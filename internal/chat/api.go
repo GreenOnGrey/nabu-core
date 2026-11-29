@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"path"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -83,6 +84,10 @@ type API struct {
 	Stream StreamClient
 	// voiceStreaming holds the dictation of each user: one at a time (FTR.NAB.CHAT-0007 R10).
 	voiceStreaming streamInFlight
+	// dictationState is the last health of the dictation engine (FTR.NAB.CHAT-0007 R3).
+	dictationMu    sync.Mutex
+	dictationAt    time.Time
+	dictationState Dictation
 	// Ledger writes the row of a recognition to the audit (FTR.NAB.MEM-0003 R9); nil — no audit.
 	Ledger  *ledger.Ledger
 	MaxFile int64

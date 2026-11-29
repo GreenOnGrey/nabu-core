@@ -92,7 +92,7 @@ func TestStreamURL(t *testing.T) {
 // STR-09: GET /voice names the state of dictation; without it the site records the voice the old way.
 func TestStatusLanesStream(t *testing.T) {
 	withStream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"ok":true,"engine":"whisper","model":"small","stream":{"ok":true,"engine":"gigaam","model":"v4_rnnt"}}`))
+		_, _ = w.Write([]byte(`{"ok":true,"engine":"whisper","model":"small","stream":{"ok":true,"engine":"gigaam","model":"v4_rnnt","languages":["en","ru"]}}`))
 	}))
 	defer withStream.Close()
 	without := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -105,7 +105,7 @@ func TestStatusLanesStream(t *testing.T) {
 		srv  *httptest.Server
 		want string
 	}{
-		{"dictation on", withStream, `"stream":{"configured":true,"engine":"gigaam","languages":["ru","en"],"model":"v4_rnnt","ok":true}`},
+		{"dictation on", withStream, `"stream":{"configured":true,"engine":"gigaam","languages":["en","ru"],"model":"v4_rnnt","ok":true}`},
 		{"dictation off", without, `"stream":{"configured":false,"languages":[]}`},
 	} {
 		rec := httptest.NewRecorder()

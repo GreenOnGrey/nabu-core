@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -20,18 +21,59 @@ import (
 	"github.com/GreenOnGrey/nabu-core/internal/apperr"
 	"github.com/GreenOnGrey/nabu-core/internal/ledger"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/httpx"
+	"github.com/GreenOnGrey/nabu-core/internal/platform/whisper"
 )
 
 // StreamClient opens live dictation at the recogniser: its base address becomes the WebSocket address of
-// the stream. An empty address means the deployment serves no dictation (FTR.NAB.CHAT-0007 R4).
+// the stream, and the health of the recogniser names the engine, the model and the languages. An empty
+// address means the deployment serves no dictation (FTR.NAB.CHAT-0007 R4).
 type StreamClient interface {
 	StreamURL() string
+	Check(ctx context.Context) (*whisper.Health, error)
 }
+
+// Dictation is what the site learns about live dictation (FTR.NAB.CHAT-0007 R3, R4): whether the stand
+// serves it and in which languages. Disabled — the composer records the voice as a file, as before.
+type Dictation struct {
+	Enabled   bool     `json:"enabled"`
+	Languages []string `json:"languages"`
+}
+
+// dictation is the last answer of the recogniser: a page asks for it on every load, and the admin asks
+// never; a health check per page would be a request per page for a value that changes on a deploy.
+func (a *API) dictation(ctx context.Context) Dictation {
+	if a.Stream == nil {
+		return Dictation{Languages: []string{}}
+	}
+	a.dictationMu.Lock()
+	defer a.dictationMu.Unlock()
+	if time.Since(a.dictationAt) < dictationTTL {
+		return a.dictationState
+	}
+	out := Dictation{Languages: []string{}}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	h, err := a.Stream.Check(ctx)
+	if err == nil && h != nil && h.Stream != nil && h.Stream.OK {
+		out.Enabled = true
+		out.Languages = append(out.Languages, h.Stream.Languages...)
+		if len(out.Languages) == 0 {
+			out.Languages = []string{"ru", "en"}
+		}
+	}
+	a.dictationState, a.dictationAt = out, time.Now()
+	return out
+}
+
+// Dictation is the state of live dictation for the public config of the site (R3, R4).
+func (a *API) Dictation(ctx context.Context) Dictation { return a.dictation(ctx) }
 
 // The limits of one dictation: a frame is 100 ms of PCM, and a larger one is a client that lost the plot.
 const (
 	streamFrameLimit = 1 << 20
 	streamDefaultMax = 5 * time.Minute
+	// dictationTTL: the answer of the recogniser about its dictation lives this long.
+	dictationTTL = 30 * time.Second
 )
 
 // The outcomes of a session: the result of the audit row and the class of a failure (R7).
@@ -85,13 +127,17 @@ func (a *API) voiceStream(w http.ResponseWriter, r *http.Request) error {
 	if target == "" {
 		return apperr.Unavailable(streamUnavailable, "live dictation is not configured")
 	}
+	state := a.dictation(r.Context())
+	if !state.Enabled {
+		return apperr.Unavailable(streamUnavailable, "live dictation is not configured")
+	}
 	lang := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("language")))
 	if lang == "" && a.Users != nil {
 		lang = a.Users.Language(r.Context(), p.UserID)
 	}
-	if lang != "ru" && lang != "en" {
-		// The dictation model serves two languages; the site falls back to the recording of R20.
-		return apperr.Unprocessable(streamLanguage, "live dictation serves ru and en")
+	if lang != "" && len(state.Languages) > 0 && !slices.Contains(state.Languages, lang) {
+		// The dictation engine does not serve the language: the site records the voice of R20 instead.
+		return apperr.Unprocessable(streamLanguage, "live dictation does not serve the language")
 	}
 	if !a.voiceStreaming.take(p.UserID) {
 		return apperr.New(http.StatusTooManyRequests, streamBusy, "a dictation of the user is already running")

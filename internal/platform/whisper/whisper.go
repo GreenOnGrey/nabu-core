@@ -55,11 +55,13 @@ type Health struct {
 	Stream *StreamHealth `json:"stream,omitempty"`
 }
 
-// StreamHealth is the dictation model of the lane: its engine, its checkpoint and its readiness.
+// StreamHealth is the dictation model of the lane: its engine, its checkpoint, its readiness and the
+// languages it serves (FTR.NAB.CHAT-0007 R3).
 type StreamHealth struct {
-	OK     bool   `json:"ok"`
-	Engine string `json:"engine"`
-	Model  string `json:"model"`
+	OK        bool     `json:"ok"`
+	Engine    string   `json:"engine"`
+	Model     string   `json:"model"`
+	Languages []string `json:"languages"`
 }
 
 // Client talks to onerahmet/openai-whisper-asr-webservice (POST /asr).
@@ -310,7 +312,7 @@ func StatusHandlerLanes(liveURL, batchURL string, live, batch *Client) http.Hand
 		// FTR.NAB.CHAT-0007 R8: the site learns whether dictation is on, and in which languages.
 		if h.Stream != nil {
 			out["stream"] = map[string]any{"configured": true, "ok": h.Stream.OK,
-				"engine": h.Stream.Engine, "model": h.Stream.Model, "languages": []string{"ru", "en"}}
+				"engine": h.Stream.Engine, "model": h.Stream.Model, "languages": h.Stream.Languages}
 		} else {
 			out["stream"] = map[string]any{"configured": false, "languages": []string{}}
 		}

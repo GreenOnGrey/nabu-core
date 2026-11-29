@@ -15,13 +15,24 @@ import (
 
 	"github.com/GreenOnGrey/nabu-core/internal/domain"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/httpx"
+	"github.com/GreenOnGrey/nabu-core/internal/platform/whisper"
 )
 
 // FTR.NAB.CHAT-0007 qa: STR-06, STR-07.
 
-type fakeStream struct{ url string }
+type fakeStream struct {
+	url    string
+	health *whisper.Health
+}
 
 func (f fakeStream) StreamURL() string { return f.url }
+
+func (f fakeStream) Check(context.Context) (*whisper.Health, error) {
+	if f.health == nil {
+		return nil, errors.New("no health")
+	}
+	return f.health, nil
+}
 
 // recogniser is a stand-in of the stream of nabu-asr: it echoes every frame back.
 func recogniser(t *testing.T) *httptest.Server {
@@ -55,6 +66,13 @@ func streamServer(a *API, uid uuid.UUID) *httptest.Server {
 	return srv
 }
 
+// onStream is a stand whose recogniser serves dictation in ru and en.
+func onStream(url string) fakeStream {
+	return fakeStream{url: url, health: &whisper.Health{OK: true, Stream: &whisper.StreamHealth{
+		OK: true, Engine: "gigaam", Model: "v4_rnnt", Languages: []string{"en", "ru"},
+	}}}
+}
+
 func wsURL(srv *httptest.Server, path string) string {
 	return "ws" + strings.TrimPrefix(srv.URL, "http") + path
 }
@@ -62,7 +80,7 @@ func wsURL(srv *httptest.Server, path string) string {
 // STR-06: the frames of the browser reach the recogniser and its answers reach the browser.
 func TestVoiceStreamProxiesFrames(t *testing.T) {
 	asr := recogniser(t)
-	srv := streamServer(&API{Stream: fakeStream{url: wsURL(asr, "/asr/stream")}}, uuid.New())
+	srv := streamServer(&API{Stream: onStream(wsURL(asr, "/asr/stream"))}, uuid.New())
 	defer srv.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -87,7 +105,7 @@ func TestVoiceStreamProxiesFrames(t *testing.T) {
 func TestVoiceStreamRefusesSecondDictation(t *testing.T) {
 	asr := recogniser(t)
 	uid := uuid.New()
-	srv := streamServer(&API{Stream: fakeStream{url: wsURL(asr, "/asr/stream")}}, uid)
+	srv := streamServer(&API{Stream: onStream(wsURL(asr, "/asr/stream"))}, uid)
 	defer srv.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -113,7 +131,7 @@ func TestVoiceStreamRefusesSecondDictation(t *testing.T) {
 
 // R3: a language the dictation model does not serve is refused, and the site records the voice the old way.
 func TestVoiceStreamRefusesAnotherLanguage(t *testing.T) {
-	srv := streamServer(&API{Stream: fakeStream{url: "ws://asr/asr/stream"}}, uuid.New())
+	srv := streamServer(&API{Stream: onStream("ws://asr/asr/stream")}, uuid.New())
 	defer srv.Close()
 
 	resp, err := http.Get(srv.URL + "/api/v1/chat/voice/stream?language=de")
@@ -161,5 +179,41 @@ func TestClassifyStream(t *testing.T) {
 		if got := classifyStream(c.ctx, c.err); got != c.want {
 			t.Errorf("%s: %q, want %q", c.name, got, c.want)
 		}
+	}
+}
+
+// STR-09: the site learns whether the stand serves dictation and in which languages; off — the composer
+// records the voice as a file, as before (FTR.NAB.CHAT-0007 R3, R4).
+func TestDictationState(t *testing.T) {
+	on := &API{Stream: fakeStream{url: "ws://asr/asr/stream", health: &whisper.Health{OK: true, Stream: &whisper.StreamHealth{
+		OK: true, Engine: "whisper", Model: "small", Languages: []string{"de", "en", "ru"},
+	}}}}
+	got := on.Dictation(context.Background())
+	if !got.Enabled || len(got.Languages) != 3 {
+		t.Fatalf("dictation = %+v, want enabled with three languages", got)
+	}
+	for _, off := range []*API{
+		{Stream: nil},
+		{Stream: fakeStream{url: "ws://asr/asr/stream"}},
+		{Stream: fakeStream{url: "ws://asr/asr/stream", health: &whisper.Health{OK: true}}},
+	} {
+		if state := off.Dictation(context.Background()); state.Enabled || len(state.Languages) != 0 {
+			t.Fatalf("dictation = %+v, want disabled", state)
+		}
+	}
+}
+
+// R4: a stand without dictation refuses the stream, and the site records the voice as it does today.
+func TestVoiceStreamRefusesWhenDictationIsOff(t *testing.T) {
+	srv := streamServer(&API{Stream: fakeStream{url: "ws://asr/asr/stream"}}, uuid.New())
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/api/v1/chat/voice/stream?language=ru")
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status %d, want 503", resp.StatusCode)
 	}
 }
