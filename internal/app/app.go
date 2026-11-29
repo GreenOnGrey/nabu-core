@@ -257,7 +257,10 @@ func newCore(ctx context.Context, cfg *config.Config) (*core, error) {
 		// FTR.NAB.CHAT-0001 R20: 5 minutes of opus at up to 192 kbit/s
 		MaxVoiceSeconds: cfg.TranscribeMaxSeconds, QueueMax: cfg.ChatQueueMax, TurnTimeout: cfg.TurnTimeout}
 	if cfg.ASRURL != "" { // the site (api) and the voice messages of messengers (api, worker)
-		c.chatAPI.Whisper = whisper.New(cfg.ASRURL)
+		asr := whisper.New(cfg.ASRURL)
+		c.chatAPI.Whisper = asr
+		// FTR.NAB.CHAT-0007 R1: live dictation of the site goes through the same recogniser address.
+		c.chatAPI.Stream = asr
 	}
 	c.chatAPI.Skills = func(ctx context.Context, uid uuid.UUID) ([]chat.Skill, error) {
 		return ChatSkills(ctx, c.catalog, c.groups, uid)
@@ -471,6 +474,8 @@ type PublicConfig struct {
 	DefaultLanguage string   `json:"defaultLanguage"`
 	UploadMaxBytes  int64    `json:"uploadMaxBytes"`
 	Voice           bool     `json:"voice"`
+	// VoiceStream: live dictation of the site (FTR.NAB.CHAT-0007 R3, R4); disabled — the voice is recorded.
+	VoiceStream chat.Dictation `json:"voiceStream"`
 	// VoiceMaxSeconds bounds a recording of the site (FTR.NAB.CHAT-0001 R20).
 	VoiceMaxSeconds int `json:"voiceMaxSeconds"`
 	// TurnStaleSeconds: an answer older than this is not being written any
@@ -634,6 +639,7 @@ func RunAPI(ctx context.Context, cfg *config.Config, version string) error {
 	r.Route("/api/v1", func(r chi.Router) {
 		r.Get("/config", func(w http.ResponseWriter, r *http.Request) {
 			cfg := pubCfg
+			cfg.VoiceStream = c.chatAPI.Dictation(r.Context())
 			cfg.Channels = map[string]bool{}
 			for _, k := range []string{domain.ChannelTelegram, domain.ChannelVKTeams, domain.ChannelEmail} {
 				cfg.Channels[k] = c.registry.Enabled(r.Context(), k)

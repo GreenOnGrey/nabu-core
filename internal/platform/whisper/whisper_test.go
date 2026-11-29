@@ -73,3 +73,45 @@ func TestStatus(t *testing.T) {
 		}
 	}
 }
+
+// FTR.NAB.CHAT-0007 qa: STR-09. The stream of the recogniser is the lane address with the ws scheme.
+func TestStreamURL(t *testing.T) {
+	for _, c := range []struct{ in, want string }{
+		{"", ""},
+		{"http://asr.nabu.svc:9000", "ws://asr.nabu.svc:9000/asr/stream"},
+		{"http://asr.nabu.svc:9000/", "ws://asr.nabu.svc:9000/asr/stream"},
+		{"https://asr.example.org", "wss://asr.example.org/asr/stream"},
+		{"::not a url::", ""},
+	} {
+		if got := New(c.in).StreamURL(); got != c.want {
+			t.Errorf("StreamURL(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
+// STR-09: GET /voice names the state of dictation; without it the site records the voice the old way.
+func TestStatusLanesStream(t *testing.T) {
+	withStream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true,"engine":"whisper","model":"small","stream":{"ok":true,"engine":"gigaam","model":"v4_rnnt","languages":["en","ru"]}}`))
+	}))
+	defer withStream.Close()
+	without := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true,"engine":"whisper","model":"small","stream":null}`))
+	}))
+	defer without.Close()
+
+	for _, c := range []struct {
+		name string
+		srv  *httptest.Server
+		want string
+	}{
+		{"dictation on", withStream, `"stream":{"configured":true,"engine":"gigaam","languages":["en","ru"],"model":"v4_rnnt","ok":true}`},
+		{"dictation off", without, `"stream":{"configured":false,"languages":[]}`},
+	} {
+		rec := httptest.NewRecorder()
+		StatusHandlerLanes(c.srv.URL, "", New(c.srv.URL), nil)(rec, httptest.NewRequest("GET", "/voice", nil))
+		if !strings.Contains(rec.Body.String(), c.want) {
+			t.Errorf("%s: %s", c.name, rec.Body.String())
+		}
+	}
+}
