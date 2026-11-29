@@ -1,5 +1,5 @@
-// Package whisper transcribes voice messages with a Whisper ASR web service.
-package whisper
+// Package asr talks to the recogniser of the stand: nabu-asr with the Whisper and GigaAM engines.
+package asr
 
 import (
 	"bytes"
@@ -41,9 +41,12 @@ type Transcript struct {
 	Duration float64   `json:"duration"`
 }
 
-// LongTranscriber recognizes a whole meeting from a stream: the batch lane of FTR.NAB.MEM-0003.
+// LongTranscriber recognizes a whole meeting as a job of the batch lane (FTR.NAB.MEM-0003 tech §2): the
+// audio is submitted, then polled; the meeting may be dropped while the model reads it.
 type LongTranscriber interface {
-	TranscribeLong(ctx context.Context, audio io.Reader, filename, language string) (*Transcript, error)
+	SubmitLong(ctx context.Context, audio io.Reader, filename, language, key string) (*Job, error)
+	WaitLong(ctx context.Context, id string, poll time.Duration, cancelled func(context.Context) (bool, error)) (*Transcript, error)
+	CancelJob(ctx context.Context, id string) error
 }
 
 // Health is the state of a lane of the recogniser.
@@ -64,7 +67,7 @@ type StreamHealth struct {
 	Languages []string `json:"languages"`
 }
 
-// Client talks to onerahmet/openai-whisper-asr-webservice (POST /asr).
+// Client talks to the recogniser of the stand, nabu-asr (POST /asr, POST /jobs and their kin).
 type Client struct {
 	url string
 	// http answers a voice message: seconds, so two minutes is a backstop of its own.
@@ -109,7 +112,7 @@ func New(baseURL string) *Client {
 // one (FTR.NAB.CHAT-0001 R20).
 func (c *Client) Transcribe(ctx context.Context, audio io.Reader, filename, language string) (string, error) {
 	if c.url == "" {
-		return "", fmt.Errorf("whisper: WHISPER_URL is not configured")
+		return "", fmt.Errorf("asr: WHISPER_URL is not configured")
 	}
 	data, err := io.ReadAll(audio)
 	if err != nil {
@@ -171,12 +174,12 @@ func (c *Client) post(ctx context.Context, path string, data []byte, filename st
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("whisper: %w", err)
+		return nil, fmt.Errorf("asr: %w", err)
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("whisper: %s: %s", resp.Status, strings.TrimSpace(string(raw)))
+		return nil, fmt.Errorf("asr: %s: %s", resp.Status, strings.TrimSpace(string(raw)))
 	}
 	return raw, nil
 }
@@ -191,51 +194,11 @@ func query(language string) string {
 	return q.Encode()
 }
 
-// TranscribeLong recognizes a whole meeting from a stream (FTR.NAB.MEM-0003 R3): the audio is sent as it is read,
-// the answer carries the segments with their time on the tape. The caller sets the timeout in ctx.
-func (c *Client) TranscribeLong(ctx context.Context, audio io.Reader, filename, language string) (*Transcript, error) {
-	if c.url == "" {
-		return nil, fmt.Errorf("whisper: ASR_BATCH_URL is not configured")
-	}
-	pr, pw := io.Pipe()
-	mw := multipart.NewWriter(pw)
-	go func() {
-		fw, err := mw.CreateFormFile("audio_file", filename)
-		if err == nil {
-			_, err = io.Copy(fw, audio)
-		}
-		if cerr := mw.Close(); err == nil {
-			err = cerr
-		}
-		_ = pw.CloseWithError(err)
-	}()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url+"/asr?"+query(language), pr)
-	if err != nil {
-		_ = pr.Close()
-		return nil, err
-	}
-	req.Header.Set("Content-Type", mw.FormDataContentType())
-	resp, err := c.long.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("whisper: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		return nil, fmt.Errorf("whisper: %s: %s", resp.Status, strings.TrimSpace(string(raw)))
-	}
-	var out Transcript
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 32<<20)).Decode(&out); err != nil {
-		return nil, fmt.Errorf("whisper: %w", err)
-	}
-	return &out, nil
-}
-
 // Check reads the health of the recogniser and the engine it runs (FTR.NAB.MEM-0003 R3, R8): the new service
 // answers /healthz with the engine and the model, older images answer /health and only the status.
 func (c *Client) Check(ctx context.Context) (*Health, error) {
 	if c.url == "" {
-		return nil, fmt.Errorf("whisper: the address is not configured")
+		return nil, fmt.Errorf("asr: the address is not configured")
 	}
 	for _, path := range []string{"/healthz", "/health"} {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.url+path, nil)
@@ -244,7 +207,7 @@ func (c *Client) Check(ctx context.Context) (*Health, error) {
 		}
 		resp, err := c.http.Do(req)
 		if err != nil {
-			return nil, fmt.Errorf("whisper: %w", err)
+			return nil, fmt.Errorf("asr: %w", err)
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		resp.Body.Close()
@@ -252,21 +215,21 @@ func (c *Client) Check(ctx context.Context) (*Health, error) {
 			if resp.StatusCode == http.StatusNotFound && path == "/healthz" {
 				continue
 			}
-			return nil, fmt.Errorf("whisper: %s", resp.Status)
+			return nil, fmt.Errorf("asr: %s", resp.Status)
 		}
 		out := &Health{OK: true}
 		_ = json.Unmarshal(body, out)
 		out.OK = true
 		return out, nil
 	}
-	return nil, fmt.Errorf("whisper: no health endpoint")
+	return nil, fmt.Errorf("asr: no health endpoint")
 }
 
 // Ping checks that the recognizer answers (FTR.NAB.CHAT-0001 R22): its health
 // endpoint answers 503 while the model loads, 200 when it is ready.
 func (c *Client) Ping(ctx context.Context) error {
 	if c.url == "" {
-		return fmt.Errorf("whisper: the address is not configured")
+		return fmt.Errorf("asr: the address is not configured")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.url+"/health", nil)
 	if err != nil {
@@ -274,11 +237,11 @@ func (c *Client) Ping(ctx context.Context) error {
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("whisper: %w", err)
+		return fmt.Errorf("asr: %w", err)
 	}
 	resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("whisper: %s", resp.Status)
+		return fmt.Errorf("asr: %s", resp.Status)
 	}
 	return nil
 }

@@ -23,11 +23,11 @@ import (
 
 	"github.com/GreenOnGrey/nabu-core/internal/apperr"
 	"github.com/GreenOnGrey/nabu-core/internal/ledger"
+	"github.com/GreenOnGrey/nabu-core/internal/platform/asr"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/events"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/kafka"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/metrics"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/postgres"
-	"github.com/GreenOnGrey/nabu-core/internal/platform/whisper"
 	"github.com/GreenOnGrey/nabu-core/internal/space"
 )
 
@@ -336,18 +336,26 @@ func (s *Service) Audio(ctx context.Context, uid, id uuid.UUID) (io.ReadCloser, 
 
 // CancelMeeting stops a queued or running recording and removes its audio and transcript (FTR.NAB.MEM-0003 R2).
 func (s *Service) CancelMeeting(ctx context.Context, uid, id uuid.UUID) error {
-	var audio, transcript string
-	var status string
+	var audio, transcript, job string
 	err := s.as(ctx, uid, func(tx pgx.Tx) error {
 		return tx.QueryRow(ctx, `UPDATE comm_meetings SET status = 'cancelled', finished_at = now(), updated_at = now()
 			WHERE user_id = $1 AND id = $2 AND status IN ('queued','transcribing','summarizing')
-			RETURNING audio_path, COALESCE(transcript_path,''), status`, uid, id).Scan(&audio, &transcript, &status)
+			RETURNING audio_path, COALESCE(transcript_path,''), COALESCE(asr_job,'')`,
+			uid, id).Scan(&audio, &transcript, &job)
 	})
 	if postgres.IsNoRows(err) {
 		return apperr.Conflict(ErrMeetingBusy, "the recording is not in the queue or being processed")
 	}
 	if err != nil {
 		return err
+	}
+	// the recognition of the lane stops with the meeting instead of reading audio nobody waits for
+	if job != "" && s.ASRBatch != nil {
+		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		if err := s.ASRBatch.CancelJob(cctx, job); err != nil {
+			slog.WarnContext(ctx, "meeting: cancel job", "meeting", id, "err", err)
+		}
+		cancel()
 	}
 	if audio != "" {
 		_ = s.Space.Delete(ctx, uid, audio)
@@ -624,25 +632,21 @@ func (s *Service) RunMeeting(ctx context.Context, j *MeetingJob) error {
 		}
 	}
 	if transcript == "" {
-		rc, f, err := s.Space.Open(ctx, j.UserID, j.AudioPath)
-		if err != nil {
-			return s.failMeeting(ctx, j, "asr", err)
-		}
-		tctx, cancel := context.WithTimeout(ctx, s.MeetingCfg.ASRTimeout)
 		started := time.Now()
-		tr, err := s.ASRBatch.TranscribeLong(tctx, rc, filepath.Base(f.Path), j.Language)
-		cancel()
-		rc.Close()
+		tr, err := s.recognize(ctx, j)
 		// FTR.NAB.MEM-0003 R9: every recognition, successful or not, leaves a row in the audit
-		if err != nil {
+		switch {
+		case errors.Is(err, asr.ErrJobCancelled):
+			// the meeting was dropped while the model read it: nothing is saved, nothing failed
+			s.auditRecognition(ctx, j, started, nil, "cancelled")
+			return nil
+		case err != nil:
 			s.auditRecognition(ctx, j, started, nil, "asr")
-		} else if strings.TrimSpace(tr.Text) == "" {
-			s.auditRecognition(ctx, j, started, tr, "no_words")
-		} else {
-			s.auditRecognition(ctx, j, started, tr, "")
-		}
-		if err != nil {
 			return s.failMeeting(ctx, j, "asr", err)
+		case strings.TrimSpace(tr.Text) == "":
+			s.auditRecognition(ctx, j, started, tr, "no_words")
+		default:
+			s.auditRecognition(ctx, j, started, tr, "")
 		}
 		if s.MeetingCfg.MaxMinutes > 0 && tr.Duration > float64(s.MeetingCfg.MaxMinutes*60) {
 			return s.failMeeting(ctx, j, "asr", fmt.Errorf("the recording is longer than %d minutes", s.MeetingCfg.MaxMinutes))
@@ -717,6 +721,67 @@ func (s *Service) RunMeeting(ctx context.Context, j *MeetingJob) error {
 	metrics.Meetings.WithLabelValues(MeetingReady).Inc()
 	metrics.MeetingCost.Add(cost)
 	return nil
+}
+
+// recognize runs a recording through the batch lane as a job (FTR.NAB.MEM-0003 tech §2): the audio goes
+// to the recogniser once, then the worker asks how the recognition is going instead of holding a request
+// for an hour. A job the recogniser forgot — it restarted — is submitted again with the same key, and the
+// attempt in the key makes a retry of the meeting a new job.
+func (s *Service) recognize(ctx context.Context, j *MeetingJob) (*asr.Transcript, error) {
+	tctx, cancel := context.WithTimeout(ctx, s.MeetingCfg.ASRTimeout)
+	defer cancel()
+	key := fmt.Sprintf("%s/%d", j.ID, j.Attempts)
+	cancelled := func(ctx context.Context) (bool, error) { return s.meetingCancelled(ctx, j) }
+
+	for attempt := 0; ; attempt++ {
+		job, err := s.submitMeeting(tctx, j, key)
+		if err != nil {
+			return nil, err
+		}
+		s.setJob(ctx, j, job.ID)
+		tr, err := s.ASRBatch.WaitLong(tctx, job.ID, s.MeetingCfg.ASRPoll, cancelled)
+		if errors.Is(err, asr.ErrJobUnknown) && attempt == 0 {
+			// the recogniser restarted and forgot the job: the recording is still in the space
+			continue
+		}
+		return tr, err
+	}
+}
+
+// submitMeeting opens the audio of the meeting and hands it to the recogniser.
+func (s *Service) submitMeeting(ctx context.Context, j *MeetingJob, key string) (*asr.Job, error) {
+	rc, f, err := s.Space.Open(ctx, j.UserID, j.AudioPath)
+	if err != nil {
+		return nil, err
+	}
+	defer rc.Close()
+	return s.ASRBatch.SubmitLong(ctx, rc, filepath.Base(f.Path), j.Language, key)
+}
+
+// setJob remembers the job of the recording: the api cancels it when the user drops the meeting.
+func (s *Service) setJob(ctx context.Context, j *MeetingJob, id string) {
+	if err := s.as(ctx, j.UserID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx,
+			`UPDATE comm_meetings SET asr_job = $2, asr_job_at = now(), updated_at = now() WHERE id = $1`,
+			j.ID, id)
+		return err
+	}); err != nil {
+		slog.WarnContext(ctx, "meeting: job", "meeting", j.ID, "err", err)
+	}
+}
+
+// meetingCancelled tells the wait that the user dropped the meeting: the recognition dies with it.
+func (s *Service) meetingCancelled(ctx context.Context, j *MeetingJob) (bool, error) {
+	var status string
+	if err := s.as(ctx, j.UserID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT status FROM comm_meetings WHERE id = $1`, j.ID).Scan(&status)
+	}); err != nil {
+		if postgres.IsNoRows(err) {
+			return true, nil // the meeting is gone: nothing to save
+		}
+		return false, err
+	}
+	return status == MeetingCancelled, nil
 }
 
 func (j *MeetingJob) setDuration(ctx context.Context, s *Service, seconds int) {
@@ -951,6 +1016,7 @@ func (s *Service) SweepMeetings(ctx context.Context) error {
 	}
 	var list []wake
 	var gone []expired
+	var orphan []string
 	stuck := s.MeetingCfg.ASRTimeout + 10*time.Minute
 	err := postgres.AsMaintenance(ctx, s.Pool, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `SELECT user_id, id FROM comm_meetings WHERE status = 'queued' AND queued_at < now() - interval '1 minute' LIMIT 100`)
@@ -969,7 +1035,29 @@ func (s *Service) SweepMeetings(ctx context.Context) error {
 		if err := rows.Err(); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE comm_meetings SET status = 'queued', available_at = now(), updated_at = now()
+		// a recording stuck longer than the limit of its job loses that job: the lane must not read audio
+		// that nobody waits for (tech §2)
+		rows, err = tx.Query(ctx, `SELECT COALESCE(asr_job,'') FROM comm_meetings
+			WHERE status IN ('transcribing','summarizing') AND updated_at < now() - $1::interval`, stuck.String())
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var job string
+			if err := rows.Scan(&job); err != nil {
+				rows.Close()
+				return err
+			}
+			if job != "" {
+				orphan = append(orphan, job)
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE comm_meetings SET status = 'queued', available_at = now(), asr_job = NULL,
+			asr_job_at = NULL, updated_at = now()
 			WHERE status IN ('transcribing','summarizing') AND updated_at < now() - $1::interval`, stuck.String()); err != nil {
 			return err
 		}
@@ -998,6 +1086,15 @@ func (s *Service) SweepMeetings(ctx context.Context) error {
 	}
 	for _, e := range gone {
 		_ = s.Space.Delete(ctx, e.uid, e.path)
+	}
+	if len(orphan) > 0 && s.ASRBatch != nil {
+		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		for _, job := range orphan {
+			if err := s.ASRBatch.CancelJob(cctx, job); err != nil {
+				slog.WarnContext(ctx, "meeting: cancel orphan job", "job", job, "err", err)
+			}
+		}
+		cancel()
 	}
 	if s.Bus != nil {
 		for _, w := range list {
@@ -1035,7 +1132,7 @@ func (s *Service) DeleteMeetingAudio(ctx context.Context, uid uuid.UUID, meeting
 
 // auditRecognition writes the row of a meeting recognition to the audit (FTR.NAB.MEM-0003 R9): the lane, the
 // engine, the model and the length of the tape, never the text and never the audio. class is empty on success.
-func (s *Service) auditRecognition(ctx context.Context, j *MeetingJob, started time.Time, tr *whisper.Transcript, class string) {
+func (s *Service) auditRecognition(ctx context.Context, j *MeetingJob, started time.Time, tr *asr.Transcript, class string) {
 	if s.Ledger == nil {
 		return
 	}

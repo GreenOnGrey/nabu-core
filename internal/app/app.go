@@ -54,6 +54,7 @@ import (
 	"github.com/GreenOnGrey/nabu-core/internal/pkgsignals"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/agent"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/agent/operator"
+	"github.com/GreenOnGrey/nabu-core/internal/platform/asr"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/crypto"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/events"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/httpx"
@@ -64,7 +65,6 @@ import (
 	"github.com/GreenOnGrey/nabu-core/internal/platform/metrics"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/postgres"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/storage"
-	"github.com/GreenOnGrey/nabu-core/internal/platform/whisper"
 	"github.com/GreenOnGrey/nabu-core/internal/preview"
 	"github.com/GreenOnGrey/nabu-core/internal/proxies"
 	"github.com/GreenOnGrey/nabu-core/internal/relay"
@@ -195,9 +195,9 @@ func newCore(ctx context.Context, cfg *config.Config) (*core, error) {
 	c.comm.Space = c.space
 	c.comm.Bus = producer
 	c.comm.MeetingCfg = comm.MeetingConfig{MaxBytes: cfg.MeetingMaxBytes, MaxMinutes: cfg.MeetingMaxMinutes, ASRTimeout: cfg.MeetingASRTimeout,
-		TranscriptTTL: cfg.MeetingTranscriptTTL, Retries: cfg.MeetingRetries, SummaryChars: cfg.MeetingSummaryChars}
+		ASRPoll: cfg.MeetingASRPoll, TranscriptTTL: cfg.MeetingTranscriptTTL, Retries: cfg.MeetingRetries, SummaryChars: cfg.MeetingSummaryChars}
 	if cfg.ASRBatchURL != "" {
-		c.comm.ASRBatch = whisper.New(cfg.ASRBatchURL)
+		c.comm.ASRBatch = asr.New(cfg.ASRBatchURL)
 	}
 	c.comm.Complete = func(ctx context.Context, ch comm.Choice, system, user string) (string, float64, error) {
 		st, err := c.comm.LoadSettings(ctx)
@@ -257,8 +257,8 @@ func newCore(ctx context.Context, cfg *config.Config) (*core, error) {
 		// FTR.NAB.CHAT-0001 R20: 5 minutes of opus at up to 192 kbit/s
 		MaxVoiceSeconds: cfg.TranscribeMaxSeconds, QueueMax: cfg.ChatQueueMax, TurnTimeout: cfg.TurnTimeout}
 	if cfg.ASRURL != "" { // the site (api) and the voice messages of messengers (api, worker)
-		asr := whisper.New(cfg.ASRURL)
-		c.chatAPI.Whisper = asr
+		asr := asr.New(cfg.ASRURL)
+		c.chatAPI.ASR = asr
 		// FTR.NAB.CHAT-0007 R1: live dictation of the site goes through the same recogniser address.
 		c.chatAPI.Stream = asr
 	}
@@ -596,7 +596,7 @@ func RunAPI(ctx context.Context, cfg *config.Config, version string) error {
 			}
 		}}
 	pubCfg := PublicConfig{AuthProvider: prov.Kind(), ProviderLabel: prov.Label(), AllowedOrg: cfg.GitHubAllowedOrg, Languages: domain.Languages,
-		DefaultLanguage: cfg.DefaultLanguage, UploadMaxBytes: cfg.UploadMaxBytes, Voice: c.chatAPI.Whisper != nil, PreviewOffice: previews.Cfg.Enabled(),
+		DefaultLanguage: cfg.DefaultLanguage, UploadMaxBytes: cfg.UploadMaxBytes, Voice: c.chatAPI.ASR != nil, PreviewOffice: previews.Cfg.Enabled(),
 		VoiceMaxSeconds: c.chatAPI.MaxVoiceSeconds, TurnStaleSeconds: int(chat.TurnStale(cfg.TurnTimeout).Seconds()), Spaces: c.space.Enabled,
 		Version: version, BootstrapAdminsConfigured: len(cfg.BootstrapAdmins) > 0}
 	if prov.Kind() == "oidc" {
@@ -683,12 +683,12 @@ func RunAPI(ctx context.Context, cfg *config.Config, version string) error {
 			return actorOf(r.Context(), p.UserID)
 		}, c.models.ModelInfo)
 		// FTR.NAB.CHAT-0001 R22, FTR.NAB.MEM-0003 R8: the state of both lanes of the recognizer of speech
-		wc, _ := c.chatAPI.Whisper.(*whisper.Client)
-		var bc *whisper.Client
-		if b, ok := c.comm.ASRBatch.(*whisper.Client); ok {
+		wc, _ := c.chatAPI.ASR.(*asr.Client)
+		var bc *asr.Client
+		if b, ok := c.comm.ASRBatch.(*asr.Client); ok {
 			bc = b
 		}
-		r.Get("/voice", whisper.StatusHandlerLanes(cfg.ASRURL, cfg.ASRBatchURL, wc, bc))
+		r.Get("/voice", asr.StatusHandlerLanes(cfg.ASRURL, cfg.ASRBatchURL, wc, bc))
 		c.catalog.AdminRoutes(r, cfg.SecretsKey)
 		c.services.AdminRoutes(r)
 		c.profiles.AdminRoutes(r)

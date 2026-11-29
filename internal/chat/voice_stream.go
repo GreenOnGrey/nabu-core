@@ -20,8 +20,8 @@ import (
 
 	"github.com/GreenOnGrey/nabu-core/internal/apperr"
 	"github.com/GreenOnGrey/nabu-core/internal/ledger"
+	"github.com/GreenOnGrey/nabu-core/internal/platform/asr"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/httpx"
-	"github.com/GreenOnGrey/nabu-core/internal/platform/whisper"
 )
 
 // StreamClient opens live dictation at the recogniser: its base address becomes the WebSocket address of
@@ -29,7 +29,7 @@ import (
 // address means the deployment serves no dictation (FTR.NAB.CHAT-0007 R4).
 type StreamClient interface {
 	StreamURL() string
-	Check(ctx context.Context) (*whisper.Health, error)
+	Check(ctx context.Context) (*asr.Health, error)
 }
 
 // Dictation is what the site learns about live dictation (FTR.NAB.CHAT-0007 R3, R4): whether the stand

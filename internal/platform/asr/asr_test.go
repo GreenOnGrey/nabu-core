@@ -1,4 +1,4 @@
-package whisper
+package asr
 
 import (
 	"context"
@@ -64,7 +64,7 @@ func TestStatus(t *testing.T) {
 	}{
 		{"not configured", "", nil, `"configured":false,"ok":false`},
 		{"available", up.URL, New(up.URL), `"configured":true,"ok":true`},
-		{"not answering", down.URL, New(down.URL), `"error":"whisper: 502 Bad Gateway"`},
+		{"not answering", down.URL, New(down.URL), `"error":"asr: 502 Bad Gateway"`},
 	} {
 		rec := httptest.NewRecorder()
 		StatusHandler(c.url, c.client)(rec, httptest.NewRequest("GET", "/voice", nil))
