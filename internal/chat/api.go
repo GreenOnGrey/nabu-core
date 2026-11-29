@@ -79,6 +79,10 @@ type API struct {
 	Events   events.Publisher
 	S3       storage.Storage
 	Whisper  whisper.Transcriber
+	// Stream opens live dictation at the recogniser (FTR.NAB.CHAT-0007 R1); nil — no dictation.
+	Stream StreamClient
+	// voiceStreaming holds the dictation of each user: one at a time (FTR.NAB.CHAT-0007 R10).
+	voiceStreaming streamInFlight
 	// Ledger writes the row of a recognition to the audit (FTR.NAB.MEM-0003 R9); nil — no audit.
 	Ledger  *ledger.Ledger
 	MaxFile int64
@@ -485,6 +489,8 @@ func (a *API) Routes(r chi.Router, site bool) {
 			httpx.JSON(w, 200, map[string]string{"text": text})
 			return nil
 		}))
+		// FTR.NAB.CHAT-0007 R1: live dictation of the site; a WebSocket, not a JSON route.
+		r.Get("/voice/stream", h(a.voiceStream))
 	}
 	r.Get("/agent", h(func(w http.ResponseWriter, r *http.Request) error {
 		p, err := httpx.MustPrincipal(r)

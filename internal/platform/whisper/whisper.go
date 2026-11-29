@@ -51,12 +51,41 @@ type Health struct {
 	OK     bool   `json:"ok"`
 	Engine string `json:"engine"`
 	Model  string `json:"model"`
+	// Stream is the model of live dictation, absent when the lane serves none (FTR.NAB.CHAT-0007 R1).
+	Stream *StreamHealth `json:"stream,omitempty"`
+}
+
+// StreamHealth is the dictation model of the lane: its engine, its checkpoint and its readiness.
+type StreamHealth struct {
+	OK     bool   `json:"ok"`
+	Engine string `json:"engine"`
+	Model  string `json:"model"`
 }
 
 // Client talks to onerahmet/openai-whisper-asr-webservice (POST /asr).
 type Client struct {
 	url  string
 	http *http.Client
+}
+
+// StreamURL is the WebSocket address of live dictation (FTR.NAB.CHAT-0007 R1): the address of the lane with
+// the ws scheme and the path of the stream. Empty when the recogniser is not configured.
+func (c *Client) StreamURL() string {
+	if c.url == "" {
+		return ""
+	}
+	u, err := url.Parse(c.url)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	if u.Scheme == "https" {
+		u.Scheme = "wss"
+	} else {
+		u.Scheme = "ws"
+	}
+	u.Path = strings.TrimRight(u.Path, "/") + "/asr/stream"
+	u.RawQuery = ""
+	return u.String()
 }
 
 // New creates a client for the service at baseURL.
@@ -278,6 +307,13 @@ func StatusHandlerLanes(liveURL, batchURL string, live, batch *Client) http.Hand
 			return out
 		}
 		out["ok"], out["engine"], out["model"] = true, h.Engine, h.Model
+		// FTR.NAB.CHAT-0007 R8: the site learns whether dictation is on, and in which languages.
+		if h.Stream != nil {
+			out["stream"] = map[string]any{"configured": true, "ok": h.Stream.OK,
+				"engine": h.Stream.Engine, "model": h.Stream.Model, "languages": []string{"ru", "en"}}
+		} else {
+			out["stream"] = map[string]any{"configured": false, "languages": []string{}}
+		}
 		return out
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -285,7 +321,8 @@ func StatusHandlerLanes(liveURL, batchURL string, live, batch *Client) http.Hand
 		defer cancel()
 		liveOut := one(liveURL, live, ctx)
 		batchOut := one(batchURL, batch, ctx)
-		out := map[string]any{"configured": liveOut["configured"], "ok": liveOut["ok"], "live": liveOut, "batch": batchOut}
+		out := map[string]any{"configured": liveOut["configured"], "ok": liveOut["ok"], "live": liveOut, "batch": batchOut,
+			"stream": liveOut["stream"]}
 		if v, ok := liveOut["url"]; ok {
 			out["url"] = v
 		}

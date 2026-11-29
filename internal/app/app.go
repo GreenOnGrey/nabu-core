@@ -257,7 +257,10 @@ func newCore(ctx context.Context, cfg *config.Config) (*core, error) {
 		// FTR.NAB.CHAT-0001 R20: 5 minutes of opus at up to 192 kbit/s
 		MaxVoiceSeconds: cfg.TranscribeMaxSeconds, QueueMax: cfg.ChatQueueMax, TurnTimeout: cfg.TurnTimeout}
 	if cfg.ASRURL != "" { // the site (api) and the voice messages of messengers (api, worker)
-		c.chatAPI.Whisper = whisper.New(cfg.ASRURL)
+		asr := whisper.New(cfg.ASRURL)
+		c.chatAPI.Whisper = asr
+		// FTR.NAB.CHAT-0007 R1: live dictation of the site goes through the same recogniser address.
+		c.chatAPI.Stream = asr
 	}
 	c.chatAPI.Skills = func(ctx context.Context, uid uuid.UUID) ([]chat.Skill, error) {
 		return ChatSkills(ctx, c.catalog, c.groups, uid)
