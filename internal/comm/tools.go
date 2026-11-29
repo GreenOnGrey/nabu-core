@@ -136,10 +136,10 @@ func (s *Service) Tools(noteURL func(id uuid.UUID) string, today func(ctx contex
 				return b.String(), nil
 			}},
 		{Name: "commitment_list", ReadOnly: true, Available: available,
-			Description: "List the user's commitments found in their communications: what the user owes (mine) and what is owed to the user (theirs), with due days.",
+			Description: "List the user's commitments found in their communications: what the user owes (mine), what is owed to the user (theirs) and what the chosen subordinates owe (subordinate), with due days.",
 			InputSchema: mcp.Schema(map[string]any{
 				"state":     map[string]any{"type": "string", "enum": []string{"open", "closed", "all"}, "description": "Default open"},
-				"direction": map[string]any{"type": "string", "enum": []string{"mine", "theirs"}},
+				"direction": map[string]any{"type": "string", "enum": []string{"mine", "theirs", "subordinate"}},
 				"person":    map[string]any{"type": "string", "description": "A name or an email"},
 				"dueBefore": map[string]any{"type": "string", "description": "Due before this date, YYYY-MM-DD"},
 			}),
@@ -223,7 +223,7 @@ func (s *Service) Tools(noteURL func(id uuid.UUID) string, today func(ctx contex
 			InputSchema: mcp.Schema(map[string]any{
 				"text":      map[string]any{"type": "string", "description": "What to do, one sentence"},
 				"direction": map[string]any{"type": "string", "enum": []string{Mine, Theirs}, "description": "mine when the user owes it, theirs when it is owed to the user"},
-				"person":    map[string]any{"type": "string", "description": "The other side: a name or an email; omit when there is none"},
+				"person":    map[string]any{"type": "string", "description": "The other side: a name or an email; a name not in the memory creates a person without an email (FTR.NAB.MEM-0003 R6); omit when there is none"},
 				"due":       map[string]any{"type": "string", "description": "The due day YYYY-MM-DD; omit when there is none"},
 			}, "text", "direction"),
 			Handler: func(ctx context.Context, g mcp.Grant, args json.RawMessage) (string, error) {
@@ -251,7 +251,8 @@ func (s *Service) Tools(noteURL func(id uuid.UUID) string, today func(ctx contex
 					case len(exact) == 0 && len(l) == 1:
 						cc.Person = &l[0].ID
 					case len(l) == 0:
-						return "", &mcp.ToolError{Msg: fmt.Sprintf("No person like %q in the collected communications: pass their email, or omit person and name them in the text.", p)}
+						// FTR.NAB.MEM-0003 R6: a person known only by a name is saved without an email
+						cc.PersonName = p
 					default:
 						names := make([]string, len(l))
 						for i, t := range l {

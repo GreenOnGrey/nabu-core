@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -62,7 +63,7 @@ func (s *Service) CollectTools(user func(ctx context.Context, uid uuid.UUID) Use
 			}}
 	}
 	return []mcp.Tool{
-		tool("comm_batch", "Get the batch of this run: the threads to process, how to read each, the note already saved for a thread, the open commitments with the participants and the commitments saved in the chat (fromChat). Call it first.",
+		tool("comm_batch", "Get the batch of this run: the threads to process, how to read each, the note already saved for a thread, all open commitments of the user (the participants of the batch first) and the commitments saved in the chat (fromChat). Call it first.",
 			mcp.Schema(map[string]any{}),
 			func(ctx context.Context, g mcp.Grant, b *Batch, ad collect.Adapter, _ json.RawMessage) (string, error) {
 				info := UserInfo{Timezone: "UTC"}
@@ -93,7 +94,16 @@ func (s *Service) CollectTools(user func(ctx context.Context, uid uuid.UUID) Use
 					Timezone        string           `json:"timezone"`
 					Threads         []threadOut      `json:"threads"`
 					OpenCommitments []map[string]any `json:"openCommitments"`
-				}{UserEmail: info.Email, Today: s.clock().In(loc).Format(dateLayout), Timezone: loc.String(), OpenCommitments: []map[string]any{}}
+					Subordinates    []map[string]any `json:"subordinates"`
+				}{UserEmail: info.Email, Today: s.clock().In(loc).Format(dateLayout), Timezone: loc.String(), OpenCommitments: []map[string]any{},
+					Subordinates: []map[string]any{}}
+				for _, email := range b.Subordinates {
+					item := map[string]any{"email": email}
+					if name, err := s.personName(ctx, g.UserID, email); err == nil && name != "" {
+						item["name"] = name
+					}
+					out.Subordinates = append(out.Subordinates, item)
+				}
 				people := map[string]bool{}
 				err = s.as(ctx, g.UserID, func(tx pgx.Tx) error {
 					for _, t := range b.Threads {
@@ -154,16 +164,39 @@ func (s *Service) CollectTools(user func(ctx context.Context, uid uuid.UUID) Use
 				if err != nil {
 					return "", &mcp.ToolError{Msg: "batch_unreadable: the batch could not be read"}
 				}
-				if open, err := s.Commitments(ctx, g.UserID, CommitmentFilter{State: Open, WithNote: true}, 200); err == nil {
-					for _, c := range open {
-						if c.Person == nil || !people[strings.ToLower(c.Person.Email)] {
-							continue
+				// FTR.NAB.MEM-0002 R1: all open commitments of the user, up to 300, the participants of the batch
+				// first, then by the due day and the date of creation. The model needs them to close a promise
+				// made in another thread and to link a new one to an old one instead of saving a duplicate.
+				if open, err := s.Commitments(ctx, g.UserID, CommitmentFilter{State: Open, WithNote: true}, 500); err == nil {
+					sort.SliceStable(open, func(i, j int) bool {
+						pi := open[i].Person != nil && people[strings.ToLower(open[i].Person.Email)]
+						pj := open[j].Person != nil && people[strings.ToLower(open[j].Person.Email)]
+						if pi != pj {
+							return pi
 						}
-						item := map[string]any{"id": c.ID, "text": c.Text, "direction": c.Direction, "person": c.Person.Email}
+						if (open[i].Due == nil) != (open[j].Due == nil) {
+							return open[i].Due != nil
+						}
+						if open[i].Due != nil && !open[i].Due.Equal(open[j].Due.Time) {
+							return open[i].Due.Before(open[j].Due.Time)
+						}
+						return open[i].CreatedAt.Before(open[j].CreatedAt)
+					})
+					for _, c := range open {
+						item := map[string]any{"id": c.ID, "text": c.Text, "direction": c.Direction}
+						switch {
+						case c.Person != nil && c.Person.Email != "":
+							item["person"] = c.Person.Email
+						case c.Person != nil:
+							item["personName"] = c.Person.Label
+						}
 						if c.Due != nil {
 							item["due"] = c.Due.Format(dateLayout)
 						}
 						out.OpenCommitments = append(out.OpenCommitments, item)
+						if len(out.OpenCommitments) >= maxOpenCommitments {
+							break
+						}
 					}
 				}
 				// the commitments from the chat the collector may find in mail: any person, the newest first
@@ -285,16 +318,16 @@ func (s *Service) CollectTools(user func(ctx context.Context, uid uuid.UUID) Use
 				_ = s.as(ctx, g.UserID, func(tx pgx.Tx) error { return s.countBatch(ctx, tx, g.UserID, b.ID, notes, res.NewMessages) })
 				return fmt.Sprintf("Saved the note of %s (new messages: %d).", t.Key, res.NewMessages), nil
 			}),
-		tool("commitment_save", "Save a commitment found in a thread of the batch, after its note is saved: who owes what to whom. direction is mine when the user owes, theirs when it is owed to the user.",
+		tool("commitment_save", "Save a commitment found in a thread of the batch, after its note is saved: who owes what to whom. direction is mine when the user owes, theirs when it is owed to the user, subordinate when a chosen subordinate owes.",
 			mcp.Schema(map[string]any{
 				"threadKey":      map[string]any{"type": "string"},
 				"dayKey":         map[string]any{"type": "string"},
 				"text":           map[string]any{"type": "string", "description": "What to do, one sentence"},
-				"direction":      map[string]any{"type": "string", "enum": []string{Mine, Theirs}},
+				"direction":      map[string]any{"type": "string", "enum": []string{Mine, Theirs, Subordinate}},
 				"personEmail":    map[string]any{"type": "string", "description": "The other side: a participant of the thread"},
 				"due":            map[string]any{"type": "string", "description": "The due day YYYY-MM-DD when the text names it; omit otherwise"},
 				"basisMessageId": map[string]any{"type": "string", "description": "The message the commitment comes from"},
-				"sameAs":         map[string]any{"type": "string", "description": "The id of an open commitment of the batch with fromChat that is this same commitment: it is linked to the thread instead of a second one"},
+				"sameAs":         map[string]any{"type": "string", "description": "The id of any open commitment of the batch that is this same commitment: it is linked to the thread instead of a second one"},
 			}, "threadKey", "text", "direction"),
 			func(ctx context.Context, g mcp.Grant, b *Batch, _ collect.Adapter, args json.RawMessage) (string, error) {
 				var in struct {
@@ -324,6 +357,9 @@ func (s *Service) CollectTools(user func(ctx context.Context, uid uuid.UUID) Use
 						return "", &mcp.ToolError{Msg: "due is YYYY-MM-DD"}
 					}
 					sc.Due = &d
+				}
+				if sc.Direction == Subordinate && !b.isSubordinate(sc.PersonEmail) {
+					return "", &mcp.ToolError{Msg: "not_a_subordinate: direction subordinate needs the person of the commitment among the subordinates of this batch; use mine or theirs otherwise"}
 				}
 				if in.SameAs != "" {
 					same, err := uuid.Parse(in.SameAs)
@@ -364,25 +400,20 @@ func (s *Service) CollectTools(user func(ctx context.Context, uid uuid.UUID) Use
 					return "", denied("commitment_basis_not_in_batch: the message " + in.BasisMessageID + " is not in the batch of this run: pass basisMessageId of a message that shows the commitment is done, from any thread of the batch (" + b.threadHint() + ")")
 				}
 				basis := in.BasisMessageID
-				// only an open commitment with a participant of the batch — what comm_batch listed
-				people := map[string]bool{}
-				for _, th := range b.Threads {
-					for _, p := range th.Participants {
-						people[strings.ToLower(p)] = true
-					}
-				}
+				// FTR.NAB.MEM-0002 R2: any open commitment of the user may be closed; the basis is what comes from
+				// the batch. The promise may have been made in another thread or by another person.
 				open, err := s.Commitments(ctx, g.UserID, CommitmentFilter{State: Open}, 500)
 				if err != nil {
 					return "", &mcp.ToolError{Msg: "commitments_unreadable: the commitments could not be read"}
 				}
 				listed := false
 				for _, c := range open {
-					if c.ID == id && c.Person != nil && people[strings.ToLower(c.Person.Email)] {
+					if c.ID == id {
 						listed = true
 					}
 				}
 				if !listed {
-					return "", denied("commitment_not_open: the commitment is not among the open commitments of this batch: pass commitmentId of an openCommitments item that comm_batch listed for a participant of a thread of this batch")
+					return "", denied("commitment_not_open: the commitment is not among the open commitments of the user: pass commitmentId of an openCommitments item, and basisMessageId of a message of this batch that shows it is done")
 				}
 				done := Done
 				c, err := s.UpdateCommitment(ctx, g.UserID, id, CommitmentPatch{State: &done, CloseBasisMessageID: basis}, ByCollector)

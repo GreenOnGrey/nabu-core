@@ -79,7 +79,26 @@ type CollectSettings struct {
 	// IncludeMuted are the muted groups of VK Teams collected all the same
 	// (FTR.NAB.ADM-0001 R8, tech §3.2).
 	IncludeMuted []string `json:"includeMuted"`
+	// Subordinates are the people whose promises the collection reports as the third direction (FTR.NAB.MEM-0002 R3).
+	Subordinates Subordinates `json:"subordinates"`
 }
+
+// Subordinates is the block «Commitments of subordinates» of the collection task: a switch and up to 20 people
+// with an email.
+type Subordinates struct {
+	Enabled bool          `json:"enabled"`
+	People  []Subordinate `json:"people"`
+}
+
+// Subordinate is a chosen person of the memory: id, address and the name for the interface.
+type Subordinate struct {
+	ID    uuid.UUID `json:"id"`
+	Email string    `json:"email"`
+	Name  string    `json:"name,omitempty"`
+}
+
+// MaxSubordinates bounds the block: a manager does not have more, and the batch of the collection stays small.
+const MaxSubordinates = 20
 
 // DigestDaySettings are the settings of "Daily summary".
 type DigestDaySettings struct {
@@ -99,7 +118,7 @@ func defaultSettings(kind string) any {
 	switch kind {
 	case KindCollect:
 		return &CollectSettings{Sources: []SourceRef{}, Interval: "1h", Exclusions: Exclusions{Senders: []string{}, Folders: []string{}, Chats: []string{}},
-			IncludeMuted: []string{}}
+			IncludeMuted: []string{}, Subordinates: Subordinates{People: []Subordinate{}}}
 	case KindDigestDay:
 		return &DigestDaySettings{Time: "09:00", Days: []int{1, 2, 3, 4, 5}, Channel: domain.ChannelWeb}
 	}
@@ -156,6 +175,68 @@ func cronDay(d int) (int, error) {
 		return 0, apperr.Unprocessable("invalid_day", "a day is 1 (Monday) to 7 (Sunday)").With("field", "days")
 	}
 	return d % 7, nil
+}
+
+// cleanSubordinates validates the chosen subordinates (FTR.NAB.MEM-0002 R3): at most 20 people of the user's
+// memory, each with an email; duplicates are collapsed. The email and the name are read from the memory, not taken
+// from the request, so the batch always carries the current address of the person.
+func (s *Service) cleanSubordinates(ctx context.Context, uid uuid.UUID, in []Subordinate) ([]Subordinate, error) {
+	out := []Subordinate{}
+	ids := []uuid.UUID{}
+	seen := map[uuid.UUID]bool{}
+	for _, p := range in {
+		if p.ID == uuid.Nil || seen[p.ID] {
+			continue
+		}
+		seen[p.ID] = true
+		ids = append(ids, p.ID)
+		out = append(out, Subordinate{ID: p.ID})
+	}
+	if len(out) > MaxSubordinates {
+		return nil, apperr.Unprocessable("invalid_subordinate", fmt.Sprintf("at most %d subordinates are chosen", MaxSubordinates)).With("field", "subordinates")
+	}
+	if len(out) == 0 {
+		return out, nil
+	}
+	type person struct{ email, name string }
+	found := map[uuid.UUID]person{}
+	err := postgres.AsUser(ctx, s.Pool, uid, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT id, COALESCE(email,''), COALESCE(name,'') FROM comm_people WHERE user_id = $1 AND id = ANY($2)`, uid, ids)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id uuid.UUID
+			var p person
+			if err := rows.Scan(&id, &p.email, &p.name); err != nil {
+				return err
+			}
+			found[id] = p
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
+	emails := map[string]bool{}
+	kept := out[:0]
+	for _, p := range out {
+		x, ok := found[p.ID]
+		if !ok {
+			return nil, apperr.Unprocessable("invalid_subordinate", "the person is not in the memory of communications").With("field", "subordinates")
+		}
+		if strings.TrimSpace(x.email) == "" {
+			return nil, apperr.Unprocessable("invalid_subordinate", "a subordinate needs an email: the collector matches participants by address").With("field", "subordinates")
+		}
+		email := strings.ToLower(strings.TrimSpace(x.email))
+		if emails[email] {
+			continue
+		}
+		emails[email] = true
+		kept = append(kept, Subordinate{ID: p.ID, Email: email, Name: x.name})
+	}
+	return kept, nil
 }
 
 // memoryPlan validates the settings of a memory task and gives its cron,
@@ -215,6 +296,11 @@ func (s *Service) memoryPlan(ctx context.Context, uid uuid.UUID, kind string, ra
 				return "", "", nil, apperr.Unprocessable("invalid_exclusion", "a muted group is a chat of VK Teams: "+x).With("field", "includeMuted")
 			}
 		}
+		people, err := s.cleanSubordinates(ctx, uid, v.Subordinates.People)
+		if err != nil {
+			return "", "", nil, err
+		}
+		v.Subordinates.People = people
 	case *DigestDaySettings:
 		h, m, e := parseClock(v.Time)
 		if e != nil {

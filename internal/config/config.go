@@ -177,7 +177,19 @@ type Config struct {
 
 	UploadMaxBytes int64
 	WhisperURL     string
-	PiVersion      string
+	// ASRURL is the live lane of the recogniser (voice messages), ASRBatchURL the batch lane (meetings); the old
+	// WHISPER_URL remains an alias of ASRURL (FTR.NAB.MEM-0003 tech §7).
+	ASRURL      string
+	ASRBatchURL string
+	PiVersion   string
+	// FTR.NAB.MEM-0003: the limits of a recording of a meeting.
+	MeetingMaxBytes      int64
+	MeetingMaxMinutes    int
+	MeetingASRTimeout    time.Duration
+	MeetingConcurrency   int
+	MeetingRetries       int
+	MeetingTranscriptTTL time.Duration
+	MeetingSummaryChars  int
 	// FTR.NAB.CHAT-0001: the longest voice recording (R20), the extra root
 	// of GigaChat's certificates (R13) and the schedule of the refresh of the
 	// models of connections (R10).
@@ -204,6 +216,16 @@ type Config struct {
 	BootstrapLLMKey  string
 	BootstrapLLMURL  string
 	BootstrapLLMType string
+}
+
+// envAny reads the first of the variables that is set.
+func envAny(keys []string, def string) string {
+	for _, k := range keys {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v
+		}
+	}
+	return def
 }
 
 func env(k, def string) string {
@@ -411,7 +433,7 @@ func Load() (*Config, error) {
 		SandboxExecutor: env("SANDBOX_EXECUTOR", "none"), SandboxNamespace: env("SANDBOX_NAMESPACE", "nabu-sandboxes"),
 		SandboxImage: os.Getenv("SANDBOX_IMAGE"), SandboxIdleTimeout: p.dur("SANDBOX_IDLE_TIMEOUT", "30m"),
 		SandboxCPU: env("SANDBOX_CPU", "1"), SandboxMemory: env("SANDBOX_MEMORY", "1Gi"),
-		SpaceQuota: p.bytes("SPACE_QUOTA", "5GB"), SandboxEgressAllow: list("SANDBOX_EGRESS_ALLOW"),
+		SpaceQuota: p.bytes("SPACE_QUOTA", "20GB"), SandboxEgressAllow: list("SANDBOX_EGRESS_ALLOW"),
 		SandboxExclude:  append([]string{"node_modules/", ".venv/", "__pycache__/", "*.tmp"}, list("SANDBOX_EXCLUDE")...),
 		SandboxProfiles: p.pairs("SANDBOX_PROFILES"), SandboxDefaults: p.pairs("SANDBOX_DEFAULTS"),
 		SandboxInitImage: os.Getenv("SANDBOX_INIT_IMAGE"), SandboxCustomImages: p.bool("SANDBOX_CUSTOM_IMAGES", false),
@@ -449,8 +471,15 @@ func Load() (*Config, error) {
 		RunFilesUploadTTL: p.dur("RUN_FILES_UPLOAD_TTL", "1h"), RunFilesKeep: p.dur("RUN_FILES_KEEP", "24h"),
 		RunChangesTimeout: p.dur("RUN_CHANGES_TIMEOUT", "2m"), EgressURL: strings.TrimRight(os.Getenv("EGRESS_URL"), "/"),
 		EgressListen: env("EGRESS_LISTEN", ":3128"), UploadMaxBytes: p.bytes("UPLOAD_MAX_BYTES", "50MB"),
-		WhisperURL: os.Getenv("WHISPER_URL"), PiVersion: env("PI_VERSION", "dev"),
+		WhisperURL:           strings.TrimRight(envAny([]string{"ASR_URL", "WHISPER_URL"}, ""), "/"),
+		ASRURL:               strings.TrimRight(envAny([]string{"ASR_URL", "WHISPER_URL"}, ""), "/"),
+		ASRBatchURL:          strings.TrimRight(envAny([]string{"ASR_BATCH_URL", "ASR_URL", "WHISPER_URL"}, ""), "/"),
+		PiVersion:            env("PI_VERSION", "dev"),
 		TranscribeMaxSeconds: p.int("TRANSCRIBE_MAX_SECONDS", 300), ChatQueueMax: p.int("CHAT_QUEUE_MAX", 10),
+		MeetingMaxBytes: p.bytes("MEETING_MAX_BYTES", "500MB"), MeetingMaxMinutes: p.int("MEETING_MAX_MINUTES", 120),
+		MeetingASRTimeout: p.dur("MEETING_ASR_TIMEOUT", "2h"), MeetingConcurrency: p.int("MEETING_CONCURRENCY", 1),
+		MeetingRetries: p.int("MEETING_RETRIES", 3), MeetingTranscriptTTL: p.dur("MEETING_TRANSCRIPT_TTL", "24h"),
+		MeetingSummaryChars:  p.int("MEETING_SUMMARY_CHARS", 60000),
 		StallDetectorEnabled: p.bool("STALL_DETECTOR_ENABLED", true), StallRepeatLimit: p.int("STALL_REPEAT_LIMIT", 5),
 		StallErrorLimit: p.int("STALL_ERROR_LIMIT", 5), StallWrapupTimeout: p.dur("STALL_WRAPUP_TIMEOUT", "2m"),
 		SubagentsEnabled: p.bool("SUBAGENTS_ENABLED", true), SubagentMaxParallel: p.int("SUBAGENT_MAX_PARALLEL", 4),

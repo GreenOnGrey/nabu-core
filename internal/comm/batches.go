@@ -28,6 +28,8 @@ type Batch struct {
 	Threads   []collect.Thread
 	Status    string
 	RunID     *uuid.UUID
+	// Subordinates are the emails chosen at the tick (FTR.NAB.MEM-0002 R3): the batch keeps the list it started with.
+	Subordinates []string
 }
 
 // thread is the thread of the batch by its key and day (FTR.NAB.CMN-0003 R6).
@@ -69,6 +71,17 @@ func (b *Batch) threadOf(messageID string) *collect.Thread {
 		}
 	}
 	return nil
+}
+
+// isSubordinate reports whether the email was chosen in the collection settings the batch was made with.
+func (b *Batch) isSubordinate(email string) bool {
+	email = strings.ToLower(strings.TrimSpace(email))
+	for _, e := range b.Subordinates {
+		if strings.EqualFold(e, email) {
+			return true
+		}
+	}
+	return false
 }
 
 // threadHint names the threads of the batch for a refusal: the collector sees
@@ -171,9 +184,13 @@ func (s *Service) NewThreads(ctx context.Context, uid, item uuid.UUID, source st
 // CreateBatches stores the threads of a tick in batches of size and remembers
 // the cursor to commit when all of them are done.
 func (s *Service) CreateBatches(ctx context.Context, uid uuid.UUID, taskRun *uuid.UUID, item uuid.UUID, source string, threads []collect.Thread,
-	backfill bool, size int, cursor string) ([]uuid.UUID, error) {
+	backfill bool, size int, cursor string, subordinates ...[]string) ([]uuid.UUID, error) {
 	if size <= 0 {
 		size = 20
+	}
+	subs := []string{}
+	if len(subordinates) > 0 && subordinates[0] != nil {
+		subs = subordinates[0]
 	}
 	var ids []uuid.UUID
 	err := s.as(ctx, uid, func(tx pgx.Tx) error {
@@ -197,8 +214,8 @@ func (s *Service) CreateBatches(ctx context.Context, uid uuid.UUID, taskRun *uui
 			end := min(i+size, len(threads))
 			b, _ := json.Marshal(threads[i:end])
 			var id uuid.UUID
-			if err := tx.QueryRow(ctx, `INSERT INTO comm_batches (user_id, task_run_id, item_id, source, backfill, threads) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
-				uid, taskRun, item, source, backfill, b).Scan(&id); err != nil {
+			if err := tx.QueryRow(ctx, `INSERT INTO comm_batches (user_id, task_run_id, item_id, source, backfill, threads, subordinates)
+				VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id`, uid, taskRun, item, source, backfill, b, subs).Scan(&id); err != nil {
 				return err
 			}
 			ids = append(ids, id)
@@ -208,7 +225,7 @@ func (s *Service) CreateBatches(ctx context.Context, uid uuid.UUID, taskRun *uui
 	return ids, err
 }
 
-const batchCols = `id, user_id, task_run_id, item_id, source, backfill, threads, status, run_id`
+const batchCols = `id, user_id, task_run_id, item_id, source, backfill, threads, status, run_id, subordinates`
 
 func scanBatch(row pgx.Row) (*Batch, error) { return scanBatchWith(row) }
 
@@ -216,7 +233,7 @@ func scanBatch(row pgx.Row) (*Batch, error) { return scanBatchWith(row) }
 func scanBatchWith(row pgx.Row, before ...any) (*Batch, error) {
 	var b Batch
 	var threads []byte
-	dst := append(before, &b.ID, &b.UserID, &b.TaskRunID, &b.ItemID, &b.Source, &b.Backfill, &threads, &b.Status, &b.RunID)
+	dst := append(before, &b.ID, &b.UserID, &b.TaskRunID, &b.ItemID, &b.Source, &b.Backfill, &threads, &b.Status, &b.RunID, &b.Subordinates)
 	if err := row.Scan(dst...); err != nil {
 		return nil, err
 	}

@@ -30,10 +30,10 @@ type DigestCardItem struct {
 
 var digestTexts = map[string]map[string]string{
 	"ru": {"day": "Не забыть сегодня", "week": "Не забыть на этой неделе", GroupOverdue: "Просрочено", GroupDue + "day": "Сегодня", GroupDue + "week": "На этой неделе",
-		GroupTheirs: "Мне должны", GroupUndated: "Без срока", "source": "источник", "until": "до", "hint": "Ответьте, что сделано: «1 и 2 сделал».",
+		GroupTheirs: "Мне должны", GroupUndated: "Без срока", GroupSubordinate: "Должны подчинённые", "source": "источник", "until": "до", "hint": "Ответьте, что сделано: «1 и 2 сделал».",
 		"titleday": "Сводка на день", "titleweek": "Сводка на неделю"},
 	"en": {"day": "Do not forget today", "week": "Do not forget this week", GroupOverdue: "Overdue", GroupDue + "day": "Today", GroupDue + "week": "This week",
-		GroupTheirs: "Owed to me", GroupUndated: "No due date", "source": "source", "until": "by", "hint": "Reply with what is done: “1 and 2 are done”.",
+		GroupTheirs: "Owed to me", GroupUndated: "No due date", GroupSubordinate: "Owed by my subordinates", "source": "source", "until": "by", "hint": "Reply with what is done: “1 and 2 are done”.",
 		"titleday": "Daily digest", "titleweek": "Weekly digest"},
 }
 

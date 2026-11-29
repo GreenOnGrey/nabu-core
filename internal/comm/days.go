@@ -17,10 +17,11 @@ import (
 
 // Levels of a record (FTR.NAB.MEM-0001 R1).
 const (
-	LevelDay    = "day"
-	LevelWeek   = "week"
-	LevelMonth  = "month"
-	LevelThread = "thread"
+	LevelDay     = "day"
+	LevelWeek    = "week"
+	LevelMonth   = "month"
+	LevelThread  = "thread"
+	LevelMeeting = "meeting"
 )
 
 // refreshNotes recounts the days, the period of the records of a day or a thread and the graph of their days.

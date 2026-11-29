@@ -23,6 +23,36 @@ type Transcriber interface {
 	Transcribe(ctx context.Context, audio io.Reader, filename, language string) (string, error)
 }
 
+// Segment is a part of a recording with its time on the tape (FTR.NAB.MEM-0003 R3).
+type Segment struct {
+	Start float64 `json:"start"`
+	End   float64 `json:"end"`
+	Text  string  `json:"text"`
+}
+
+// Transcript is the answer of the long-form recognition of a meeting: the text, the segments with timestamps and
+// the engine that answered.
+type Transcript struct {
+	Text     string    `json:"text"`
+	Segments []Segment `json:"segments"`
+	Language string    `json:"language"`
+	Engine   string    `json:"engine"`
+	Model    string    `json:"model"`
+	Duration float64   `json:"duration"`
+}
+
+// LongTranscriber recognizes a whole meeting from a stream: the batch lane of FTR.NAB.MEM-0003.
+type LongTranscriber interface {
+	TranscribeLong(ctx context.Context, audio io.Reader, filename, language string) (*Transcript, error)
+}
+
+// Health is the state of a lane of the recogniser.
+type Health struct {
+	OK     bool   `json:"ok"`
+	Engine string `json:"engine"`
+	Model  string `json:"model"`
+}
+
 // Client talks to onerahmet/openai-whisper-asr-webservice (POST /asr).
 type Client struct {
 	url  string
@@ -121,9 +151,83 @@ func query(language string) string {
 	return q.Encode()
 }
 
+// TranscribeLong recognizes a whole meeting from a stream (FTR.NAB.MEM-0003 R3): the audio is sent as it is read,
+// the answer carries the segments with their time on the tape. The caller sets the timeout in ctx.
+func (c *Client) TranscribeLong(ctx context.Context, audio io.Reader, filename, language string) (*Transcript, error) {
+	if c.url == "" {
+		return nil, fmt.Errorf("whisper: ASR_BATCH_URL is not configured")
+	}
+	pr, pw := io.Pipe()
+	mw := multipart.NewWriter(pw)
+	go func() {
+		fw, err := mw.CreateFormFile("audio_file", filename)
+		if err == nil {
+			_, err = io.Copy(fw, audio)
+		}
+		if cerr := mw.Close(); err == nil {
+			err = cerr
+		}
+		_ = pw.CloseWithError(err)
+	}()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url+"/asr?"+query(language), pr)
+	if err != nil {
+		_ = pr.Close()
+		return nil, err
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("whisper: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		return nil, fmt.Errorf("whisper: %s: %s", resp.Status, strings.TrimSpace(string(raw)))
+	}
+	var out Transcript
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 32<<20)).Decode(&out); err != nil {
+		return nil, fmt.Errorf("whisper: %w", err)
+	}
+	return &out, nil
+}
+
+// Check reads the health of the recogniser and the engine it runs (FTR.NAB.MEM-0003 R3, R8): the new service
+// answers /healthz with the engine and the model, older images answer /health and only the status.
+func (c *Client) Check(ctx context.Context) (*Health, error) {
+	if c.url == "" {
+		return nil, fmt.Errorf("whisper: the address is not configured")
+	}
+	for _, path := range []string{"/healthz", "/health"} {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.url+path, nil)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := c.http.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("whisper: %w", err)
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			if resp.StatusCode == http.StatusNotFound && path == "/healthz" {
+				continue
+			}
+			return nil, fmt.Errorf("whisper: %s", resp.Status)
+		}
+		out := &Health{OK: true}
+		_ = json.Unmarshal(body, out)
+		out.OK = true
+		return out, nil
+	}
+	return nil, fmt.Errorf("whisper: no health endpoint")
+}
+
 // Ping checks that the recognizer answers (FTR.NAB.CHAT-0001 R22): its health
 // endpoint answers 503 while the model loads, 200 when it is ready.
 func (c *Client) Ping(ctx context.Context) error {
+	if c.url == "" {
+		return fmt.Errorf("whisper: the address is not configured")
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.url+"/health", nil)
 	if err != nil {
 		return err
@@ -139,9 +243,8 @@ func (c *Client) Ping(ctx context.Context) error {
 	return nil
 }
 
-// StatusHandler serves the state of the recognizer for the settings of the
-// administration (FTR.NAB.CHAT-0001 R22): not configured, available, or not
-// answering with the reason.
+// StatusHandler serves the state of the live lane of the recognizer for the settings of the administration
+// (FTR.NAB.CHAT-0001 R22).
 func StatusHandler(url string, c *Client) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		out := map[string]any{"configured": url != "" && c != nil, "ok": false}
@@ -154,6 +257,40 @@ func StatusHandler(url string, c *Client) http.HandlerFunc {
 			} else {
 				out["ok"] = true
 			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(out)
+	}
+}
+
+// StatusHandlerLanes serves both lanes of the recogniser (FTR.NAB.MEM-0003 R3, R8): live for the voice messages and
+// batch for the recordings of meetings, each with its engine and model.
+func StatusHandlerLanes(liveURL, batchURL string, live, batch *Client) http.HandlerFunc {
+	one := func(url string, c *Client, ctx context.Context) map[string]any {
+		out := map[string]any{"configured": url != "" && c != nil, "ok": false}
+		if url == "" || c == nil {
+			return out
+		}
+		out["url"] = url
+		h, err := c.Check(ctx)
+		if err != nil {
+			out["error"] = err.Error()
+			return out
+		}
+		out["ok"], out["engine"], out["model"] = true, h.Engine, h.Model
+		return out
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		liveOut := one(liveURL, live, ctx)
+		batchOut := one(batchURL, batch, ctx)
+		out := map[string]any{"configured": liveOut["configured"], "ok": liveOut["ok"], "live": liveOut, "batch": batchOut}
+		if v, ok := liveOut["url"]; ok {
+			out["url"] = v
+		}
+		if e, ok := liveOut["error"]; ok {
+			out["error"] = e
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(out)

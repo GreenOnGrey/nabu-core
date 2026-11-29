@@ -24,6 +24,8 @@ func TestMaintenanceCallers(t *testing.T) {
 		"internal/comm/vectors.go:PendingVectors":    true,
 		"internal/comm/days.go:SnapshotLevels":       true,
 		"internal/comm/compact.go:CompactCandidates": true,
+		"internal/comm/meetings.go:ClaimMeeting":     true,
+		"internal/comm/meetings.go:SweepMeetings":    true,
 	}
 	root := filepath.Join("..", "..")
 	seen := map[string]bool{}

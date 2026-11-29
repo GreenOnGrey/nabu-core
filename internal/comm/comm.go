@@ -22,8 +22,11 @@ import (
 	"github.com/GreenOnGrey/nabu-core/internal/apperr"
 	"github.com/GreenOnGrey/nabu-core/internal/models"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/events"
+	"github.com/GreenOnGrey/nabu-core/internal/platform/kafka"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/metrics"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/postgres"
+	"github.com/GreenOnGrey/nabu-core/internal/platform/whisper"
+	"github.com/GreenOnGrey/nabu-core/internal/space"
 )
 
 // Limits of a note (tech §5.1).
@@ -127,9 +130,30 @@ type Service struct {
 	// CollectDefaults are MEMORY_RUN_TIMEOUT and MEMORY_BATCH_THREADS: the limits of the collection when the
 	// administrator did not set them (decision 52).
 	CollectDefaults Limits
-	vectors         atomic.Bool // the table of vectors exists (EnsureVectors)
-	now             func() time.Time
+	// The recordings of meetings (FTR.NAB.MEM-0003): the personal space stores the audio, the batch lane of the
+	// recogniser transcribes it, the model of the memory writes the summary, Kafka wakes the worker.
+	Space      *space.Service
+	ASRBatch   whisper.LongTranscriber
+	MeetingCfg MeetingConfig
+	Complete   MeetingCompleter
+	Bus        kafka.Publisher
+	vectors    atomic.Bool // the table of vectors exists (EnsureVectors)
+	now        func() time.Time
 }
+
+// MeetingConfig are the limits of the recordings of meetings (FTR.NAB.MEM-0003 tech §7).
+type MeetingConfig struct {
+	MaxBytes      int64
+	MaxMinutes    int
+	ASRTimeout    time.Duration
+	TranscriptTTL time.Duration
+	Retries       int
+	SummaryChars  int
+}
+
+// MeetingCompleter asks the model of the memory for the summary of a meeting; the choice is the one of the
+// compaction, else the one of the collection.
+type MeetingCompleter func(ctx context.Context, ch Choice, system, user string) (text string, costUSD float64, err error)
 
 func (s *Service) clock() time.Time {
 	if s.now != nil {

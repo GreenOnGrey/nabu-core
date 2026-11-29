@@ -35,10 +35,12 @@ const (
 	// communications (FTR.NAB.CMN-0003 arch §2); key — user id, so the
 	// batches of a user go one after another.
 	TopicMemoryCollect = "nabu.memory.collect"
+	// TopicMemoryMeeting wakes the worker for a recording of a meeting (FTR.NAB.MEM-0003 tech §4.2); key — user id.
+	TopicMemoryMeeting = "nabu.memory.meeting"
 )
 
 // AllTopics lists every topic of Nabu.
-var AllTopics = []string{TopicInbound, TopicOutbound, TopicTaskRun, TopicRuns, TopicMemoryCollect}
+var AllTopics = []string{TopicInbound, TopicOutbound, TopicTaskRun, TopicRuns, TopicMemoryCollect, TopicMemoryMeeting}
 
 // Publisher publishes keyed messages.
 type Publisher interface {

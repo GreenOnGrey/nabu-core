@@ -3,8 +3,11 @@ package comm
 import (
 	"context"
 	"fmt"
+	"slices"
+	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -16,8 +19,9 @@ import (
 
 // Directions and states of a commitment (R11).
 const (
-	Mine   = "mine"
-	Theirs = "theirs"
+	Mine        = "mine"
+	Theirs      = "theirs"
+	Subordinate = "subordinate"
 
 	Open      = "open"
 	Done      = "done"
@@ -27,11 +31,50 @@ const (
 	ByAgent     = "agent"
 	ByCollector = "collector"
 
-	// Where a commitment comes from (FTR.NAB.CMN-0003 tech, decision 57): found by the collector in a thread or
-	// created by the personal agent in the chat.
+	// Where a commitment comes from (FTR.NAB.CMN-0003 tech, decision 57): found by the collector in a thread,
+	// created by the personal agent in the chat, or confirmed by the user from a meeting (FTR.NAB.MEM-0003 R5).
 	OriginCollected = "collected"
 	OriginChat      = "chat"
+	OriginMeeting   = "meeting"
 )
+
+// directions is the set of directions a filter accepts; "" — all.
+func directions(v string) ([]string, error) {
+	var out []string
+	for _, d := range strings.Split(v, ",") {
+		switch d = strings.TrimSpace(d); d {
+		case "":
+		case Mine, Theirs, Subordinate:
+			if !slices.Contains(out, d) {
+				out = append(out, d)
+			}
+		default:
+			return nil, apperr.BadRequest("invalid_direction", "direction is mine, theirs or subordinate")
+		}
+	}
+	return out, nil
+}
+
+// commitText is the text a duplicate check compares: lower case, «ё» as «е», punctuation and extra spaces gone
+// (FTR.NAB.MEM-0002 R1, tech §3.1).
+func commitText(s string) string {
+	s = strings.ToLower(strings.ReplaceAll(s, "ё", "е"))
+	var b strings.Builder
+	lastSpace := true
+	for _, r := range s {
+		switch {
+		case unicode.IsLetter(r) || unicode.IsDigit(r):
+			b.WriteRune(r)
+			lastSpace = false
+		case unicode.IsSpace(r):
+			if !lastSpace {
+				b.WriteByte(' ')
+				lastSpace = true
+			}
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
 
 // Date is a calendar day in JSON: "2026-10-16".
 type Date struct{ time.Time }
@@ -99,13 +142,17 @@ type CommitmentFilter struct {
 const commitmentCols = `c.id, c.text, c.direction, c.due, c.state, c.closed_by, c.closed_at, c.note_id, COALESCE(n.title, ''), c.created_at,
 	c.origin, c.conversation_id,
 	p.id, COALESCE(NULLIF(p.name,''), p.email, ''), COALESCE(p.email, ''),
-	COALESCE((SELECT m.url FROM comm_note_messages m WHERE m.user_id = c.user_id AND m.note_id = c.note_id AND m.message_id = c.basis_message_id), ''),
+	COALESCE(NULLIF(CASE WHEN c.origin = 'meeting' AND c.note_id IS NOT NULL THEN
+		'/memory?tab=comm&note=' || c.note_id || '&t=' || COALESCE(NULLIF(split_part(c.basis_message_id, ':', 2), ''),
+			(SELECT p->>'at' FROM jsonb_array_elements(mm.proposals) p WHERE p->>'text' = c.text LIMIT 1), '0') END, ''),
+		(SELECT m.url FROM comm_note_messages m WHERE m.user_id = c.user_id AND m.note_id = c.note_id AND m.message_id = c.basis_message_id), ''),
 	-- the message that closed it may belong to another thread of the user
 	COALESCE((SELECT m.url FROM comm_note_messages m WHERE m.user_id = c.user_id AND m.message_id = c.close_basis_message_id
 		ORDER BY (m.note_id = c.note_id) DESC LIMIT 1), '')`
 
 const commitmentFrom = ` FROM commitments c LEFT JOIN comm_notes n ON n.user_id = c.user_id AND n.id = c.note_id
-	LEFT JOIN comm_people p ON p.id = c.person_id`
+	LEFT JOIN comm_people p ON p.id = c.person_id
+	LEFT JOIN comm_meetings mm ON mm.user_id = c.user_id AND mm.note_id = c.note_id`
 
 func scanCommitment(row pgx.Row, today time.Time) (*Commitment, error) {
 	var c Commitment
@@ -143,12 +190,14 @@ func listCommitments(ctx context.Context, tx pgx.Tx, uid uuid.UUID, f Commitment
 	default:
 		return nil, apperr.BadRequest("invalid_state", "state is open, closed or all")
 	}
-	switch f.Direction {
-	case "":
-	case Mine, Theirs:
-		add(`c.direction = ?`, f.Direction)
-	default:
-		return nil, apperr.BadRequest("invalid_direction", "direction is mine or theirs")
+	ds, err := directions(f.Direction)
+	if err != nil {
+		return nil, err
+	}
+	if len(ds) == 1 {
+		add(`c.direction = ?`, ds[0])
+	} else if len(ds) > 1 {
+		add(`c.direction = ANY(?)`, ds)
 	}
 	if f.Person != nil {
 		add(`c.person_id = ?`, *f.Person)
@@ -250,8 +299,8 @@ func (s *Service) SaveCommitment(ctx context.Context, uid uuid.UUID, in SaveComm
 	if in.Text == "" {
 		return uuid.Nil, apperr.Unprocessable("invalid_commitment", "the text is required")
 	}
-	if in.Direction != Mine && in.Direction != Theirs {
-		return uuid.Nil, apperr.Unprocessable("invalid_commitment", "direction is mine or theirs")
+	if in.Direction != Mine && in.Direction != Theirs && in.Direction != Subordinate {
+		return uuid.Nil, apperr.Unprocessable("invalid_commitment", "direction is mine, theirs or subordinate")
 	}
 	var id uuid.UUID
 	err := s.as(ctx, uid, func(tx pgx.Tx) error {
@@ -270,7 +319,36 @@ func (s *Service) SaveCommitment(ctx context.Context, uid uuid.UUID, in SaveComm
 		if err != nil {
 			return err
 		}
+		// the person of the promise, resolved before sameAs and the duplicate check compare it
+		var person *uuid.UUID
+		if email := strings.ToLower(strings.TrimSpace(in.PersonEmail)); strings.Contains(email, "@") {
+			pid, err := upsertPerson(ctx, tx, uid, email, in.PersonName)
+			if err != nil {
+				return err
+			}
+			person = &pid
+		}
 		if in.SameAs != nil {
+			// FTR.NAB.MEM-0002 R1: sameAs is any open commitment of the user; a commitment from the chat
+			// without a note is linked to the thread, one already in a note is returned as it is
+			var sameNote *uuid.UUID
+			var samePerson *uuid.UUID
+			var sameState, sameDirection string
+			err := tx.QueryRow(ctx, `SELECT note_id, person_id, state, direction FROM commitments WHERE user_id = $1 AND id = $2 FOR UPDATE`,
+				uid, *in.SameAs).Scan(&sameNote, &samePerson, &sameState, &sameDirection)
+			if postgres.IsNoRows(err) {
+				return apperr.Unprocessable("invalid_same_as", "sameAs is not a commitment of the user").With("field", "sameAs")
+			}
+			if err != nil {
+				return err
+			}
+			if sameState != Open || sameDirection != in.Direction || (samePerson != nil && person != nil && *samePerson != *person) {
+				return apperr.Unprocessable("invalid_same_as", "sameAs must be an open commitment of the same direction and person").With("field", "sameAs")
+			}
+			if sameNote != nil {
+				id = *in.SameAs
+				return nil
+			}
 			return linkChatCommitment(ctx, tx, uid, *in.SameAs, note, in)
 		}
 		err = tx.QueryRow(ctx, `SELECT id FROM commitments WHERE user_id = $1 AND note_id = $2 AND lower(`+postgres.Fold("text")+`) = lower(`+postgres.Fold("$3")+`)
@@ -280,6 +358,36 @@ func (s *Service) SaveCommitment(ctx context.Context, uid uuid.UUID, in SaveComm
 		}
 		if !postgres.IsNoRows(err) {
 			return err
+		}
+		// the exact duplicate anywhere in the user's open commitments (FTR.NAB.MEM-0002 R1, tech §3.1): the same
+		// words after normalization, the same direction and the same person. Without a person no duplicate is
+		// merged: two people may have promised the same thing.
+		if person != nil {
+			rows, err := tx.Query(ctx, `SELECT id, text FROM commitments WHERE user_id = $1 AND state = 'open' AND direction = $2 AND person_id = $3`,
+				uid, in.Direction, *person)
+			if err != nil {
+				return err
+			}
+			want := commitText(in.Text)
+			for rows.Next() {
+				var c struct {
+					id   uuid.UUID
+					text string
+				}
+				if err := rows.Scan(&c.id, &c.text); err != nil {
+					rows.Close()
+					return err
+				}
+				if commitText(c.text) == want {
+					rows.Close()
+					id = c.id
+					return nil
+				}
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				return err
+			}
 		}
 		// a commitment from the chat linked to this message keeps its own words: the thread read again does not
 		// add the collector's version of it (decision 57)
@@ -292,14 +400,6 @@ func (s *Service) SaveCommitment(ctx context.Context, uid uuid.UUID, in SaveComm
 			if !postgres.IsNoRows(err) {
 				return err
 			}
-		}
-		var person *uuid.UUID
-		if email := strings.ToLower(strings.TrimSpace(in.PersonEmail)); strings.Contains(email, "@") {
-			pid, err := upsertPerson(ctx, tx, uid, email, in.PersonName)
-			if err != nil {
-				return err
-			}
-			person = &pid
 		}
 		var due *time.Time
 		if in.Due != nil {
@@ -354,9 +454,11 @@ func linkChatCommitment(ctx context.Context, tx pgx.Tx, uid, id, note uuid.UUID,
 type ChatCommitment struct {
 	Text      string
 	Direction string
-	// Person is a person of the user's memory; PersonEmail adds a new one when no person matched.
+	// Person is a person of the user's memory; PersonEmail adds a new one when no person matched, PersonName
+	// finds or creates a person without an email (FTR.NAB.MEM-0003 R6).
 	Person      *uuid.UUID
 	PersonEmail string
+	PersonName  string
 	Due         *Date
 	// Conversation is where it was created; uuid.Nil for a run of a task.
 	Conversation uuid.UUID
@@ -375,7 +477,13 @@ func (s *Service) CreateCommitment(ctx context.Context, uid uuid.UUID, in ChatCo
 	err := s.as(ctx, uid, func(tx pgx.Tx) error {
 		person := in.Person
 		if email := strings.ToLower(strings.TrimSpace(in.PersonEmail)); person == nil && strings.Contains(email, "@") {
-			pid, err := upsertPerson(ctx, tx, uid, email, "")
+			pid, err := upsertPerson(ctx, tx, uid, email, in.PersonName)
+			if err != nil {
+				return err
+			}
+			person = &pid
+		} else if person == nil && strings.TrimSpace(in.PersonName) != "" {
+			pid, err := upsertPersonNamed(ctx, tx, uid, in.PersonName)
 			if err != nil {
 				return err
 			}
@@ -474,10 +582,11 @@ func (s *Service) UpdateCommitment(ctx context.Context, uid, id uuid.UUID, p Com
 
 // Digest groups of commitments.
 const (
-	GroupOverdue = "overdue"
-	GroupDue     = "due"
-	GroupTheirs  = "theirs"
-	GroupUndated = "undated"
+	GroupOverdue     = "overdue"
+	GroupDue         = "due"
+	GroupTheirs      = "theirs"
+	GroupUndated     = "undated"
+	GroupSubordinate = "subordinate"
 )
 
 // DigestItem is a commitment of a digest with its group.
@@ -504,6 +613,16 @@ func (s *Service) Digest(ctx context.Context, uid uuid.UUID, period string, toda
 	for _, c := range all {
 		var g string
 		switch {
+		// FTR.NAB.MEM-0002 R6: the subordinate block is separate from the personal items. It comes after them;
+		// the weekly digest adds the commitments without a day.
+		case c.Direction == Subordinate:
+			if c.Due != nil && c.Due.After(end) {
+				continue
+			}
+			if c.Due == nil && period != "week" {
+				continue
+			}
+			g = GroupSubordinate
 		case c.Due == nil:
 			if period != "week" {
 				continue
@@ -520,8 +639,20 @@ func (s *Service) Digest(ctx context.Context, uid uuid.UUID, period string, toda
 		}
 		groups[g] = append(groups[g], DigestItem{Commitment: c, Group: g})
 	}
+	// the subordinate items by the day: overdue first, those without a day last
+	sort.SliceStable(groups[GroupSubordinate], func(i, j int) bool {
+		a, b := groups[GroupSubordinate][i].Due, groups[GroupSubordinate][j].Due
+		switch {
+		case a == nil:
+			return false
+		case b == nil:
+			return true
+		default:
+			return a.Before(b.Time)
+		}
+	})
 	out := []DigestItem{}
-	for _, g := range []string{GroupOverdue, GroupDue, GroupTheirs, GroupUndated} {
+	for _, g := range []string{GroupOverdue, GroupDue, GroupTheirs, GroupUndated, GroupSubordinate} {
 		out = append(out, groups[g]...)
 	}
 	return out, nil
@@ -537,6 +668,9 @@ func noteRef(id *uuid.UUID) string {
 
 // maxChatCommitments bounds the commitments from the chat a batch shows the collector (decision 57).
 const maxChatCommitments = 50
+
+// maxOpenCommitments bounds all open commitments a batch shows the collector (FTR.NAB.MEM-0002 R1).
+const maxOpenCommitments = 300
 
 // chatCommitments are the open commitments from the chat without a note, the newest first.
 func (s *Service) chatCommitments(ctx context.Context, uid uuid.UUID, limit int) ([]Commitment, error) {

@@ -75,8 +75,14 @@ func TestChatCommitments(t *testing.T) {
 	if _, err := create.Handler(ctx, ga, []byte(`{"text":"Позвонить","direction":"mine","person":"иванов"}`)); err == nil || !strings.Contains(err.Error(), "Several people") {
 		t.Fatalf("an ambiguous person: %v", err)
 	}
-	if _, err := create.Handler(ctx, ga, []byte(`{"text":"Позвонить","direction":"mine","person":"Неизвестный"}`)); err == nil {
-		t.Fatal("an unknown person without an email passed")
+	// FTR.NAB.MEM-0003 R6: a person known only by a name is created without an email
+	if out, err := create.Handler(ctx, ga, []byte(`{"text":"Позвонить","direction":"mine","person":"Неизвестный"}`)); err != nil {
+		t.Fatalf("a person by a name: %q %v", out, err)
+	}
+	var nameOnly int
+	_ = pool.QueryRow(ctx, `SELECT count(*) FROM comm_people WHERE user_id = $1 AND name = 'Неизвестный' AND email IS NULL`, a).Scan(&nameOnly)
+	if nameOnly != 1 {
+		t.Fatalf("a person without an email was not created: %d", nameOnly)
 	}
 	if _, err := create.Handler(ctx, ga, []byte(`{"text":"Позвонить","direction":"later"}`)); err == nil {
 		t.Fatal("an unknown direction passed")
