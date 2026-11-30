@@ -950,18 +950,20 @@ func (s *Service) saveMeetingNote(ctx context.Context, j *MeetingJob, r *Meeting
 	last := at.Add(time.Duration(r.DurationSeconds) * time.Second)
 	err := s.as(ctx, j.UserID, func(tx pgx.Tx) error {
 		var exists bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM comm_notes WHERE user_id = $1 AND item_id = $2 AND source = 'meeting' AND thread_key = $2::text AND day_key = '')`,
-			j.UserID, j.ID).Scan(&exists); err != nil {
+		// `item_id` and `thread_key` take one value in two types: a parameter of Postgres has one type, and
+		// `$2` used bare and as `$2::text` is `42P08` (v0.3.40 failed every meeting here).
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM comm_notes WHERE user_id = $1 AND item_id = $2 AND source = 'meeting' AND thread_key = $3 AND day_key = '')`,
+			j.UserID, j.ID, j.ID.String()).Scan(&exists); err != nil {
 			return err
 		}
 		if exists {
-			return tx.QueryRow(ctx, `SELECT id FROM comm_notes WHERE user_id = $1 AND item_id = $2 AND source = 'meeting' AND thread_key = $2::text AND day_key = ''`,
-				j.UserID, j.ID).Scan(&note)
+			return tx.QueryRow(ctx, `SELECT id FROM comm_notes WHERE user_id = $1 AND item_id = $2 AND source = 'meeting' AND thread_key = $3 AND day_key = ''`,
+				j.UserID, j.ID, j.ID.String()).Scan(&note)
 		}
 		_, err := tx.Exec(ctx, `INSERT INTO comm_notes (id, user_id, item_id, source, thread_key, day_key, title, summary, level,
 			period_from, period_to, days, chars_in, first_at, last_at, message_count, time_precision)
-			VALUES ($1,$2,$3,'meeting',$3::text,'',$4,$5,'meeting',$6,$6,1,$7,$8,$9,0,'minute')`,
-			note, j.UserID, j.ID, r.Title, r.Summary, at, len([]rune(r.Summary)), at, last)
+			VALUES ($1,$2,$3,'meeting',$4,'',$5,$6,'meeting',$7,$7,1,$8,$9,$10,0,'minute')`,
+			note, j.UserID, j.ID, j.ID.String(), r.Title, r.Summary, at, len([]rune(r.Summary)), at, last)
 		if err != nil {
 			return err
 		}
