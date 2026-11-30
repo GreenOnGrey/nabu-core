@@ -368,14 +368,16 @@ func (s *Service) CancelMeeting(ctx context.Context, uid, id uuid.UUID) error {
 }
 
 // RetryMeeting queues a failed recording again; when its transcript is still alive only the summary is repeated
-// (FTR.NAB.MEM-0003 R2).
+// (FTR.NAB.MEM-0003 R2, qa MET-Q-07).
 func (s *Service) RetryMeeting(ctx context.Context, uid, id uuid.UUID) (*Meeting, error) {
-	var kind string
+	// Always `queued`: the worker takes a recording from the queue only, and it keeps the live transcript by itself
+	// (RunMeeting) instead of recognising the audio again. A `summarizing` row was taken by nobody and waited for the
+	// sweep of a stuck recording — two hours of nothing after «Повторить».
+	var retried uuid.UUID
 	err := s.as(ctx, uid, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `UPDATE comm_meetings SET status = CASE WHEN transcript_path IS NOT NULL AND transcript_until > now()
-				THEN 'summarizing' ELSE 'queued' END, attempts = 0, error_class = NULL, error_text = NULL,
-				available_at = now(), finished_at = NULL, updated_at = now()
-			WHERE user_id = $1 AND id = $2 AND status = 'failed' RETURNING status`, uid, id).Scan(&kind)
+		return tx.QueryRow(ctx, `UPDATE comm_meetings SET status = 'queued', attempts = 0, error_class = NULL,
+				error_text = NULL, available_at = now(), finished_at = NULL, updated_at = now()
+			WHERE user_id = $1 AND id = $2 AND status = 'failed' RETURNING id`, uid, id).Scan(&retried)
 	})
 	if postgres.IsNoRows(err) {
 		return nil, apperr.Conflict(ErrMeetingBusy, "only a failed recording can be repeated")
