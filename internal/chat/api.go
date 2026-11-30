@@ -26,12 +26,12 @@ import (
 	"github.com/GreenOnGrey/nabu-core/internal/domain"
 	"github.com/GreenOnGrey/nabu-core/internal/ledger"
 	"github.com/GreenOnGrey/nabu-core/internal/models"
+	"github.com/GreenOnGrey/nabu-core/internal/platform/asr"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/events"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/httpx"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/kafka"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/metrics"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/storage"
-	"github.com/GreenOnGrey/nabu-core/internal/platform/whisper"
 	"github.com/GreenOnGrey/nabu-core/internal/users"
 )
 
@@ -79,7 +79,7 @@ type API struct {
 	Bus      kafka.Publisher
 	Events   events.Publisher
 	S3       storage.Storage
-	Whisper  whisper.Transcriber
+	ASR      asr.Transcriber
 	// Stream opens live dictation at the recogniser (FTR.NAB.CHAT-0007 R1); nil — no dictation.
 	Stream StreamClient
 	// voiceStreaming holds the dictation of each user: one at a time (FTR.NAB.CHAT-0007 R10).
@@ -479,7 +479,7 @@ func (a *API) Routes(r chi.Router, site bool) {
 			if err != nil {
 				return err
 			}
-			if a.Whisper == nil {
+			if a.ASR == nil {
 				return apperr.Unavailable("transcription_unavailable", "voice input is not configured")
 			}
 			f, hdr, err := formFile(r, a.voiceReadLimit())

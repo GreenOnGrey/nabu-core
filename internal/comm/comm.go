@@ -22,11 +22,11 @@ import (
 	"github.com/GreenOnGrey/nabu-core/internal/apperr"
 	"github.com/GreenOnGrey/nabu-core/internal/ledger"
 	"github.com/GreenOnGrey/nabu-core/internal/models"
+	"github.com/GreenOnGrey/nabu-core/internal/platform/asr"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/events"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/kafka"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/metrics"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/postgres"
-	"github.com/GreenOnGrey/nabu-core/internal/platform/whisper"
 	"github.com/GreenOnGrey/nabu-core/internal/space"
 )
 
@@ -134,7 +134,7 @@ type Service struct {
 	// The recordings of meetings (FTR.NAB.MEM-0003): the personal space stores the audio, the batch lane of the
 	// recogniser transcribes it, the model of the memory writes the summary, Kafka wakes the worker.
 	Space    *space.Service
-	ASRBatch whisper.LongTranscriber
+	ASRBatch asr.LongTranscriber
 	// Ledger writes the row of a recognition to the audit (FTR.NAB.MEM-0003 R9); nil — no audit.
 	Ledger     *ledger.Ledger
 	MeetingCfg MeetingConfig
@@ -146,9 +146,13 @@ type Service struct {
 
 // MeetingConfig are the limits of the recordings of meetings (FTR.NAB.MEM-0003 tech §7).
 type MeetingConfig struct {
-	MaxBytes      int64
-	MaxMinutes    int
-	ASRTimeout    time.Duration
+	MaxBytes   int64
+	MaxMinutes int
+	// ASRTimeout bounds the whole job of a recognition (FTR.NAB.MEM-0003 tech §2): submission, the queue of
+	// the lane and the model itself.
+	ASRTimeout time.Duration
+	// ASRPoll is the pause between two questions about the job of a meeting.
+	ASRPoll       time.Duration
 	TranscriptTTL time.Duration
 	Retries       int
 	SummaryChars  int

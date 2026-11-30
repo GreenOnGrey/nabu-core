@@ -14,20 +14,20 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/GreenOnGrey/nabu-core/internal/domain"
+	"github.com/GreenOnGrey/nabu-core/internal/platform/asr"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/httpx"
-	"github.com/GreenOnGrey/nabu-core/internal/platform/whisper"
 )
 
 // FTR.NAB.CHAT-0007 qa: STR-06, STR-07.
 
 type fakeStream struct {
 	url    string
-	health *whisper.Health
+	health *asr.Health
 }
 
 func (f fakeStream) StreamURL() string { return f.url }
 
-func (f fakeStream) Check(context.Context) (*whisper.Health, error) {
+func (f fakeStream) Check(context.Context) (*asr.Health, error) {
 	if f.health == nil {
 		return nil, errors.New("no health")
 	}
@@ -68,7 +68,7 @@ func streamServer(a *API, uid uuid.UUID) *httptest.Server {
 
 // onStream is a stand whose recogniser serves dictation in ru and en.
 func onStream(url string) fakeStream {
-	return fakeStream{url: url, health: &whisper.Health{OK: true, Stream: &whisper.StreamHealth{
+	return fakeStream{url: url, health: &asr.Health{OK: true, Stream: &asr.StreamHealth{
 		OK: true, Engine: "gigaam", Model: "v4_rnnt", Languages: []string{"en", "ru"},
 	}}}
 }
@@ -185,7 +185,7 @@ func TestClassifyStream(t *testing.T) {
 // STR-09: the site learns whether the stand serves dictation and in which languages; off — the composer
 // records the voice as a file, as before (FTR.NAB.CHAT-0007 R3, R4).
 func TestDictationState(t *testing.T) {
-	on := &API{Stream: fakeStream{url: "ws://asr/asr/stream", health: &whisper.Health{OK: true, Stream: &whisper.StreamHealth{
+	on := &API{Stream: fakeStream{url: "ws://asr/asr/stream", health: &asr.Health{OK: true, Stream: &asr.StreamHealth{
 		OK: true, Engine: "whisper", Model: "small", Languages: []string{"de", "en", "ru"},
 	}}}}
 	got := on.Dictation(context.Background())
@@ -195,7 +195,7 @@ func TestDictationState(t *testing.T) {
 	for _, off := range []*API{
 		{Stream: nil},
 		{Stream: fakeStream{url: "ws://asr/asr/stream"}},
-		{Stream: fakeStream{url: "ws://asr/asr/stream", health: &whisper.Health{OK: true}}},
+		{Stream: fakeStream{url: "ws://asr/asr/stream", health: &asr.Health{OK: true}}},
 	} {
 		if state := off.Dictation(context.Background()); state.Enabled || len(state.Languages) != 0 {
 			t.Fatalf("dictation = %+v, want disabled", state)

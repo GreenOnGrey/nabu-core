@@ -581,7 +581,7 @@ func TestChatSkillsAndVoice(t *testing.T) {
 
 	// VOC-04, VOC-08: a voice message becomes its text
 	w := &fakeWhisper{}
-	r.api.Whisper = w
+	r.api.ASR = w
 	_, _ = pool.Exec(ctx, `UPDATE users SET language = 'ru' WHERE id = $1`, uid)
 	voice, _ := r.api.Attachments().Store(ctx, uid, "voice.ogg", "audio/ogg", strings.NewReader("ogg"), 3)
 	if err := tg("", voice); err != nil {

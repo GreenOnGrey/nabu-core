@@ -233,7 +233,7 @@ func audio(mime, name string) bool {
 // message for the agent; the recording stays an attachment. On a failure the
 // user is told and the recording goes to the agent as a file.
 func (a *API) voice(ctx context.Context, uid uuid.UUID, ch string, att uuid.UUID) (string, bool) {
-	if a.Whisper == nil {
+	if a.ASR == nil {
 		return "", false
 	}
 	var name, mime, key string
@@ -273,7 +273,7 @@ func channelLabel(ch string) string {
 
 // transcribe serves POST /transcribe of the site (R20).
 func (a *API) transcribe(ctx context.Context, uid uuid.UUID, f io.Reader, name string) (string, error) {
-	if a.Whisper == nil {
+	if a.ASR == nil {
 		return "", apperr.Unavailable("transcription_unavailable", "voice input is not configured")
 	}
 	data, err := io.ReadAll(io.LimitReader(f, a.voiceReadLimit()+1))
@@ -324,7 +324,7 @@ func (a *API) recognize(ctx context.Context, uid uuid.UUID, label string, data [
 	}
 	tctx, cancel := context.WithTimeout(ctx, recognizeTimeout)
 	defer cancel()
-	text, err = a.Whisper.Transcribe(tctx, bytes.NewReader(data), name, lang)
+	text, err = a.ASR.Transcribe(tctx, bytes.NewReader(data), name, lang)
 	metrics.TranscriptionSeconds.Observe(time.Since(start).Seconds())
 	text = strings.TrimSpace(text)
 	if err == nil && text == "" {

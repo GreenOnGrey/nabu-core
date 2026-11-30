@@ -183,9 +183,11 @@ type Config struct {
 	ASRBatchURL string
 	PiVersion   string
 	// FTR.NAB.MEM-0003: the limits of a recording of a meeting.
-	MeetingMaxBytes      int64
-	MeetingMaxMinutes    int
-	MeetingASRTimeout    time.Duration
+	MeetingMaxBytes   int64
+	MeetingMaxMinutes int
+	MeetingASRTimeout time.Duration
+	// MeetingASRPoll is the pause between two questions about the job of a meeting (FTR.NAB.MEM-0003 tech §2).
+	MeetingASRPoll       time.Duration
 	MeetingConcurrency   int
 	MeetingRetries       int
 	MeetingTranscriptTTL time.Duration
@@ -477,8 +479,9 @@ func Load() (*Config, error) {
 		PiVersion:            env("PI_VERSION", "dev"),
 		TranscribeMaxSeconds: p.int("TRANSCRIBE_MAX_SECONDS", 300), ChatQueueMax: p.int("CHAT_QUEUE_MAX", 10),
 		MeetingMaxBytes: p.bytes("MEETING_MAX_BYTES", "500MB"), MeetingMaxMinutes: p.int("MEETING_MAX_MINUTES", 120),
-		MeetingASRTimeout: p.dur("MEETING_ASR_TIMEOUT", "2h"), MeetingConcurrency: p.int("MEETING_CONCURRENCY", 1),
-		MeetingRetries: p.int("MEETING_RETRIES", 3), MeetingTranscriptTTL: p.dur("MEETING_TRANSCRIPT_TTL", "24h"),
+		MeetingASRTimeout: p.dur("MEETING_ASR_TIMEOUT", "2h"), MeetingASRPoll: p.dur("MEETING_ASR_POLL", "5s"),
+		MeetingConcurrency: p.int("MEETING_CONCURRENCY", 1),
+		MeetingRetries:     p.int("MEETING_RETRIES", 3), MeetingTranscriptTTL: p.dur("MEETING_TRANSCRIPT_TTL", "24h"),
 		MeetingSummaryChars:  p.int("MEETING_SUMMARY_CHARS", 60000),
 		StallDetectorEnabled: p.bool("STALL_DETECTOR_ENABLED", true), StallRepeatLimit: p.int("STALL_REPEAT_LIMIT", 5),
 		StallErrorLimit: p.int("STALL_ERROR_LIMIT", 5), StallWrapupTimeout: p.dur("STALL_WRAPUP_TIMEOUT", "2m"),
