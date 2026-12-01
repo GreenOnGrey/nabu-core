@@ -387,18 +387,25 @@ type Patch struct {
 }
 
 // Update changes name, state or models (with edits of their capabilities).
+// A model taken out of the connection leaves the grants of the groups and a
+// group default on it moves to another model (FTR.NAB.CMN-0007 R8).
 func (s *Service) Update(ctx context.Context, id uuid.UUID, p Patch) (*Connection, error) {
 	c, err := s.Get(ctx, id)
 	if err != nil || c == nil {
 		return nil, notFound(err)
 	}
 	var models, disc []byte
+	var kept []string
 	if p.Models != nil {
 		defs, err := describe(c.Type, *p.Models, c.Models)
 		if err != nil {
 			return nil, err
 		}
 		models, _ = json.Marshal(defs)
+		kept = make([]string, len(defs))
+		for i, d := range defs {
+			kept[i] = d.ID
+		}
 		// an added new model is no longer new
 		left := slices.DeleteFunc(slices.Clone(c.Discovered), func(n NewModel) bool {
 			return slices.ContainsFunc(defs, func(d agent.ModelDef) bool { return d.ID == n.ID })
@@ -408,8 +415,16 @@ func (s *Service) Update(ctx context.Context, id uuid.UUID, p Patch) (*Connectio
 	if p.Name != nil && strings.TrimSpace(*p.Name) == "" {
 		return nil, apperr.Unprocessable("invalid_name", "the name is required").With("field", "name")
 	}
-	_, err = s.Pool.Exec(ctx, `UPDATE model_connections SET name = COALESCE($2, name), enabled = COALESCE($3, enabled),
-		models = COALESCE($4, models), discovered = COALESCE($5, discovered), updated_at = now() WHERE id = $1`, id, p.Name, p.Enabled, models, disc)
+	err = postgres.InTx(ctx, s.Pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `UPDATE model_connections SET name = COALESCE($2, name), enabled = COALESCE($3, enabled),
+			models = COALESCE($4, models), discovered = COALESCE($5, discovered), updated_at = now() WHERE id = $1`, id, p.Name, p.Enabled, models, disc); err != nil {
+			return err
+		}
+		if p.Models == nil {
+			return nil
+		}
+		return access.ReconcileModels(ctx, tx, id, kept)
+	})
 	if postgres.IsUniqueViolation(err) {
 		return nil, apperr.Conflict("name_taken", "a connection with this name exists").With("field", "name")
 	}
