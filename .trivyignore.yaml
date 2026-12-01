@@ -26,3 +26,14 @@ vulnerabilities:
       TLS renegotiation needs a hostile server among the addresses of the
       proxies of the sandbox; it ends one npm command of the agent.
     expired_at: 2026-12-31
+  # cross-spawn 7.0.6 → 7.1.0 inside eslint, pnpm and npm of the profile code
+  # (FTR.HMR.CMN-0007 R25): the toolchain of the agent's sandbox, rebuilt with
+  # the next image update; by the expiry — an image with cross-spawn 7.1.0.
+  # The injection needs a Windows host and a .cmd launcher; the image is Linux.
+  - id: CVE-2026-137199
+    paths: ["usr/local/lib/node_modules/**"]
+    statement: >-
+      eslint, pnpm and npm run only inside the sandbox of an agent, never as a
+      service of Nabu, and the command injection needs a Windows host with a
+      .cmd launcher; the image is Linux.
+    expired_at: 2026-12-31
