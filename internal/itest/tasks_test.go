@@ -123,6 +123,16 @@ func TestTaskUpdate(t *testing.T) {
 	if upd.Schedule.Cron != "0 18 * * 5" || upd.NextRunAt == nil || !upd.NextRunAt.After(time.Now().Add(time.Minute)) {
 		t.Fatalf("schedule edit: %+v", upd)
 	}
+	// TSK-37: an empty edit and the same schedule change nothing and do not drift the next run
+	next := *upd.NextRunAt
+	same, err := s.Update(ctx, uid, tk.ID, tasks.UpdateInput{})
+	if err != nil || same.Title != upd.Title || same.NextRunAt == nil || !same.NextRunAt.Equal(next) {
+		t.Fatalf("empty edit: %+v %v", same, err)
+	}
+	same, err = s.Update(ctx, uid, tk.ID, tasks.UpdateInput{Schedule: &tasks.ScheduleInput{Cron: "0 18 * * 5"}})
+	if err != nil || same.NextRunAt == nil || !same.NextRunAt.Equal(next) {
+		t.Fatalf("the same schedule drifted the next run: %+v %v", same, err)
+	}
 	upd, err = s.Update(ctx, uid, tk.ID, tasks.UpdateInput{Model: json.RawMessage("null")})
 	if err != nil || upd.Model != nil {
 		t.Fatalf("model reset: %+v %v", upd, err)
