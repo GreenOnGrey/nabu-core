@@ -20,6 +20,7 @@ import (
 	"github.com/GreenOnGrey/nabu-core/internal/chat"
 	"github.com/GreenOnGrey/nabu-core/internal/domain"
 	"github.com/GreenOnGrey/nabu-core/internal/ledger"
+	"github.com/GreenOnGrey/nabu-core/internal/models"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/agent"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/events"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/jwt"
@@ -192,10 +193,23 @@ func (e *Engine) taskTurn(ctx context.Context, lease *agentpods.Lease, ri *tasks
 			slog.WarnContext(ctx, "sandbox start for a task", "err", err)
 		}
 	}
-	b, err := e.personalRequest(ctx, user, uuid.Nil, &ri.TaskID, "task "+ri.TaskID.String()[:8])
+	var override *models.Choice
+	if ri.ModelConn != nil && ri.Model != nil {
+		override = &models.Choice{ConnectionID: *ri.ModelConn, Model: *ri.Model}
+	}
+	b, err := e.personalRequest(ctx, user, uuid.Nil, &ri.TaskID, "task "+ri.TaskID.String()[:8], override)
 	if err != nil {
 		return "", "agent_not_configured", err.Error(), false
 	}
+	// FTR.NAB.TSK-0001 R1: the model actually used, and the note when the
+	// chosen model had stopped being available.
+	note := ""
+	if override != nil && (b.model.ConnectionID != override.ConnectionID.String() || b.model.ModelID != override.Model) {
+		note = "model_unavailable"
+		slog.InfoContext(ctx, "task model unavailable", "task", ri.TaskID, "run", ri.RunID,
+			"connection", override.ConnectionID, "model", override.Model)
+	}
+	e.Tasks.SetRunModel(ctx, ri.RunID, e.runModelName(ctx, b.model), note)
 	resp, err := e.open(ctx, op, b.req)
 	if err != nil {
 		return "", operatorClass(err), operatorText(err), e.podLost(lease, err)
@@ -231,6 +245,17 @@ func (e *Engine) taskTurn(ctx context.Context, lease *agentpods.Lease, ri *tasks
 		text = "(the run finished without a message)"
 	}
 	return text, "", "", false
+}
+
+// runModelName is the name of the model a task run went on
+// (FTR.NAB.TSK-0001 R1): the description of the model, else its id.
+func (e *Engine) runModelName(ctx context.Context, spec agent.ModelSpec) string {
+	if connID, err := uuid.Parse(spec.ConnectionID); err == nil {
+		if d, err := e.Models.Def(ctx, connID, spec.ModelID); err == nil && d != nil && d.Name != "" {
+			return d.Name
+		}
+	}
+	return spec.ModelID
 }
 
 func deliveryNote(ch string) string {

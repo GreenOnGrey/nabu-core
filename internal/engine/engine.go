@@ -149,15 +149,21 @@ type built struct {
 
 // personalRequest builds the session of a personal agent: the model, the
 // built-in MCP, the connected catalog items, skills and the personal space.
-func (e *Engine) personalRequest(ctx context.Context, u *users.User, conv uuid.UUID, taskID *uuid.UUID, label string) (*built, error) {
+// override is the model of a task (FTR.NAB.TSK-0001 R1); nil — the model of
+// the agent.
+func (e *Engine) personalRequest(ctx context.Context, u *users.User, conv uuid.UUID, taskID *uuid.UUID, label string, override *models.Choice) (*built, error) {
 	if ga := e.group(ctx, u); ga != nil {
-		return e.groupRequest(ctx, u, ga, conv, label)
+		return e.groupRequest(ctx, u, ga, conv, label, override)
 	}
 	ag, err := e.Users.GetAgent(ctx, u.ID)
 	if err != nil {
 		return nil, err
 	}
-	model, key, err := e.Models.ResolveUser(ctx, u.ID, ag.ConnectionID, ag.Model) // FTR.NAB.CMN-0007 R8
+	conn, mid := ag.ConnectionID, ag.Model
+	if override != nil {
+		conn, mid = &override.ConnectionID, &override.Model
+	}
+	model, key, err := e.Models.ResolveUser(ctx, u.ID, conn, mid) // FTR.NAB.CMN-0007 R8
 	if err != nil {
 		return nil, err
 	}
@@ -1043,7 +1049,7 @@ func requestClass(ctx context.Context, err error) string {
 
 func (e *Engine) personalTurn(ctx context.Context, lease *agentpods.Lease, asked time.Time, u *users.User, conv, msgID uuid.UUID, ch string, clientID *uuid.UUID, text string, images []agent.Image,
 	author *uuid.UUID, seg *segmenter, skill string) (res turnResult) {
-	b, err := e.personalRequest(ctx, u, conv, nil, "conv "+conv.String()[:8])
+	b, err := e.personalRequest(ctx, u, conv, nil, "conv "+conv.String()[:8], nil)
 	if err != nil {
 		return turnResult{errClass: requestClass(ctx, err), errText: err.Error()}
 	}
