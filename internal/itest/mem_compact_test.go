@@ -160,12 +160,20 @@ func TestMemCompactChat(t *testing.T) {
 		t.Fatalf("MEM-VW-05: the days of communication changed: %d → %d", daysBefore, nodes["Иванов"].Days)
 	}
 
-	// MEM-CP-06: October has only weeks now — the next run makes a month of it
+	// MEM-CP-06: October has only weeks now — the next run makes a month of it.
+	// The month of November is compacted in the same run once its last day is over:
+	// the test depends on today's date, and the second record is either the part of
+	// the week in November or its month. Either way there are two records.
 	out = compactNow(t, s, u, f)
 	r = records(t, s, u)
 	month, ok := r["month 2026-10-01..2026-10-31"]
-	if !ok || out.Groups != 1 || month.Days != 4 || len(r) != 2 {
+	if !ok || month.Days != 4 || len(r) != 2 || out.Groups < 1 || out.Groups > 2 || out.Failed != 0 {
 		t.Fatalf("the month: %+v %+v", out, r)
+	}
+	if _, ok := r["week 2026-11-01..2026-11-01"]; !ok {
+		if _, ok := r["month 2026-11-01..2026-11-30"]; !ok {
+			t.Fatalf("the record of November: %+v", r)
+		}
 	}
 	// MEM-CP-15: the month of November would see October as the previous record
 	if nodes, _ = graphOf(t, s, u, comm.Filter{}); nodes["Иванов"].Days != daysBefore {
