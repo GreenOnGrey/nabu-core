@@ -74,7 +74,7 @@ func TestWorkspaceFiles(t *testing.T) {
 	}
 }
 
-// RUN-04: paths outside the working copy, also through a symlink.
+// RLY-16: paths outside the working copy, also through a symlink.
 func TestWorkspacePathEscape(t *testing.T) {
 	ws, srv, root := wsServer(t)
 	for _, p := range []string{"../../etc/passwd", "src/../../x", "/../outside"} {
@@ -161,8 +161,8 @@ func execLines(t *testing.T, srv *httptest.Server, body map[string]any) (string,
 	return out.String(), final
 }
 
-// RUN-05 and the clean environment of commands: the runner's task token
-// never reaches the agent's shell.
+// RLY-17 and the clean environment of commands: the token of the run never
+// reaches the agent's shell.
 func TestWorkspaceExec(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("bash commands are tested on Linux")
