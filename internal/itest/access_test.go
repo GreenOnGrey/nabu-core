@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -460,4 +461,78 @@ func containsChoice(l []models.Choice, conn uuid.UUID, model string) bool {
 func jsonDecode(resp *http.Response, v any) error {
 	defer resp.Body.Close()
 	return json.NewDecoder(resp.Body).Decode(v)
+}
+
+// FTR.NAB.CMN-0007: RES-17, RES-18 — a model taken out of a connection leaves
+// the groups, and a group default on it moves to another model of the group.
+func TestModelRemovalReconcilesGrants(t *testing.T) {
+	ctx := context.Background()
+	acc := &access.Service{Pool: pool}
+	actor := access.Actor{Email: "root@x.org"}
+	box, _ := crypto.NewBox(key)
+	ms := &models.Service{Pool: pool, Box: box, Access: acc.Effective}
+	conn, err := ms.Create(ctx, models.Input{Type: models.TypeOpenAICompatible, Name: "Gone " + uuid.NewString()[:6],
+		BaseURL: "http://llm.invalid", APIKey: "sk-gone-1", Models: []models.ModelRef{{ID: "g-1"}, {ID: "g-2"}, {ID: "g-3"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := ms.Create(ctx, models.Input{Type: models.TypeOpenAICompatible, Name: "Stays " + uuid.NewString()[:6],
+		BaseURL: "http://llm.invalid", APIKey: "sk-gone-2", Models: []models.ModelRef{{ID: "h-1"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g1 := access.Choice{ConnectionID: conn.ID, Model: "g-1"}
+	g2 := access.Choice{ConnectionID: conn.ID, Model: "g-2"}
+	g3 := access.Choice{ConnectionID: conn.ID, Model: "g-3"}
+	h1 := access.Choice{ConnectionID: other.ID, Model: "h-1"}
+	group := func(models []access.Choice, def *access.Choice) *access.Group {
+		g, err := acc.Create(ctx, actor, "Gone "+uuid.NewString()[:8], nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := acc.PutGrants(ctx, actor, g.ID, access.Grants{Models: models, DefaultModel: def}, ms.ModelInfo); err != nil {
+			t.Fatal(err)
+		}
+		return g
+	}
+	a := group([]access.Choice{g1, g2}, &g1) // the default leaves, another model of the same connection stays
+	b := group([]access.Choice{g3, h1}, &g3) // the default leaves, only a model of another connection stays
+	c := group([]access.Choice{g3}, &g3)     // the default leaves, the group has no models left
+	d := group([]access.Choice{g2}, &g2)     // untouched
+
+	if _, err := ms.Update(ctx, conn.ID, models.Patch{Models: &[]models.ModelRef{{ID: "g-2"}}}); err != nil {
+		t.Fatal(err)
+	}
+	check := func(name string, g *access.Group, want []access.Choice, def *access.Choice) {
+		t.Helper()
+		got, err := acc.Group(ctx, g.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(got.Grants.Models, want) {
+			t.Fatalf("%s: models %+v, want %+v", name, got.Grants.Models, want)
+		}
+		switch {
+		case def == nil && got.Grants.DefaultModel != nil:
+			t.Fatalf("%s: default %+v, want none", name, *got.Grants.DefaultModel)
+		case def != nil && (got.Grants.DefaultModel == nil || *got.Grants.DefaultModel != *def):
+			t.Fatalf("%s: default %+v, want %+v", name, got.Grants.DefaultModel, *def)
+		}
+	}
+	check("a", a, []access.Choice{g2}, &g2)
+	check("b", b, []access.Choice{h1}, &h1)
+	check("c", c, []access.Choice{}, nil)
+	check("d", d, []access.Choice{g2}, &g2)
+
+	u := newUser(t, "gone-"+uuid.NewString()[:6]+"@x.org")
+	if err := acc.AddMembers(ctx, actor, a.ID, []uuid.UUID{u}); err != nil {
+		t.Fatal(err)
+	}
+	ea, err := acc.Effective(ctx, u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ea.DefaultModel == nil || ea.DefaultModel.ConnectionID != conn.ID || ea.DefaultModel.Model != "g-2" || ea.DefaultModel.Source != "group" {
+		t.Fatalf("effective default: %+v", ea.DefaultModel)
+	}
 }

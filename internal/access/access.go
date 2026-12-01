@@ -124,6 +124,26 @@ type usableModel struct {
 	connCreate int // the order of connections
 }
 
+// storedModel is a model as model_connections.models keeps it.
+type storedModel struct {
+	ID         string   `json:"id"`
+	Name       string   `json:"name"`
+	Tools      *bool    `json:"tools"`
+	Embeddings bool     `json:"embeddings"`
+	Gone       bool     `json:"gone"`
+	Overrides  []string `json:"overrides"`
+}
+
+// modelUsable reports whether a personal agent can run on the model
+// (FTR.NAB.CHAT-0001 R8).
+func modelUsable(m storedModel) bool {
+	byName := agent.EmbeddingsName(m.ID) && !slices.Contains(m.Overrides, "tools") // stored before its kind was known
+	if (m.Tools != nil && !*m.Tools) || m.Embeddings || byName || m.Gone {
+		return false
+	}
+	return true
+}
+
 // resources are the enabled resources of the platform.
 type resources struct {
 	models   []usableModel
@@ -146,18 +166,10 @@ func loadResources(ctx context.Context, q Querier) (*resources, error) {
 			rows.Close()
 			return nil, err
 		}
-		var ms []struct {
-			ID         string   `json:"id"`
-			Name       string   `json:"name"`
-			Tools      *bool    `json:"tools"`
-			Embeddings bool     `json:"embeddings"`
-			Gone       bool     `json:"gone"`
-			Overrides  []string `json:"overrides"`
-		}
+		var ms []storedModel
 		_ = json.Unmarshal(raw, &ms)
 		for _, m := range ms {
-			byName := agent.EmbeddingsName(m.ID) && !slices.Contains(m.Overrides, "tools") // stored before its kind was known
-			if (m.Tools != nil && !*m.Tools) || m.Embeddings || byName || m.Gone {         // FTR.NAB.CHAT-0001 R8
+			if !modelUsable(m) {
 				continue
 			}
 			nm := m.Name
@@ -207,6 +219,93 @@ func loadResources(ctx context.Context, q Querier) (*resources, error) {
 // included.
 func (s *Service) Effective(ctx context.Context, uid uuid.UUID) (*Access, error) {
 	return effective(ctx, s.Pool, uid)
+}
+
+// ReconcileModels takes the models a connection no longer has out of the
+// grants of every group and gives a group whose default model went away
+// another of its models (FTR.NAB.CMN-0007 R8): a group's default is always one
+// of its models. kept is the list of the model ids the connection keeps; the
+// call runs in the transaction that changes the connection.
+func ReconcileModels(ctx context.Context, q Querier, conn uuid.UUID, kept []string) error {
+	rows, err := q.Query(ctx, `SELECT DISTINCT group_id FROM access_grants
+		WHERE kind = $1 AND connection_id = $2 AND is_default AND NOT (model = ANY($3::text[]))`, KindModel, conn, kept)
+	if err != nil {
+		return err
+	}
+	var groups []uuid.UUID
+	for rows.Next() {
+		var gid uuid.UUID
+		if err := rows.Scan(&gid); err != nil {
+			rows.Close()
+			return err
+		}
+		groups = append(groups, gid)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if _, err := q.Exec(ctx, `DELETE FROM access_grants
+		WHERE kind = $1 AND connection_id = $2 AND NOT (model = ANY($3::text[]))`, KindModel, conn, kept); err != nil {
+		return err
+	}
+	for _, gid := range groups {
+		c, err := replacementDefault(ctx, q, gid, conn)
+		if err != nil {
+			return err
+		}
+		if c == nil {
+			continue
+		}
+		if _, err := q.Exec(ctx, `UPDATE access_grants SET is_default = true
+			WHERE group_id = $1 AND kind = $2 AND connection_id = $3 AND model = $4`, gid, KindModel, c.ConnectionID, c.Model); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// replacementDefault picks another model of a group for its default: one of
+// the connection that lost the default if it has one, otherwise the first
+// usable model in the order of connections.
+func replacementDefault(ctx context.Context, q Querier, gid, removedConn uuid.UUID) (*Choice, error) {
+	rows, err := q.Query(ctx, `SELECT ag.connection_id, ag.model, c.models FROM access_grants ag
+		JOIN model_connections c ON c.id = ag.connection_id AND c.enabled
+		WHERE ag.group_id = $1 AND ag.kind = $2 ORDER BY c.created_at, ag.id`, gid, KindModel)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var first, same *Choice
+	for rows.Next() {
+		var conn uuid.UUID
+		var model string
+		var raw []byte
+		if err := rows.Scan(&conn, &model, &raw); err != nil {
+			return nil, err
+		}
+		var ms []storedModel
+		if json.Unmarshal(raw, &ms) != nil {
+			continue
+		}
+		if i := slices.IndexFunc(ms, func(m storedModel) bool { return m.ID == model }); i < 0 || !modelUsable(ms[i]) {
+			continue
+		}
+		c := Choice{ConnectionID: conn, Model: model}
+		if first == nil {
+			first = &c
+		}
+		if conn == removedConn && same == nil {
+			same = &c
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if same != nil {
+		return same, nil
+	}
+	return first, nil
 }
 
 func effective(ctx context.Context, q Querier, uid uuid.UUID) (*Access, error) {
