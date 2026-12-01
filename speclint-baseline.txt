@@ -1,0 +1,17 @@
+# Known errors of speclint (FTR.HMR.SPEC-0002); the file only shrinks.
+# FTR.NAB.TSK-0001 is not linked to nabu-core in Hammurapi yet: its documents are
+# not projected, so the service check does not know its test cases. Remove these
+# lines when the feature is linked and its cases are projected.
+unknown-test-id internal/itest/tasks_test.go TSK-14
+unknown-test-id internal/itest/tasks_test.go TSK-16
+unknown-test-id internal/itest/tasks_test.go TSK-19
+unknown-test-id internal/itest/tasks_test.go TSK-20
+unknown-test-id internal/itest/tasks_test.go TSK-21
+unknown-test-id internal/itest/tasks_test.go TSK-22
+unknown-test-id internal/itest/tasks_test.go TSK-23
+unknown-test-id internal/itest/tasks_test.go TSK-24
+unknown-test-id internal/itest/tasks_test.go TSK-35
+unknown-test-id internal/itest/tasks_test.go TSK-37
+unknown-test-id internal/itest/tasks_test.go TSK-40
+unknown-test-id internal/itest/tasks_test.go TSK-43
+unknown-test-id internal/itest/tasks_test.go TSK-44

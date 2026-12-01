@@ -17,6 +17,7 @@ import (
 	"github.com/GreenOnGrey/nabu-core/internal/chat"
 	"github.com/GreenOnGrey/nabu-core/internal/domain"
 	"github.com/GreenOnGrey/nabu-core/internal/groups"
+	"github.com/GreenOnGrey/nabu-core/internal/models"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/agent"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/events"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/jwt"
@@ -160,14 +161,20 @@ func (s *segmenter) rest() string {
 // groupRequest builds the session of a group agent (GR-07): the model of
 // the agent, the memory and the space of the group, platform MCP servers
 // and the skills chosen by the owner; no personal access of members.
-func (e *Engine) groupRequest(ctx context.Context, u *users.User, ga *groups.Agent, conv uuid.UUID, label string) (*built, error) {
+// override is the model of a task (FTR.NAB.TSK-0001 R1); nil — the model of
+// the group agent.
+func (e *Engine) groupRequest(ctx context.Context, u *users.User, ga *groups.Agent, conv uuid.UUID, label string, override *models.Choice) (*built, error) {
 	// FTR.NAB.CMN-0007 R12: a group agent has the access of its owner
 	// (without an owner: that of "All users")
 	owner := uuid.Nil
 	if ga.OwnerID != nil {
 		owner = *ga.OwnerID
 	}
-	model, key, err := e.Models.ResolveUser(ctx, owner, ga.ConnectionID, ga.Model)
+	conn, mid := ga.ConnectionID, ga.Model
+	if override != nil {
+		conn, mid = &override.ConnectionID, &override.Model
+	}
+	model, key, err := e.Models.ResolveUser(ctx, owner, conn, mid)
 	if err != nil {
 		return nil, err
 	}
