@@ -28,6 +28,9 @@ type Batch struct {
 	Threads   []collect.Thread
 	Status    string
 	RunID     *uuid.UUID
+	// ErrorClass is the class the proxy marked the running batch with (decision 54, 63): a run that must stop
+	// reading the source keeps its batch open for the notes it still saves.
+	ErrorClass *string
 	// Subordinates are the emails chosen at the tick (FTR.NAB.MEM-0002 R3): the batch keeps the list it started with.
 	Subordinates []string
 }
@@ -127,7 +130,28 @@ func (b *Batch) threadRefusal(key, dayKey string) error {
 			return denied(fmt.Sprintf("batch_thread_missing: the thread %q has %d days in the batch of this run: give dayKey with it; %s", key, days, b.threadHint()))
 		}
 	}
-	return denied("batch_thread_missing: the thread " + key + " (dayKey " + dayKey + ") is not in the batch of this run: " + b.threadHint())
+	return denied(b.missingThread(key, dayKey))
+}
+
+// missingThread is the answer of a call whose thread is not in the batch, with the
+// day when the call names one (FTR.NAB.CMN-0003 R6, decision 62). Both the tools of
+// the memory and a read of the source answer it: the collector sees the keys it got
+// wrong and corrects the call instead of repeating it.
+func (b *Batch) missingThread(key, dayKey string) string {
+	if dayKey == "" {
+		return "batch_thread_missing: the thread " + key + " is not in the batch of this run: " + b.threadHint()
+	}
+	return fmt.Sprintf("batch_thread_missing: the thread %q (dayKey %q) is not in the batch of this run: %s", key, dayKey, b.threadHint())
+}
+
+// sourceThreadRefusal is the answer of a read of the source whose thread is not in
+// the batch: the same list of threads, so the model stops repeating one chat_sn with
+// no hint at all (FTR.NAB.CMN-0003 decision 62).
+func (b *Batch) sourceThreadRefusal(key string) string {
+	if key == "" {
+		return "batch_thread_missing: the call does not name a thread of the batch: " + b.threadHint()
+	}
+	return b.missingThread(key, "")
 }
 
 // Cursor is the cursor of a source of the user ("" before the first collection).
@@ -225,7 +249,7 @@ func (s *Service) CreateBatches(ctx context.Context, uid uuid.UUID, taskRun *uui
 	return ids, err
 }
 
-const batchCols = `id, user_id, task_run_id, item_id, source, backfill, threads, status, run_id, subordinates`
+const batchCols = `id, user_id, task_run_id, item_id, source, backfill, threads, status, run_id, subordinates, error_class`
 
 func scanBatch(row pgx.Row) (*Batch, error) { return scanBatchWith(row) }
 
@@ -233,7 +257,7 @@ func scanBatch(row pgx.Row) (*Batch, error) { return scanBatchWith(row) }
 func scanBatchWith(row pgx.Row, before ...any) (*Batch, error) {
 	var b Batch
 	var threads []byte
-	dst := append(before, &b.ID, &b.UserID, &b.TaskRunID, &b.ItemID, &b.Source, &b.Backfill, &threads, &b.Status, &b.RunID, &b.Subordinates)
+	dst := append(before, &b.ID, &b.UserID, &b.TaskRunID, &b.ItemID, &b.Source, &b.Backfill, &threads, &b.Status, &b.RunID, &b.Subordinates, &b.ErrorClass)
 	if err := row.Scan(dst...); err != nil {
 		return nil, err
 	}
@@ -296,6 +320,22 @@ func (s *Service) MarkRateLimited(ctx context.Context, uid, run uuid.UUID) error
 	return s.as(ctx, uid, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `UPDATE comm_batches SET error_class = $3 WHERE user_id = $1 AND run_id = $2 AND status = 'running'`,
 			uid, run, ClassRateLimited)
+		return err
+	})
+}
+
+// ClassStalled marks a batch whose run repeated one call without a new answer and stopped
+// reading the source (decision 63): the proxy refuses the source for the rest of the run,
+// the notes read so far are saved, and FinishBatch fails the batch, so its threads are read again.
+const ClassStalled = "stalled"
+
+// MarkStalled notes on the running batch of a run that the run stopped reading the source
+// (decision 63): from now the proxy refuses the source, while the tools of the memory work
+// until the end of the turn.
+func (s *Service) MarkStalled(ctx context.Context, uid, run uuid.UUID) error {
+	return s.as(ctx, uid, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE comm_batches SET error_class = $3 WHERE user_id = $1 AND run_id = $2 AND status = 'running'`,
+			uid, run, ClassStalled)
 		return err
 	})
 }
@@ -658,6 +698,12 @@ func (s *Service) ProxyGuard(ctx context.Context, uid, run, item uuid.UUID, meth
 		return refuse("source_not_communications: the server is no longer a source of communications")
 	}
 	tools := ad.ReadTools()
+	// the run repeated a call and stopped reading (decision 63): the source is closed for the rest of the
+	// turn, while the tools of the memory still save the notes of the threads already read. Listing the
+	// tools still answers: a client that cannot initialize cannot be told anything.
+	if b.ErrorClass != nil && *b.ErrorClass == ClassStalled && method == "tools/call" {
+		return refuse("collector_source_closed: the run stopped reading the source: save the notes of the threads of the batch and finish")
+	}
 	switch {
 	case method == "tools/call":
 	case method == "initialize" || method == "ping" || method == "tools/list" || strings.HasPrefix(method, "notifications/"):
@@ -675,7 +721,7 @@ func (s *Service) ProxyGuard(ctx context.Context, uid, run, item uuid.UUID, meth
 	}
 	key, ok := ad.ThreadOf(tool, args)
 	if !ok {
-		return refuse("batch_thread_missing: the call does not name a thread of the batch")
+		return refuse(b.sourceThreadRefusal(""))
 	}
 	for _, t := range b.Threads {
 		if t.Key == key || slices.Contains(t.Parts, key) { // FTR.NAB.ADM-0001 arch §6: a discussion of a chat day
@@ -685,7 +731,7 @@ func (s *Service) ProxyGuard(ctx context.Context, uid, run, item uuid.UUID, meth
 			return tools, ""
 		}
 	}
-	return refuse("batch_thread_missing: the thread " + key + " is not in the batch of this run")
+	return refuse(b.sourceThreadRefusal(key))
 }
 
 // hasCursor reports whether a read call starts from a cursor.
