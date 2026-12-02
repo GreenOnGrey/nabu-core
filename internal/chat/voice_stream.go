@@ -112,7 +112,7 @@ func (s *streamInFlight) release(uid uuid.UUID) {
 	delete(s.on, uid)
 }
 
-// voiceStream serves GET /api/v1/chat/voice/stream: it accepts the WebSocket of the site, dials the stream
+// voiceStream serves GET /api/v1/voice/stream: it accepts the WebSocket of the site, dials the stream
 // of the recogniser and moves frames in both directions without touching them. The contract is
 // tech/nabu-core.openapi.yaml of FTR.NAB.CHAT-0007.
 func (a *API) voiceStream(w http.ResponseWriter, r *http.Request) error {

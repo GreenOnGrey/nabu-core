@@ -85,7 +85,7 @@ func TestVoiceStreamProxiesFrames(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	conn, _, err := websocket.Dial(ctx, wsURL(srv, "/api/v1/chat/voice/stream?language=ru"), nil)
+	conn, _, err := websocket.Dial(ctx, wsURL(srv, "/api/v1/voice/stream?language=ru"), nil)
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
@@ -110,13 +110,13 @@ func TestVoiceStreamRefusesSecondDictation(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	conn, _, err := websocket.Dial(ctx, wsURL(srv, "/api/v1/chat/voice/stream?language=ru"), nil)
+	conn, _, err := websocket.Dial(ctx, wsURL(srv, "/api/v1/voice/stream?language=ru"), nil)
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
 	defer conn.Close(websocket.StatusNormalClosure, "")
 
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/v1/chat/voice/stream?language=ru", nil)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/v1/voice/stream?language=ru", nil)
 	req.Header.Set("Connection", "Upgrade")
 	req.Header.Set("Upgrade", "websocket")
 	resp, err := http.DefaultClient.Do(req)
@@ -134,7 +134,7 @@ func TestVoiceStreamRefusesAnotherLanguage(t *testing.T) {
 	srv := streamServer(&API{Stream: onStream("ws://asr/asr/stream")}, uuid.New())
 	defer srv.Close()
 
-	resp, err := http.Get(srv.URL + "/api/v1/chat/voice/stream?language=de")
+	resp, err := http.Get(srv.URL + "/api/v1/voice/stream?language=de")
 	if err != nil {
 		t.Fatalf("request: %v", err)
 	}
@@ -208,7 +208,7 @@ func TestVoiceStreamRefusesWhenDictationIsOff(t *testing.T) {
 	srv := streamServer(&API{Stream: fakeStream{url: "ws://asr/asr/stream"}}, uuid.New())
 	defer srv.Close()
 
-	resp, err := http.Get(srv.URL + "/api/v1/chat/voice/stream?language=ru")
+	resp, err := http.Get(srv.URL + "/api/v1/voice/stream?language=ru")
 	if err != nil {
 		t.Fatalf("request: %v", err)
 	}
