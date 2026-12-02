@@ -823,6 +823,14 @@ func (e *Engine) collectTurn(ctx context.Context, u *users.User, b *comm.Batch, 
 	// the identifiers of the calls by their id, until the result of the call comes (R30)
 	args := &callArgs{}
 	secrets := []string{key, builtinTok, proxyTok}
+	// A run that repeats one call with the same answer stops reading the source and saves the
+	// notes it has (FTR.NAB.CMN-0003 decision 63): a model that keeps a key the batch does not
+	// have spent the whole run on paas-lab, and the next ticks the same way. The thresholds are
+	// those of the stand; the switch of the turn detector does not govern this rule of collection.
+	stall := &stallDetector{repeatLimit: e.Cfg.StallRepeatLimit, errorLimit: e.Cfg.StallErrorLimit}
+	stalled := ""
+	pctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	handle := func(ev agent.Event) {
 		switch ev.Type {
 		case agent.EventToolCall:
@@ -847,8 +855,22 @@ func (e *Engine) collectTurn(ctx context.Context, u *users.User, b *comm.Batch, 
 			}
 			// R30, tech §6.4: neither the text of the arguments nor the results of the tools — they carry the
 			// text of messages and of notes; the identifiers of the read calls stay.
-			e.Ledger.Audit(ctx, a, args.take(ev), secrets)
+			toolArgs := args.take(ev)
+			e.Ledger.Audit(ctx, a, toolArgs, secrets)
 			e.Services.AppendEvent(ctx, runID, "tool", map[string]any{"tool": ev.Name, "isError": ev.IsError})
+			if stalled == "" {
+				if reason := stall.observe(tool, string(toolArgs), ev.Summary, ev.IsError); reason != "" {
+					stalled = reason
+					slog.WarnContext(ctx, "collector stalled", "reason", reason, "tool", tool)
+					metrics.MemoryCollect.WithLabelValues("stalled").Inc()
+					e.Services.AppendEvent(ctx, runID, "stalled", map[string]string{"reason": reason, "tool": tool})
+					// the source is closed for the rest of the run, so the wrap-up can only write notes (decision 63)
+					if err := e.Comm.MarkStalled(ctx, u.ID, runID); err != nil {
+						slog.WarnContext(ctx, "collect: mark the stalled batch", "batch", b.ID, "err", err)
+					}
+					cancel()
+				}
+			}
 		case agent.EventUsage:
 			total.Add(ev.Usage)
 			e.Ledger.Usage(ctx, ledger.UsageRow{UserID: &u.ID, RunID: &runID, Agent: CollectorAgent, Model: model.ModelID, ConnectionID: &connID, Usage: ev.Usage})
@@ -857,7 +879,13 @@ func (e *Engine) collectTurn(ctx context.Context, u *users.User, b *comm.Batch, 
 			failure = &ev
 		}
 	}
-	err = op.Prompt(ctx, resp.SessionID, agent.PromptRequest{Text: "Process the batch of this run."}, handle)
+	err = op.Prompt(pctx, resp.SessionID, agent.PromptRequest{Text: "Process the batch of this run."}, handle)
+	if stalled != "" {
+		// the source stopped being read: the model saves what it has read and the batch fails, so that its
+		// threads are read again by a run that works (tech decision 63)
+		e.finishCollectStalled(ctx, op, resp.SessionID, handle)
+		return "stalled", "the run stopped reading the source: " + stalled, total
+	}
 	e.Models.RecordResult(ctx, model.ConnectionID, func() agent.ErrorClass {
 		if failure != nil {
 			return failure.ErrorClass
@@ -876,6 +904,24 @@ func (e *Engine) collectTurn(ctx context.Context, u *users.User, b *comm.Batch, 
 		return operatorClass(err), operatorText(err), total
 	}
 	return "", "", total
+}
+
+// collectStallPrompt is the wrap-up of a run that stopped reading the source: unlike
+// the wrap-up of FTR.NAB.CMN-0010, the collector still calls the tools of the memory,
+// because the notes of the threads it has read are what the run is for.
+const collectStallPrompt = "Stop: the run repeated one call the same way too many times, so it stops reading the source.\n" +
+	"Do not read the source again. Save the notes of the threads you have read with comm_note_save and their commitments, then finish."
+
+// finishCollectStalled asks the model for the notes of what it has read (FTR.NAB.CMN-0003
+// tech decision 63): an error of this request is not an error of the run, which fails
+// with the class of the stall anyway.
+func (e *Engine) finishCollectStalled(ctx context.Context, op Operator, sessionID string, handle func(agent.Event)) {
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.Cfg.StallWrapupTimeout)
+	defer cancel()
+	if err := op.Prompt(wctx, sessionID, agent.PromptRequest{Text: collectStallPrompt, Deadline: deadline(wctx)}, handle); err != nil {
+		slog.WarnContext(ctx, "the wrap-up of a stalled collection", "err", err)
+		_ = op.Abort(context.WithoutCancel(ctx), sessionID)
+	}
 }
 
 // finishTick closes the run of the collection task when its last batch is

@@ -173,6 +173,8 @@ type fakeCollector struct {
 	fail   bool
 	// stall makes the "model" answer nothing until the run's time limit is over: a batch that did not fit.
 	stall bool
+	// prompts are the texts the "model" was asked to work on: the run and, after a stall, its wrap-up.
+	prompts []string
 	// deadline is the time limit of the last run the "model" got.
 	deadline time.Time
 }
@@ -189,10 +191,11 @@ func (f *fakeCollector) Open(_ context.Context, req agent.SessionRequest, _ func
 	return agent.SessionResponse{SessionID: id}, nil
 }
 
-func (f *fakeCollector) Prompt(ctx context.Context, id string, _ agent.PromptRequest, onEvent func(agent.Event)) error {
+func (f *fakeCollector) Prompt(ctx context.Context, id string, req agent.PromptRequest, onEvent func(agent.Event)) error {
 	f.mu.Lock()
-	req, fail, stall := f.sessions[id], f.fail, f.stall
+	sess, fail, stall := f.sessions[id], f.fail, f.stall
 	f.deadline, _ = ctx.Deadline()
+	f.prompts = append(f.prompts, req.Text)
 	f.mu.Unlock()
 	if stall {
 		<-ctx.Done() // the run is over before the model answered: MEMORY_RUN_TIMEOUT
@@ -206,11 +209,11 @@ func (f *fakeCollector) Prompt(ctx context.Context, id string, _ agent.PromptReq
 		raw, _ := json.Marshal(args)
 		callID := uuid.NewString()
 		onEvent(agent.Event{Type: agent.EventToolCall, ID: callID, Name: server + "__" + tool, Args: raw})
-		for _, s := range req.MCP {
+		for _, s := range sess.MCP {
 			if s.Name != server {
 				continue
 			}
-			out, isErr, err := mcp.CallTool(ctx, s.URL, req.Secrets.MCPHeaders[s.Name], tool, raw)
+			out, isErr, err := mcp.CallTool(ctx, s.URL, sess.Secrets.MCPHeaders[s.Name], tool, raw)
 			if err != nil {
 				out, isErr = err.Error(), true
 			}
@@ -1217,4 +1220,146 @@ func mustBatch(t *testing.T, raw []byte) uuid.UUID {
 		t.Fatal(err)
 	}
 	return m.BatchID
+}
+
+// CMT-19: a run that keeps calling a thread the batch does not have stops reading
+// after the repeat limit, saves the notes it has and fails the batch with the class
+// of the stall (FTR.NAB.CMN-0003 decision 63): on paas-lab 2026-12-01 one chat_sn was
+// called 1 302 times in a single run, and the next tick did the same.
+func TestCollectStall(t *testing.T) {
+	ctx := context.Background()
+	s := commStore(t)
+	on := true
+	box, _ := crypto.NewBox(key)
+	signer := jwt.NewSigner("https://nabu.test", key)
+	ms := &models.Service{Pool: pool, Box: box}
+	conn, err := ms.Create(ctx, models.Input{Type: models.TypeOpenAICompatible, Name: "Stall " + uuid.NewString()[:6],
+		BaseURL: "http://llm.invalid", APIKey: "sk-fake-0003", Models: models.Refs("fake-1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SaveSettings(ctx, comm.SettingsPatch{Enabled: &on,
+		Model: []byte(fmt.Sprintf(`{"connectionId":%q,"model":"fake-1"}`, conn.ID))}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		off := false
+		_, _ = s.SaveSettings(ctx, comm.SettingsPatch{Enabled: &off})
+	})
+
+	gmail := &fakeGmail{token: "gmail-token-of-stall", calls: map[string]int{}, threads: map[string][]gmailMsg{
+		"t1": {{ID: "m1", Sender: "ivanov@x.org", To: []string{"stall-a@x.org"}, Date: "2026-10-12", Body: "Пришлю отчёт до пятницы."}},
+	}}
+	gsrv := httptest.NewServer(gmail)
+	defer gsrv.Close()
+
+	cat := &catalog.Service{Pool: pool, Box: box, Signer: signer}
+	cat.MemoryRun = s.ProxyGuard
+	cat.MemoryRateLimited = s.MarkRateLimited
+	userEmail := func(ctx context.Context, uid uuid.UUID) (string, bool) {
+		u, err := repo().Get(ctx, uid)
+		if err != nil || u == nil {
+			return "", false
+		}
+		return u.Email, true
+	}
+	builtin := mcp.NewServer(signer)
+	builtin.Register(s.Tools(nil, nil)...)
+	builtin.Register(s.CollectTools(func(ctx context.Context, uid uuid.UUID) comm.UserInfo {
+		e, _ := userEmail(ctx, uid)
+		return comm.UserInfo{Email: e, Timezone: "UTC"}
+	})...)
+	ir := chi.NewRouter()
+	ir.Handle("/internal/v1/mcp", builtin)
+	cat.ProxyRoutes(ir, userEmail, nil)
+	isrv := httptest.NewServer(ir)
+	defer isrv.Close()
+	cat.InternalURL = isrv.URL
+
+	mode, yes := "personal", true
+	item, err := cat.Save(ctx, nil, catalog.Input{Type: "mcp", Name: "gmail-" + uuid.NewString()[:6],
+		Source: &catalog.Source{Kind: "url", URL: gsrv.URL}, Mode: &mode, Published: &yes,
+		PersonalAuth: &catalog.PersonalAuth{Kind: "token"}, ReadOnly: ptr(false)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter := "gmail"
+	if err := s.SetSource(ctx, item.ID, &adapter, &yes); err != nil {
+		t.Fatal(err)
+	}
+	a := newUser(t, "stall-a@x.org")
+	if _, err := cat.Connect(ctx, a, item.ID, "gmail-token-of-stall"); err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Consent(ctx, a)
+
+	ev := &capture{}
+	op := &fakeCollector{}
+	eng := &engine.Engine{
+		Cfg: engine.Config{InternalURL: isrv.URL, StallDetector: true, StallRepeatLimit: 3, StallErrorLimit: 3,
+			StallWrapupTimeout: 10 * time.Second},
+		Pool: appPool(t), Op: op, Users: repo(), Chat: &chat.Store{Pool: pool}, Models: ms, Catalog: cat, Comm: s,
+		CollectCfg: engine.CollectConfig{BatchThreads: 20, RunTimeout: time.Minute, BackfillDays: 30},
+		Services:   &services.Service{Pool: pool, Events: ev}, Ledger: &ledger.Ledger{Pool: pool}, Signer: signer, Events: ev}
+	eng.Collector = eng
+	eng.MemoryOp = op
+
+	ids, err := s.CreateBatches(ctx, a, nil, item.ID, "gmail", []collect.Thread{{
+		Key: "t1", DayKey: "2026-10-12", Participants: []string{"ivanov@x.org"},
+		Messages: []collect.Msg{{ID: "m1", Author: "ivanov@x.org"}},
+	}}, false, 20, "")
+	if err != nil || len(ids) != 1 {
+		t.Fatalf("batches: %v %v", ids, err)
+	}
+
+	// the model keeps the key the batch does not have; the wrap-up saves the note of the thread it read
+	prompts := 0
+	op.script = func(call func(server, tool string, args any) (string, bool)) {
+		prompts++
+		if prompts > 1 {
+			// the source is closed for the rest of the run: the wrap-up can only write notes (decision 63)
+			if out, isErr := call(item.Name, "get_thread", map[string]any{"threadId": "t1"}); !isErr || !strings.Contains(out, "collector_source_closed") {
+				t.Errorf("the source during the wrap-up: %q %v", out, isErr)
+			}
+			call("nabu", "comm_note_save", map[string]any{"threadKey": "t1", "title": "Отчёт", "summary": "Пришлёт отчёт до пятницы.",
+				"people": []map[string]string{{"email": "ivanov@x.org"}}, "topics": []string{}})
+			return
+		}
+		for i := 0; i < 5; i++ {
+			if out, isErr := call(item.Name, "get_thread", map[string]any{"threadId": "not-in-the-batch"}); !isErr || !strings.Contains(out, "is not in the batch") {
+				return // the run was stopped: the operator aborts the call of a cancelled turn
+			}
+		}
+	}
+	msg, _ := json.Marshal(engine.CollectMessage{BatchID: ids[0], UserID: a})
+	if err := eng.HandleCollectBatch(ctx, nil, msg); err != nil {
+		t.Fatal(err)
+	}
+
+	var status, class string
+	if err := pool.QueryRow(ctx, `SELECT status, COALESCE(error_class,'') FROM comm_batches WHERE id = $1`, ids[0]).Scan(&status, &class); err != nil {
+		t.Fatal(err)
+	}
+	if status != "failed" || class != "stalled" {
+		t.Fatalf("the batch after the stall: %s %s", status, class)
+	}
+	var runClass string
+	if err := pool.QueryRow(ctx, `SELECT COALESCE(error_class,'') FROM runs WHERE agent = 'memory-collector' ORDER BY started_at DESC LIMIT 1`).Scan(&runClass); err != nil {
+		t.Fatal(err)
+	}
+	if runClass != "stalled" {
+		t.Fatalf("the run after the stall: %q", runClass)
+	}
+	if len(op.prompts) != 2 || !strings.Contains(op.prompts[1], "stops reading") {
+		t.Fatalf("the prompts of the run: %v", op.prompts)
+	}
+	// a failed batch remembers nothing as read: its threads come back in the next tick (tech §6.2)
+	var skipped int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM comm_skipped WHERE user_id = $1`, a).Scan(&skipped); err != nil || skipped != 0 {
+		t.Fatalf("the unread messages of the stalled batch: %d %v", skipped, err)
+	}
+	// the wrap-up saved the note: the run is for the notes, not only for reading
+	if l, err := s.List(ctx, a, comm.Filter{}, httpx.Page{Limit: 10}); err != nil || len(l.Items) != 1 {
+		t.Fatalf("the notes after the wrap-up: %d %v", len(l.Items), err)
+	}
 }

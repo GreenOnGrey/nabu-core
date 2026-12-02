@@ -71,3 +71,26 @@ func TestCMT16ThreadHintLong(t *testing.T) {
 		t.Fatalf("the hint of an empty batch: %q", got)
 	}
 }
+
+// CMT-18: a read of the source whose thread is not in the batch names the
+// threads of the batch, as the tools of the memory do (FTR.NAB.CMN-0003 R6,
+// decision 62): a refusal without the list left the model of paas-lab
+// repeating one chat_sn a thousand times.
+func TestCMT18SourceRefusalNamesThreads(t *testing.T) {
+	b := batchOf(
+		collect.Thread{Key: "chat-1"},
+		collect.Thread{Key: "chat-2", DayKey: "2026-12-01"},
+	)
+	got := b.sourceThreadRefusal("chat-9")
+	for _, want := range []string{"thread chat-9 is not in the batch", `threadKey "chat-1"`, `threadKey "chat-2" dayKey "2026-12-01"`} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("the refusal does not name %s: %s", want, got)
+		}
+	}
+	if got := b.sourceThreadRefusal(""); !strings.Contains(got, "does not name a thread") || !strings.Contains(got, `threadKey "chat-1"`) {
+		t.Fatalf("the refusal of a call without a thread: %s", got)
+	}
+	if got := batchOf().sourceThreadRefusal("chat-1"); !strings.Contains(got, "the batch has no threads") {
+		t.Fatalf("the refusal of a call in a batch without threads: %s", got)
+	}
+}
