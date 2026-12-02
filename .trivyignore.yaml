@@ -37,3 +37,13 @@ vulnerabilities:
       service of Nabu, and the command injection needs a Windows host with a
       .cmd launcher; the image is Linux.
     expired_at: 2026-12-31
+  # minimatch 11.0.3 → 11.0.7 inside npm, pnpm and eslint of the profile code
+  # (FTR.HMR.CMN-0007 R25): the toolchain of the agent's sandbox, rebuilt with
+  # the next image update; by the expiry — an image with minimatch 11.0.7.
+  - id: CVE-2026-140008
+    paths: ["usr/local/lib/node_modules/**"]
+    statement: >-
+      minimatch runs only inside the sandbox of an agent (npm, pnpm, eslint),
+      never as a service of Nabu; a long wildcard pattern compiles in quadratic
+      time and ends one command of that agent.
+    expired_at: 2026-12-31
