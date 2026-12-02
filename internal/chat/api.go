@@ -82,6 +82,11 @@ type API struct {
 	ASR      asr.Transcriber
 	// Stream opens live dictation at the recogniser (FTR.NAB.CHAT-0007 R1); nil — no dictation.
 	Stream StreamClient
+	// StreamOrigins are the origins of the site allowed to open the dictation WebSocket
+	// (FTR.NAB.CHAT-0007 R1): the site and the API are two hosts, and the library refuses
+	// another Origin before the upgrade. Empty — the request host only, as the dev server
+	// proxies /api to the API.
+	StreamOrigins []string
 	// voiceStreaming holds the dictation of each user: one at a time (FTR.NAB.CHAT-0007 R10).
 	voiceStreaming streamInFlight
 	// dictationState is the last health of the dictation engine (FTR.NAB.CHAT-0007 R3).

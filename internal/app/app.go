@@ -254,6 +254,8 @@ func newCore(ctx context.Context, cfg *config.Config) (*core, error) {
 	c.vk = channels.NewVKTeams()
 	c.chatAPI = &chat.API{Store: c.chat, Pool: pool, Users: c.users, Models: c.models, Bus: producer, Events: pub, S3: s3,
 		Ledger: c.ledger, MaxFile: cfg.UploadMaxBytes,
+		// FTR.NAB.CHAT-0007 R1: the site on another host opens the dictation WebSocket with its Origin.
+		StreamOrigins: cfg.CORSAllowedOrigins,
 		// FTR.NAB.CHAT-0001 R20: 5 minutes of opus at up to 192 kbit/s
 		MaxVoiceSeconds: cfg.TranscribeMaxSeconds, QueueMax: cfg.ChatQueueMax, TurnTimeout: cfg.TurnTimeout}
 	if cfg.ASRURL != "" { // the site (api) and the voice messages of messengers (api, worker)

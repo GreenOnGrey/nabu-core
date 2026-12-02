@@ -144,7 +144,15 @@ func (a *API) voiceStream(w http.ResponseWriter, r *http.Request) error {
 	}
 	defer a.voiceStreaming.release(p.UserID)
 
-	client, err := websocket.Accept(w, r, nil)
+	// FTR.NAB.CHAT-0007 R1: the site and the API are two hosts; the library refuses an Origin that is not
+	// the request host, so the origins of the site (CORS_ALLOWED_ORIGINS) are the patterns it allows.
+	opts := &websocket.AcceptOptions{}
+	for _, origin := range a.StreamOrigins {
+		if origin = strings.TrimRight(origin, "/"); origin != "" {
+			opts.OriginPatterns = append(opts.OriginPatterns, origin)
+		}
+	}
+	client, err := websocket.Accept(w, r, opts)
 	if err != nil {
 		// Accept answered the handshake; there is nothing left to say on this connection.
 		return nil
