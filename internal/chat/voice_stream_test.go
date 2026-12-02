@@ -101,6 +101,32 @@ func TestVoiceStreamProxiesFrames(t *testing.T) {
 	}
 }
 
+// STR-06: the site and the API are two hosts; the origin of the site opens the dictation, another one does not.
+func TestVoiceStreamChecksTheOrigin(t *testing.T) {
+	asr := recogniser(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	allowed := streamServer(&API{Stream: onStream(wsURL(asr, "/asr/stream")),
+		StreamOrigins: []string{"https://nabu.example.org/"}}, uuid.New())
+	defer allowed.Close()
+	conn, resp, err := websocket.Dial(ctx, wsURL(allowed, "/api/v1/voice/stream?language=ru"),
+		&websocket.DialOptions{HTTPHeader: http.Header{"Origin": {"https://nabu.example.org"}}})
+	if err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("the site origin: status %v, err %v", resp, err)
+	}
+	conn.Close(websocket.StatusNormalClosure, "")
+
+	refused := streamServer(&API{Stream: onStream(wsURL(asr, "/asr/stream")),
+		StreamOrigins: []string{"https://nabu.example.org"}}, uuid.New())
+	defer refused.Close()
+	_, resp, err = websocket.Dial(ctx, wsURL(refused, "/api/v1/voice/stream?language=ru"),
+		&websocket.DialOptions{HTTPHeader: http.Header{"Origin": {"https://other.example"}}})
+	if err == nil || resp == nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("another origin: status %v, err %v", resp, err)
+	}
+}
+
 // STR-07: the dictation of a user is one at a time; the second handshake is refused before the upgrade.
 func TestVoiceStreamRefusesSecondDictation(t *testing.T) {
 	asr := recogniser(t)
