@@ -126,8 +126,8 @@ COPY --from=node:24-trixie-slim /usr/local/lib/node_modules/npm /usr/local/lib/n
 COPY --from=uv /uv /usr/local/bin/uv
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
  && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
- && npm install -g --no-audit --no-fund npm@11.21.1 \
- && npm install -g --no-audit --no-fund pnpm@10.34.7 typescript@5.9.3 eslint@9.39.5 prettier@3.9.10 \
+ && npm install -g --no-audit --no-fund npm@12.2.3 \
+ && npm install -g --no-audit --no-fund pnpm@12.25.1 typescript@5.9.3 eslint@9.39.5 prettier@3.9.10 \
  && npm cache clean --force && rm -rf /root/.npm \
  && GOBIN=/usr/local/bin GOPATH=/tmp/gopath GOCACHE=/tmp/gocache /usr/local/go/bin/go install golang.org/x/tools/gopls@v0.24.0 \
  && GOBIN=/usr/local/bin GOPATH=/tmp/gopath GOCACHE=/tmp/gocache /usr/local/go/bin/go install mvdan.cc/gofumpt@v0.12.0 \
