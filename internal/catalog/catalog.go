@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -628,7 +629,7 @@ func (s *Service) Check(ctx context.Context, id uuid.UUID, email string, admin u
 	spaceOnly, _ := json.Marshal(nonNilS(it.SpaceOnlyTools))
 	nt, _ := json.Marshal(it.NewTools)
 	_, err = s.Pool.Exec(ctx, `UPDATE catalog_items SET status = 'ok', status_reason = NULL, tools = $2, allowed_tools = $3, read_only = $4, file_args = $5,
-		new_tools = $6, result_args = $7, space_only_tools = $8, checked_at = now(), updated_at = now() WHERE id = $1`,
+		new_tools = $6, result_args = $7, space_only_tools = $8, checked_at = now(), updated_at = now(), list_error_at = NULL WHERE id = $1`,
 		id, tools, allowed, it.ReadOnly, fileArgs, nt, resultArgs, spaceOnly)
 	if err != nil {
 		return nil, err
@@ -652,12 +653,17 @@ type UserItem struct {
 	Status      string     `json:"status"` // available | unavailable
 	Connected   bool       `json:"connected"`
 	ConnectedAt *time.Time `json:"connectedAt"`
+	// ExpiresAt is when the personal access expires; nil — no expiry.
+	ExpiresAt *time.Time `json:"expiresAt"`
+	// NeedsReconnect: the server refused the personal access (FTR.NAB.CMN-0001
+	// R11): the user connects the item again instead of seeing «connected».
+	NeedsReconnect bool `json:"needsReconnect"`
 }
 
 // ForUser lists published items with the user's state (CAT-08: unpublished items disappear).
 func (s *Service) ForUser(ctx context.Context, uid uuid.UUID) ([]UserItem, error) {
 	rows, err := s.Pool.Query(ctx, `SELECT c.id, c.type, c.name, COALESCE(c.title,''), COALESCE(c.description,''), c.mode,
-		COALESCE(c.personal_auth->>'kind',''), c.read_only, c.status, u.connected_at
+		COALESCE(c.personal_auth->>'kind',''), c.read_only, c.status, u.connected_at, u.expires_at, u.auth_error_at IS NOT NULL
 		FROM catalog_items c LEFT JOIN user_connections u ON u.item_id = c.id AND u.user_id = $1
 		WHERE c.published ORDER BY c.type, COALESCE(c.title, c.name)`, uid)
 	if err != nil {
@@ -665,13 +671,25 @@ func (s *Service) ForUser(ctx context.Context, uid uuid.UUID) ([]UserItem, error
 	}
 	defer rows.Close()
 	out := []UserItem{}
+	now := time.Now()
 	for rows.Next() {
 		var u UserItem
 		var status *string
-		if err := rows.Scan(&u.ID, &u.Type, &u.Name, &u.Title, &u.Description, &u.Mode, &u.AuthKind, &u.ReadOnly, &status, &u.ConnectedAt); err != nil {
+		if err := rows.Scan(&u.ID, &u.Type, &u.Name, &u.Title, &u.Description, &u.Mode, &u.AuthKind, &u.ReadOnly, &status,
+			&u.ConnectedAt, &u.ExpiresAt, &u.NeedsReconnect); err != nil {
 			return nil, err
 		}
 		u.Connected = u.ConnectedAt != nil
+		switch {
+		case !personalKind(u.Mode, u.AuthKind):
+			// a platform item shares the access of the administrator: there is
+			// no personal token to expire or to reconnect
+			u.ExpiresAt, u.NeedsReconnect = nil, false
+		case u.ExpiresAt != nil && !u.ExpiresAt.After(now):
+			// an expired access is renewed on the next call; the refusal of the
+			// server is the signal to connect the item again
+			u.ExpiresAt = nil
+		}
 		u.Status = "available"
 		if status != nil && *status == "error" {
 			u.Status = "unavailable"
@@ -740,22 +758,40 @@ func (s *Service) Connect(ctx context.Context, uid, id uuid.UUID, token string) 
 			if err != nil {
 				return nil, err
 			}
-			if err := s.saveConnection(ctx, uid, id, enc, nil, nil); err != nil {
+			if err := s.saveNewAccess(ctx, uid, id, enc, nil, nil); err != nil {
 				return nil, err
 			}
 			return &ConnectResult{Connected: true}, nil
 		}
 	}
-	if err := s.saveConnection(ctx, uid, id, nil, nil, nil); err != nil {
+	if err := s.saveNewAccess(ctx, uid, id, nil, nil, nil); err != nil {
 		return nil, err
 	}
 	return &ConnectResult{Connected: true}, nil
 }
 
+// saveConnection stores an access obtained without the user: a refreshed token
+// keeps the session of a conversation (FTR.NAB.CMN-0001 R11).
 func (s *Service) saveConnection(ctx context.Context, uid, id uuid.UUID, cred, refresh []byte, exp *time.Time) error {
-	_, err := s.Pool.Exec(ctx, `INSERT INTO user_connections (user_id, item_id, credentials_enc, refresh_enc, expires_at) VALUES ($1,$2,$3,$4,$5)
+	return s.putConnection(ctx, uid, id, cred, refresh, exp, false)
+}
+
+// saveNewAccess stores an access the user issued: the version grows, so the
+// next turn of a conversation opens its session with the new tools, and the
+// refusal of the previous access is cleared (FTR.NAB.CMN-0001 R11,
+// FTR.NAB.CHAT-0002 tech §3.3).
+func (s *Service) saveNewAccess(ctx context.Context, uid, id uuid.UUID, cred, refresh []byte, exp *time.Time) error {
+	return s.putConnection(ctx, uid, id, cred, refresh, exp, true)
+}
+
+func (s *Service) putConnection(ctx context.Context, uid, id uuid.UUID, cred, refresh []byte, exp *time.Time, newAccess bool) error {
+	q := `INSERT INTO user_connections (user_id, item_id, credentials_enc, refresh_enc, expires_at) VALUES ($1,$2,$3,$4,$5)
 		ON CONFLICT (user_id, item_id) DO UPDATE SET credentials_enc = EXCLUDED.credentials_enc, refresh_enc = EXCLUDED.refresh_enc,
-		expires_at = EXCLUDED.expires_at, connected_at = now()`, uid, id, cred, refresh, exp)
+		expires_at = EXCLUDED.expires_at, connected_at = now()`
+	if newAccess {
+		q += `, credential_version = user_connections.credential_version + 1, auth_error_at = NULL`
+	}
+	_, err := s.Pool.Exec(ctx, q, uid, id, cred, refresh, exp)
 	if err == nil && s.Events != nil {
 		s.Events.Publish(ctx, events.Event{Type: events.ConnectionsChanged, UserID: &uid, Data: map[string]any{"itemId": id}})
 	}
@@ -783,13 +819,17 @@ type SessionMCP struct {
 	Skills  []string
 	// SkillSnapshots maps a skill to its snapshot hash.
 	SkillSnapshots map[string]string
-	// Fingerprint changes when an MCP item of the session, its tools or the
-	// tools the administrator allowed change: the session is opened again
-	// (FTR.NAB.CHAT-0002 tech §3.3).
+	// Fingerprint changes when an MCP item of the session, its tools, the tools
+	// the administrator allowed or the version of the personal access change:
+	// the session is opened again (FTR.NAB.CHAT-0002 tech §3.3).
 	Fingerprint string
 	// Documents: a server of the session gives render_document, so the
 	// instructions carry the rule of documents (FTR.NAB.CHAT-0003 R17).
 	Documents bool
+	// Retry: a server of the session failed to give its tools at the open of
+	// the last session; the session opens again after a pause (FTR.NAB.CMN-0001
+	// tech §9).
+	Retry bool
 }
 
 // documentsTool is the tool that marks the service of documents.
@@ -813,7 +853,7 @@ func (s *Service) ForGroup(ctx context.Context, groupID uuid.UUID, skills []stri
 		return nil, err
 	}
 	rows, err := s.Pool.Query(ctx, `SELECT c.id, c.type, c.name, COALESCE(c.title,''), COALESCE(c.description,''), c.exposure, c.skills, c.skills_snapshot,
-			COALESCE(`+fmt.Sprintf(givesTool, "$1")+`, false)
+			COALESCE(`+fmt.Sprintf(givesTool, "$1")+`, false), c.list_error_at IS NOT NULL
 		FROM catalog_items c WHERE c.published AND (c.type = 'skill' OR c.mode = 'platform') ORDER BY c.name`, documentsTool)
 	if err != nil {
 		return nil, err
@@ -829,8 +869,8 @@ func (s *Service) ForGroup(ctx context.Context, groupID uuid.UUID, skills []stri
 		var typ, name, title, desc, exposure string
 		var raw []byte
 		var snap *string
-		var docs bool
-		if err := rows.Scan(&id, &typ, &name, &title, &desc, &exposure, &raw, &snap, &docs); err != nil {
+		var docs, listErr bool
+		if err := rows.Scan(&id, &typ, &name, &title, &desc, &exposure, &raw, &snap, &docs, &listErr); err != nil {
 			return nil, err
 		}
 		if g != nil && !g[id] {
@@ -838,6 +878,7 @@ func (s *Service) ForGroup(ctx context.Context, groupID uuid.UUID, skills []stri
 		}
 		if typ == "mcp" {
 			out.Documents = out.Documents || docs
+			out.Retry = out.Retry || listErr
 			d := title
 			if desc != "" {
 				d = strings.TrimSpace(title + ": " + desc)
@@ -871,7 +912,7 @@ func (s *Service) ProxyToken(uid uuid.UUID, item uuid.UUID, ch, conv string, ttl
 func (s *Service) ForSession(ctx context.Context, uid uuid.UUID, ch, conv string, ttl time.Duration) (*SessionMCP, error) {
 	rows, err := s.Pool.Query(ctx, `SELECT c.id, c.type, c.name, COALESCE(c.title,''), COALESCE(c.description,''), c.exposure, c.skills, c.skills_snapshot,
 			md5(COALESCE(c.tools::text, '') || '|' || COALESCE(c.allowed_tools::text, '') || '|' || c.exposure),
-			COALESCE(`+fmt.Sprintf(givesTool, "$2")+`, false)
+			COALESCE(`+fmt.Sprintf(givesTool, "$2")+`, false), u.credential_version, c.list_error_at IS NOT NULL
 		FROM catalog_items c JOIN user_connections u ON u.item_id = c.id AND u.user_id = $1
 		WHERE c.published ORDER BY c.name`, uid, documentsTool)
 	if err != nil {
@@ -890,8 +931,9 @@ func (s *Service) ForSession(ctx context.Context, uid uuid.UUID, ch, conv string
 		var typ, name, title, desc, exposure, toolsHash string
 		var skills []byte
 		var snap *string
-		var docs bool
-		if err := rows.Scan(&id, &typ, &name, &title, &desc, &exposure, &skills, &snap, &toolsHash, &docs); err != nil {
+		var docs, listErr bool
+		var version int
+		if err := rows.Scan(&id, &typ, &name, &title, &desc, &exposure, &skills, &snap, &toolsHash, &docs, &version, &listErr); err != nil {
 			return nil, err
 		}
 		if g != nil && !g[id] { // FTR.NAB.CMN-0007 R10, R11: connected, but no longer granted
@@ -899,7 +941,11 @@ func (s *Service) ForSession(ctx context.Context, uid uuid.UUID, ch, conv string
 		}
 		if typ == "mcp" {
 			out.Documents = out.Documents || docs
-			fp.Write([]byte(name + ":" + toolsHash + ";"))
+			// FTR.NAB.CHAT-0002 tech §3.3: the version of the access is part of
+			// the fingerprint — an access the user issued again opens the session
+			// with the new tools on the next turn
+			fp.Write([]byte(name + ":" + toolsHash + ":" + strconv.Itoa(version) + ";"))
+			out.Retry = out.Retry || listErr
 			d := title
 			if desc != "" {
 				d = strings.TrimSpace(title + ": " + desc)
