@@ -145,6 +145,9 @@ type built struct {
 	group *groups.Agent
 	// mcpHash is the fingerprint of the catalog items of the session (FTR.NAB.CHAT-0002 tech §3.3).
 	mcpHash string
+	// mcpRetry: a server of the session failed to list its tools at the open of
+	// the session (FTR.NAB.CMN-0001 tech §9).
+	mcpRetry bool
 }
 
 // personalRequest builds the session of a personal agent: the model, the
@@ -207,7 +210,7 @@ func (e *Engine) personalRequest(ctx context.Context, u *users.User, conv uuid.U
 	req.Subagents = e.Cfg.Subagents // FTR.NAB.CMN-0009 tech §2.1
 	p := Persona{User: u, Agent: ag, Memory: mem, Spaces: e.Space.Enabled, Now: time.Now(), Catalog: titles, Documents: cat.Documents}
 	req.SystemAppend = p.Instructions()
-	return &built{req: req, persona: p, secrets: secrets, model: model, mcpHash: cat.Fingerprint}, nil
+	return &built{req: req, persona: p, secrets: secrets, model: model, mcpHash: cat.Fingerprint, mcpRetry: cat.Retry}, nil
 }
 
 func (e *Engine) bundle(hash string) func(ctx context.Context) ([]byte, error) {
@@ -246,6 +249,9 @@ type convSession struct {
 	Fresh bool
 	// MCPHash is the fingerprint of the catalog items the session was opened with.
 	MCPHash string
+	// MCPRetryAt is when the session was last opened because a server of the
+	// session gave no tools (FTR.NAB.CMN-0001 tech §9); nil — never.
+	MCPRetryAt *time.Time
 }
 
 func snapshotKey(conv uuid.UUID) string { return "sessions/" + conv.String() + ".jsonl" }
@@ -254,9 +260,9 @@ func (e *Engine) loadSession(ctx context.Context, conv uuid.UUID) (*convSession,
 	var s convSession
 	var model *string
 	err := e.Pool.QueryRow(ctx, `SELECT id, COALESCE(operator_session,''), COALESCE(persona_hash,''), model, last_active_at, COALESCE(pod_generation, 0),
-		context_tokens, context_window, mcp_hash
+		context_tokens, context_window, mcp_hash, mcp_retry_at
 		FROM harness_sessions WHERE conversation_id = $1 AND closed_at IS NULL`, conv).Scan(&s.ID, &s.OpSession, &s.PersonaHash, &model, &s.OpenedAt, &s.Generation,
-		&s.ContextTokens, &s.ContextWindow, &s.MCPHash)
+		&s.ContextTokens, &s.ContextWindow, &s.MCPHash, &s.MCPRetryAt)
 	if postgres.IsNoRows(err) {
 		return nil, nil
 	}
@@ -265,6 +271,12 @@ func (e *Engine) loadSession(ctx context.Context, conv uuid.UUID) (*convSession,
 	}
 	return &s, err
 }
+
+// mcpRetryEvery is the pause between two opens of a session whose server gave
+// no tools: a server that stays down does not reopen the session on every turn,
+// a server that comes back is picked up within this pause (FTR.NAB.CMN-0001
+// tech §9).
+const mcpRetryEvery = 5 * time.Minute
 
 // ensureSession opens the harness session of a conversation, restoring it
 // from the S3 snapshot (CONV-07/08) or seeding it with the recent history.
@@ -279,7 +291,10 @@ func (e *Engine) ensureSession(ctx context.Context, lease *agentpods.Lease, conv
 	// FTR.NAB.CHAT-0002 tech §3.3: the tools of the catalog are listed when a
 	// session opens; a session whose items changed opens again from its snapshot
 	stale := cur != nil && cur.MCPHash != b.mcpHash
-	if cur != nil && !fresh && !gone && !stale && cur.OpSession != "" && time.Since(cur.OpenedAt) < e.Cfg.SessionMaxAge {
+	// FTR.NAB.CMN-0001 tech §9: a server that failed to give its tools at the
+	// open of the session opens it again — at once, then after the pause
+	retry := cur != nil && b.mcpRetry && (cur.MCPRetryAt == nil || time.Since(*cur.MCPRetryAt) >= mcpRetryEvery)
+	if cur != nil && !fresh && !gone && !stale && !retry && cur.OpSession != "" && time.Since(cur.OpenedAt) < e.Cfg.SessionMaxAge {
 		return cur, nil
 	}
 	if cur != nil {
@@ -309,17 +324,21 @@ func (e *Engine) ensureSession(ctx context.Context, lease *agentpods.Lease, conv
 	if err != nil {
 		return nil, err
 	}
+	now := time.Now()
 	s := &convSession{OpSession: resp.SessionID, PersonaHash: b.persona.Hash(), Model: b.model.ConnectionID + "/" + b.model.ModelID + "/" + b.model.Thinking,
-		OpenedAt: time.Now(), Generation: lease.Generation(), Fresh: true, MCPHash: b.mcpHash}
+		OpenedAt: now, Generation: lease.Generation(), Fresh: true, MCPHash: b.mcpHash}
+	if b.mcpRetry {
+		s.MCPRetryAt = &now
+	}
 	if req.Snapshot != nil { // the restored session has the context of the closed one
 		s.ContextTokens, s.ContextWindow = carried.Tokens, carried.Window
 	}
-	const ins = `INSERT INTO harness_sessions (conversation_id, harness, operator_session, persona_hash, model, snapshot_key, pod_generation, context_tokens, context_window, mcp_hash)
-		VALUES ($1,'pi',$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`
-	err = e.Pool.QueryRow(ctx, ins, conv, s.OpSession, s.PersonaHash, s.Model, snapshotKey(conv), s.Generation, s.ContextTokens, s.ContextWindow, s.MCPHash).Scan(&s.ID)
+	const ins = `INSERT INTO harness_sessions (conversation_id, harness, operator_session, persona_hash, model, snapshot_key, pod_generation, context_tokens, context_window, mcp_hash, mcp_retry_at)
+		VALUES ($1,'pi',$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`
+	err = e.Pool.QueryRow(ctx, ins, conv, s.OpSession, s.PersonaHash, s.Model, snapshotKey(conv), s.Generation, s.ContextTokens, s.ContextWindow, s.MCPHash, s.MCPRetryAt).Scan(&s.ID)
 	if postgres.IsUniqueViolation(err) {
 		_, _ = e.Pool.Exec(ctx, `UPDATE harness_sessions SET closed_at = now() WHERE conversation_id = $1 AND closed_at IS NULL`, conv)
-		err = e.Pool.QueryRow(ctx, ins, conv, s.OpSession, s.PersonaHash, s.Model, snapshotKey(conv), s.Generation, s.ContextTokens, s.ContextWindow, s.MCPHash).Scan(&s.ID)
+		err = e.Pool.QueryRow(ctx, ins, conv, s.OpSession, s.PersonaHash, s.Model, snapshotKey(conv), s.Generation, s.ContextTokens, s.ContextWindow, s.MCPHash, s.MCPRetryAt).Scan(&s.ID)
 	}
 	return s, err
 }

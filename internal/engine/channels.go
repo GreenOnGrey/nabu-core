@@ -220,7 +220,7 @@ func (e *Engine) groupRequest(ctx context.Context, u *users.User, ga *groups.Age
 		Documents: cat.Documents,
 		Group:     &GroupInfo{Title: ga.ChatTitle, Channel: ga.Channel, Owner: ownerEmail}}
 	req.SystemAppend = p.Instructions()
-	return &built{req: req, persona: p, secrets: secrets, model: model, group: ga}, nil
+	return &built{req: req, persona: p, secrets: secrets, model: model, group: ga, mcpRetry: cat.Retry}, nil
 }
 
 // ─── the context of a message (mail, groups) ────────────────────────

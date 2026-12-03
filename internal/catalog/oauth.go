@@ -138,6 +138,10 @@ func (s *Service) storeToken(ctx context.Context, uid, id uuid.UUID, t *oauthTok
 		e := time.Now().Add(time.Duration(t.ExpiresIn) * time.Second)
 		exp = &e
 	}
+	if len(keepRefresh) == 0 {
+		// the callback stores the access the user issued (FTR.NAB.CMN-0001 R11)
+		return s.saveNewAccess(ctx, uid, id, acc, ref, exp)
+	}
 	return s.saveConnection(ctx, uid, id, acc, ref, exp)
 }
 

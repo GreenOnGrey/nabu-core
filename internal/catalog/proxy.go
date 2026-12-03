@@ -18,6 +18,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 
+	"github.com/GreenOnGrey/nabu-core/internal/apperr"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/httpx"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/jwt"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/mcp"
@@ -161,6 +162,10 @@ func (s *Service) itemHeaders(ctx context.Context, it *Item, uid uuid.UUID) (map
 	}
 	tok, err := s.userToken(ctx, uid, it)
 	if err != nil {
+		// FTR.NAB.CMN-0001 R11: the user sees «reconnect required» instead of «connected»
+		if e, ok := apperr.As(err); (ok && e.Code == "reconnect_required") || errors.Is(err, errNoCredential) {
+			s.recordAuthError(ctx, uid, it.ID)
+		}
 		return nil, &proxyErr{http.StatusUnauthorized, "the personal access is missing or expired; connect the item again in Connections"}
 	}
 	return pa.tokenHeaders(tok), nil
@@ -436,6 +441,10 @@ func (s *Service) proxy(w http.ResponseWriter, r *http.Request, hold Hold) {
 	resp, err := http.DefaultClient.Do(up)
 	if err != nil {
 		slog.WarnContext(r.Context(), "mcp proxy", "item", it.Name, "err", err)
+		if sessionOpen(call.Method) {
+			// FTR.NAB.CMN-0001 tech §9: the session opens again and asks for the tools
+			s.recordListError(ctx, it.ID)
+		}
 		if isCall {
 			observe(it, call.Params.Name, "transport_error", time.Since(start))
 		}
@@ -446,6 +455,7 @@ func (s *Service) proxy(w http.ResponseWriter, r *http.Request, hold Hold) {
 		return
 	}
 	defer resp.Body.Close()
+	s.recordAnswer(ctx, it, uid, call.Method, resp.StatusCode, isCall)
 	if len(plans) > 0 {
 		// the answer is read whole: the result is moved before the agent learns of it (tech §4.4)
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
@@ -472,6 +482,14 @@ func (s *Service) proxy(w http.ResponseWriter, r *http.Request, hold Hold) {
 	filterTools := func(raw []byte) []byte { return filterToolsList(raw, it, only) }
 	w.WriteHeader(resp.StatusCode)
 	if !filter {
+		if call.Method == "tools/list" {
+			// a list that answers a JSON-RPC error leaves the session without
+			// tools, as a failed open does (FTR.NAB.CMN-0001 tech §9)
+			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+			s.recordListAnswer(ctx, it.ID, raw)
+			_, _ = w.Write(raw)
+			return
+		}
 		// a call is streamed through; its last message tells the result (OBS-01)
 		var seen resultSniffer
 		fl, _ := w.(http.Flusher)
@@ -509,6 +527,9 @@ func (s *Service) proxy(w http.ResponseWriter, r *http.Request, hold Hold) {
 		return
 	}
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if call.Method == "tools/list" {
+		s.recordListAnswer(ctx, it.ID, raw)
+	}
 	_, _ = w.Write(filterTools(raw))
 }
 
@@ -673,12 +694,19 @@ func (s *Service) CallSource(ctx context.Context, uid, itemID uuid.UUID, tool st
 	text, isErr, err := mcp.CallTool(ctx, it.Source.URL, headers, tool, args)
 	if err != nil {
 		if strings.Contains(err.Error(), "HTTP 401") || strings.Contains(err.Error(), "HTTP 403") {
+			// FTR.NAB.CMN-0001 R11: the access was refused by the source itself
+			if personalAccess(it) {
+				s.recordAuthError(ctx, uid, itemID)
+			}
 			return "", ErrSourceAccess
 		}
 		if strings.Contains(err.Error(), "HTTP 429") {
 			return "", ErrSourceRateLimited
 		}
 		return "", err
+	}
+	if personalAccess(it) {
+		s.clearAuthError(ctx, uid, itemID)
 	}
 	if isErr {
 		// a server of a company system answers the limit of its own budget in the result of the tool, not as
