@@ -195,6 +195,139 @@ func HTMLParts(bs []Block, limit int) []string {
 // HTML renders all blocks as the messenger HTML in one string.
 func HTML(bs []Block) string { return strings.Join(HTMLParts(bs, 1<<30), "\n\n") }
 
+// HTMLFallback is a messenger message and its plain-text alternative.
+type HTMLFallback struct {
+	HTML  string
+	Plain string
+}
+
+// VKParts renders VK Teams messages. Tables use ASCII rules in HTML and flat
+// rows in the fallback, so the fallback never has to reconstruct cells from HTML.
+func VKParts(bs []Block, limit int) []HTMLFallback {
+	var out []HTMLFallback
+	var cur HTMLFallback
+	flush := func() {
+		if cur.HTML != "" {
+			out = append(out, cur)
+			cur = HTMLFallback{}
+		}
+	}
+	add := func(p HTMLFallback) {
+		if cur.HTML == "" {
+			cur = p
+			return
+		}
+		plain := cur.Plain
+		if plain != "" && p.Plain != "" {
+			plain += "\n\n"
+		}
+		plain += p.Plain
+		if utf8.RuneCountInString(cur.HTML)+utf8.RuneCountInString(p.HTML)+2 <= limit &&
+			utf8.RuneCountInString(plain) <= limit {
+			cur.HTML += "\n\n" + p.HTML
+			cur.Plain = plain
+			return
+		}
+		flush()
+		cur = p
+	}
+	for _, b := range bs {
+		if b.Kind == "table" {
+			for _, p := range vkTableParts(b, limit) {
+				add(p)
+			}
+			continue
+		}
+		for _, h := range HTMLParts([]Block{b}, limit) {
+			add(HTMLFallback{HTML: h, Plain: StripHTML(h)})
+		}
+	}
+	flush()
+	return out
+}
+
+func vkTableParts(b Block, limit int) []HTMLFallback {
+	whole := vkTablePair(b)
+	fits := func(p HTMLFallback) bool {
+		return utf8.RuneCountInString(p.HTML) <= limit && utf8.RuneCountInString(p.Plain) <= limit
+	}
+	if fits(whole) {
+		return []HTMLFallback{whole}
+	}
+	header, rows := [][]Cell(nil), b.Rows
+	if len(b.Rows) > 0 && len(b.Rows[0]) > 0 && b.Rows[0][0].Header {
+		header, rows = b.Rows[:1], b.Rows[1:]
+	}
+	pair := func(rows [][]Cell) HTMLFallback {
+		part := b
+		part.Rows = append(append(make([][]Cell, 0, len(header)+len(rows)), header...), rows...)
+		return vkTablePair(part)
+	}
+	var out []HTMLFallback
+	for start := 0; start < len(rows); {
+		end := start + 1
+		p := pair(rows[start:end])
+		for end < len(rows) {
+			next := pair(rows[start : end+1])
+			if !fits(next) {
+				break
+			}
+			end++
+			p = next
+		}
+		if fits(p) {
+			out = append(out, p)
+			start = end
+			continue
+		}
+		// One very long row becomes flat pre chunks: both representations then
+		// have exactly the same content and no cell is duplicated or lost.
+		text := p.Plain
+		if text == "" {
+			text = StripHTML(p.HTML)
+		}
+		for _, h := range splitHTML("<pre>"+esc(text)+"</pre>", limit) {
+			out = append(out, HTMLFallback{HTML: h, Plain: StripHTML(h)})
+		}
+		start++
+	}
+	if len(out) == 0 {
+		return []HTMLFallback{whole}
+	}
+	return out
+}
+
+func vkTablePair(b Block) HTMLFallback {
+	return HTMLFallback{HTML: "<pre>" + esc(tableText(b, " | ", "-+-", "-")) + "</pre>", Plain: flatTableText(b)}
+}
+
+func flatTableText(b Block) string {
+	header, rows := []string(nil), b.Rows
+	if len(b.Rows) > 0 && len(b.Rows[0]) > 0 && b.Rows[0][0].Header {
+		header = make([]string, len(b.Rows[0]))
+		for i, c := range b.Rows[0] {
+			header[i] = strings.ReplaceAll(PlainInline(c.Inline), "\n", " ")
+		}
+		rows = b.Rows[1:]
+	}
+	var lines []string
+	for _, row := range rows {
+		cells := make([]string, 0, len(row))
+		for i, c := range row {
+			value := strings.ReplaceAll(PlainInline(c.Inline), "\n", " ")
+			if i < len(header) && header[i] != "" {
+				value = header[i] + ": " + value
+			}
+			cells = append(cells, value)
+		}
+		lines = append(lines, strings.Join(cells, " · "))
+	}
+	if len(lines) == 0 && len(header) > 0 {
+		return strings.Join(header, " · ")
+	}
+	return strings.Join(lines, "\n")
+}
+
 type htmlToken struct {
 	s    string
 	open string // the name of an opening tag
@@ -403,7 +536,9 @@ func preChunks(code, lang string, limit int) []string {
 }
 
 // TableText draws a table as aligned text.
-func TableText(b Block) string {
+func TableText(b Block) string { return tableText(b, " │ ", "─┼─", "─") }
+
+func tableText(b Block, column, crossing, rule string) string {
 	cols := 0
 	for _, r := range b.Rows {
 		if len(r) > cols {
@@ -426,7 +561,7 @@ func TableText(b Block) string {
 	for i, r := range cells {
 		for j, t := range r {
 			if j > 0 {
-				out.WriteString(" │ ")
+				out.WriteString(column)
 			}
 			pad := width[j] - utf8.RuneCountInString(t)
 			if j < len(b.Align) && b.Align[j] == "right" {
@@ -439,9 +574,9 @@ func TableText(b Block) string {
 		if i == 0 && len(b.Rows) > 1 && len(b.Rows[0]) > 0 && b.Rows[0][0].Header {
 			for j := range width {
 				if j > 0 {
-					out.WriteString("─┼─")
+					out.WriteString(crossing)
 				}
-				out.WriteString(strings.Repeat("─", width[j]))
+				out.WriteString(strings.Repeat(rule, width[j]))
 			}
 			out.WriteString("\n")
 		}

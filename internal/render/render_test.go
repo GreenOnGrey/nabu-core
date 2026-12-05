@@ -72,6 +72,54 @@ func TestHTML(t *testing.T) {
 	}
 }
 
+// VK-02: VK Teams gets an ASCII pre table and a flat fallback made from cells.
+func TestVKPartsTable(t *testing.T) {
+	parts := VKParts(Parse("| Сервис | Ошибки |\n|:--|--:|\n| api | 3 |\n| worker | 10 |\n"), 4000)
+	var table HTMLFallback
+	for _, p := range parts {
+		if strings.Contains(p.HTML, "<pre>Сервис") {
+			table = p
+		}
+	}
+	if !strings.Contains(table.HTML, "Сервис | Ошибки") || strings.Contains(table.HTML, "│") {
+		t.Fatalf("not an ASCII table: %q", table.HTML)
+	}
+	if want := "Сервис: api · Ошибки: 3\nСервис: worker · Ошибки: 10"; table.Plain != want {
+		t.Fatalf("fallback %q, want %q", table.Plain, want)
+	}
+}
+
+// VK-02: neighbouring small blocks stay in one message.
+func TestVKPartsPackBlocks(t *testing.T) {
+	parts := VKParts(Parse("first\n\n| Col |\n|---|\n| value |\n\nlast"), 4000)
+	if len(parts) != 1 {
+		t.Fatalf("small neighbouring blocks became %d messages", len(parts))
+	}
+	if parts[0].Plain != "first\n\nCol: value\n\nlast" {
+		t.Fatalf("fallback %q", parts[0].Plain)
+	}
+}
+
+// VK-02: a long row is split without loss or duplication.
+func TestVKPartsLongRow(t *testing.T) {
+	value := strings.Repeat("x", 500)
+	parts := VKParts(Parse("| Колонка |\n|---|\n| "+value+" |\n"), 120)
+	if len(parts) < 2 {
+		t.Fatalf("a long row was not split: %d", len(parts))
+	}
+	var plain strings.Builder
+	for _, p := range parts {
+		if len([]rune(p.HTML)) > 120 || len([]rune(p.Plain)) > 120 {
+			t.Fatalf("an oversized part: %d, %d", len([]rune(p.HTML)), len([]rune(p.Plain)))
+		}
+		plain.WriteString(p.Plain)
+		plain.WriteString(" ")
+	}
+	if got, want := strings.Join(strings.Fields(plain.String()), ""), "Колонка:"+value; got != want {
+		t.Fatalf("the long row changed or was duplicated: got %q, want %q", got, want)
+	}
+}
+
 func TestHTMLPartsLimit(t *testing.T) {
 	code := "```\n" + strings.Repeat("line of code\n", 400) + "```"
 	parts := HTMLParts(Parse("intro\n\n"+code), 1000)
