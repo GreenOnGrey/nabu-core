@@ -57,9 +57,10 @@ func TestSendPartsFallback(t *testing.T) {
 			if strings.ContainsAny(s, "<>") {
 				t.Fatalf("the text carries markup: %q", s)
 			}
-			if !strings.Contains(s, "Итоги") || !strings.Contains(s, "api") {
-				t.Fatalf("the answer is not whole: %q", s)
-			}
+		}
+		joined := strings.Join(sent, "\n")
+		if !strings.Contains(joined, "Итоги") || !strings.Contains(joined, "Сервис: api · Ошибки: 3") {
+			t.Fatalf("the answer is not whole or the table is not flat: %q", joined)
 		}
 	})
 	t.Run("markup accepted, html goes", func(t *testing.T) {
@@ -125,6 +126,21 @@ func TestHelpMarkdownLines(t *testing.T) {
 	}
 }
 
+// VK-02: preformatted tables and code keep their line breaks; ordinary lines
+// still become explicit HTML breaks.
+func TestVKBreaksPreservePreformatted(t *testing.T) {
+	in := "first\nsecond\n\n<pre>Сервис | Ошибки\napi     | 3</pre>\nafter <code>x\ny</code>."
+	want := "first<br>second<br><br><pre>Сервис | Ошибки\napi     | 3</pre><br>after <code>x\ny</code>."
+	if got := vkBreaks(in); got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	in = "before\n<pre><code class=\"language-go\">line 1\nline 2</code></pre>\nafter"
+	want = "before<br><pre><code class=\"language-go\">line 1\nline 2</code></pre><br>after"
+	if got := vkBreaks(in); got != want {
+		t.Fatalf("nested code: got %q, want %q", got, want)
+	}
+}
+
 // VK-05: a part whose plain text breaks the format is sent in smaller chunks:
 // one bad line does not take the rest of the answer with it, and the loss is
 // reported, not silent.
@@ -138,7 +154,7 @@ func TestSendPartChunks(t *testing.T) {
 		sent = append(sent, text)
 		return nil
 	}
-	err := (&VKTeams{}).sendPart(context.Background(), part, send)
+	err := (&VKTeams{}).sendHTMLFallback(context.Background(), part, plainText(part), send)
 	var refusal refuser
 	if !errors.As(err, &refusal) || !refusal.Permanent() {
 		t.Fatalf("a lost chunk must be permanent and named: %v", err)
@@ -167,7 +183,7 @@ func TestSendPartMarkupOnly(t *testing.T) {
 		plain++
 		return nil
 	}
-	if err := (&VKTeams{}).sendPart(context.Background(), "<hr>", send); err != nil {
+	if err := (&VKTeams{}).sendHTMLFallback(context.Background(), "<hr>", plainText("<hr>"), send); err != nil {
 		t.Fatal(err)
 	}
 	if plain != 0 {

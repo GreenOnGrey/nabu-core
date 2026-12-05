@@ -120,7 +120,7 @@ func TestConnectionHealth(t *testing.T) {
 		}
 		return sm
 	}
-	userItem := func() catalog.UserItem {
+	userItem := func(id uuid.UUID) catalog.UserItem {
 		resp, err := http.Get(api.URL + "/catalog")
 		if err != nil {
 			t.Fatal(err)
@@ -133,7 +133,7 @@ func TestConnectionHealth(t *testing.T) {
 			t.Fatalf("GET /catalog: %d %v", resp.StatusCode, err)
 		}
 		for _, u := range body.Items {
-			if u.ID == it.ID {
+			if u.ID == id {
 				return u
 			}
 		}
@@ -142,8 +142,8 @@ func TestConnectionHealth(t *testing.T) {
 	}
 
 	working := session().Fingerprint
-	if userItem().NeedsReconnect {
-		t.Fatal("a fresh connection asks to reconnect")
+	if fresh := userItem(it.ID); fresh.NeedsReconnect || fresh.AccessState != "no_expiry" {
+		t.Fatalf("a fresh connection has access state %q, reconnect %v", fresh.AccessState, fresh.NeedsReconnect)
 	}
 
 	// CAT-12: the server refuses the access; the listing marks it, but the
@@ -152,8 +152,8 @@ func TestConnectionHealth(t *testing.T) {
 	if code := rpc("tools/list"); code != http.StatusUnauthorized {
 		t.Fatalf("a refused list: %d", code)
 	}
-	if !userItem().NeedsReconnect {
-		t.Fatal("a refused access still shows «connected»")
+	if refused := userItem(it.ID); !refused.NeedsReconnect || refused.AccessState != "reconnect" {
+		t.Fatalf("a refused access has state %q, reconnect %v", refused.AccessState, refused.NeedsReconnect)
 	}
 	if session().Fingerprint != working {
 		t.Fatal("a refused access changed the fingerprint of the session")
@@ -162,18 +162,19 @@ func TestConnectionHealth(t *testing.T) {
 		t.Fatal("a refused list did not ask for the session to open again")
 	}
 
-	// the expiry is shown while it has not passed
-	if _, err := pool.Exec(ctx, `UPDATE user_connections SET expires_at = now() + interval '1 hour' WHERE user_id = $1 AND item_id = $2`, uid, it.ID); err != nil {
+	// CAT-15: the expiry is shown while it has not passed; an expired access
+	// keeps its state even though the legacy date is hidden.
+	if _, err := pool.Exec(ctx, `UPDATE user_connections SET auth_error_at = NULL, expires_at = now() + interval '1 hour' WHERE user_id = $1 AND item_id = $2`, uid, it.ID); err != nil {
 		t.Fatal(err)
 	}
-	if userItem().ExpiresAt == nil {
-		t.Fatal("a live access shows no expiry")
+	if live := userItem(it.ID); live.ExpiresAt == nil || live.AccessState != "valid" {
+		t.Fatalf("a live access has expiry %v and state %q", live.ExpiresAt, live.AccessState)
 	}
 	if _, err := pool.Exec(ctx, `UPDATE user_connections SET expires_at = now() - interval '1 hour' WHERE user_id = $1 AND item_id = $2`, uid, it.ID); err != nil {
 		t.Fatal(err)
 	}
-	if userItem().ExpiresAt != nil {
-		t.Fatal("an expired access still shows a date")
+	if expired := userItem(it.ID); expired.ExpiresAt != nil || expired.AccessState != "expired" {
+		t.Fatalf("an expired access has expiry %v and state %q", expired.ExpiresAt, expired.AccessState)
 	}
 
 	// CAT-12, CAT-13: the user connects the item again — the refusal is cleared
@@ -181,11 +182,37 @@ func TestConnectionHealth(t *testing.T) {
 	if _, err := cat.Connect(ctx, uid, it.ID, "token-5678"); err != nil {
 		t.Fatal(err)
 	}
-	if userItem().NeedsReconnect {
-		t.Fatal("a new access still asks to reconnect")
+	if renewed := userItem(it.ID); renewed.NeedsReconnect || renewed.AccessState != "no_expiry" {
+		t.Fatalf("a new access has state %q, reconnect %v", renewed.AccessState, renewed.NeedsReconnect)
 	}
 	if again := session().Fingerprint; again == working {
 		t.Fatal("the fingerprint did not change after the access was issued again")
+	}
+
+	// CAT-15: shared and disconnected items have no personal access state.
+	platformMode := "platform"
+	shared, err := cat.Save(ctx, nil, catalog.Input{Type: "mcp", Name: "shared-" + uuid.NewString()[:6],
+		Source: &catalog.Source{Kind: "url", URL: up.URL}, Mode: &platformMode, Published: &yes})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cat.Connect(ctx, uid, shared.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE user_connections SET expires_at = now() + interval '1 hour', auth_error_at = now() WHERE user_id = $1 AND item_id = $2`, uid, shared.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := userItem(shared.ID); got.AccessState != "none" || got.ExpiresAt != nil || got.NeedsReconnect {
+		t.Fatalf("shared access has state %q, expiry %v, reconnect %v", got.AccessState, got.ExpiresAt, got.NeedsReconnect)
+	}
+	disconnected, err := cat.Save(ctx, nil, catalog.Input{Type: "mcp", Name: "disconnected-" + uuid.NewString()[:6],
+		Source: &catalog.Source{Kind: "url", URL: up.URL}, Mode: &mode, Published: &yes,
+		PersonalAuth: &catalog.PersonalAuth{Kind: "token"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := userItem(disconnected.ID); got.AccessState != "none" {
+		t.Fatalf("disconnected access has state %q", got.AccessState)
 	}
 
 	// CAT-14: a server that gave no tools asks for the session to open again;

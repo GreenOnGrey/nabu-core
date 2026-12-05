@@ -150,8 +150,8 @@ func (v *VKTeams) Send(ctx context.Context, chatID, md string) error {
 // part the messenger refuses does not take the other parts with it.
 func (v *VKTeams) sendParts(ctx context.Context, md string, send func(text string, html bool) error) error {
 	var partial error
-	for _, part := range render.HTMLParts(render.Parse(md), VKTeamsLimit) {
-		err := v.sendPart(ctx, part, send)
+	for _, part := range render.VKParts(render.Parse(md), VKTeamsLimit) {
+		err := v.sendHTMLFallback(ctx, part.HTML, part.Plain, send)
 		if err == nil {
 			continue
 		}
@@ -166,10 +166,7 @@ func (v *VKTeams) sendParts(ctx context.Context, md string, send func(text strin
 	return partial
 }
 
-// sendPart sends one part: as HTML, then as plain text, then as smaller plain
-// chunks. A part of markup only (a rule, a spacer) has nothing to say and is
-// skipped: sending its HTML as plain text is a refusal of the format again.
-func (v *VKTeams) sendPart(ctx context.Context, part string, send func(text string, html bool) error) error {
+func (v *VKTeams) sendHTMLFallback(ctx context.Context, part, fallback string, send func(text string, html bool) error) error {
 	err := send(vkBreaks(part), true)
 	if err == nil {
 		outbound("ok")
@@ -180,7 +177,7 @@ func (v *VKTeams) sendPart(ctx context.Context, part string, send func(text stri
 	}
 	slog.WarnContext(ctx, "vkteams refused the markup of a part, sending it as text", "err", v.scrub(err))
 	outbound("fallback")
-	plain := plainText(part)
+	plain := cleanText(fallback)
 	if plain == "" {
 		slog.InfoContext(ctx, "vkteams: a part carries no text, skipped")
 		return nil
@@ -224,8 +221,10 @@ func (v *VKTeams) sendPart(ctx context.Context, part string, send func(text stri
 
 // plainText is the text of an HTML part without markup: control characters
 // that break the format of the messenger are dropped, lines stay.
-func plainText(part string) string {
-	s := strings.Map(func(r rune) rune {
+func plainText(part string) string { return cleanText(render.StripHTML(part)) }
+
+func cleanText(s string) string {
+	s = strings.Map(func(r rune) rune {
 		switch {
 		case r == '\n' || r == '\t':
 			return r
@@ -233,7 +232,7 @@ func plainText(part string) string {
 			return -1
 		}
 		return r
-	}, render.StripHTML(part))
+	}, s)
 	return strings.TrimSpace(s)
 }
 
@@ -687,7 +686,37 @@ func fileLink(tok string, ids []string) bool {
 	return strings.HasPrefix(u.Hostname(), "files.") && strings.Contains(u.Path, "/get/")
 }
 
-// vkBreaks turns the line breaks of the answer into <br>: the HTML of VK Teams
-// reads a newline of the source as a space, and the commands of /start came in
-// one line (FTR.NAB.CHAT-0001 R6). A paragraph gap becomes two breaks.
-func vkBreaks(s string) string { return strings.ReplaceAll(s, "\n", "<br>") }
+var vkPreCodeTag = regexp.MustCompile(`(?i)</?(?:pre|code)(?:\s[^>]*)?>`)
+
+// vkBreaks turns line breaks outside pre and code into <br>: the HTML of VK
+// Teams reads a source newline as a space, while preformatted blocks keep theirs.
+func vkBreaks(s string) string {
+	tags := vkPreCodeTag.FindAllStringIndex(s, -1)
+	if len(tags) == 0 {
+		return strings.ReplaceAll(s, "\n", "<br>")
+	}
+	var out strings.Builder
+	last, depth := 0, 0
+	for _, tag := range tags {
+		text := s[last:tag[0]]
+		if depth == 0 {
+			text = strings.ReplaceAll(text, "\n", "<br>")
+		}
+		out.WriteString(text)
+		out.WriteString(s[tag[0]:tag[1]])
+		if s[tag[0]+1] == '/' {
+			if depth > 0 {
+				depth--
+			}
+		} else {
+			depth++
+		}
+		last = tag[1]
+	}
+	text := s[last:]
+	if depth == 0 {
+		text = strings.ReplaceAll(text, "\n", "<br>")
+	}
+	out.WriteString(text)
+	return out.String()
+}

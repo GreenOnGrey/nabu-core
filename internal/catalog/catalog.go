@@ -640,6 +640,17 @@ func (s *Service) Check(ctx context.Context, id uuid.UUID, email string, admin u
 
 // ─── user view (tech §3.5) ──────────────────────────────────────────
 
+// AccessState is the explicit state of personal access in the user catalog.
+type AccessState string
+
+const (
+	AccessStateNone      AccessState = "none"
+	AccessStateValid     AccessState = "valid"
+	AccessStateNoExpiry  AccessState = "no_expiry"
+	AccessStateExpired   AccessState = "expired"
+	AccessStateReconnect AccessState = "reconnect"
+)
+
 // UserItem is a published item as a user sees it.
 type UserItem struct {
 	ID          uuid.UUID  `json:"id"`
@@ -653,11 +664,30 @@ type UserItem struct {
 	Status      string     `json:"status"` // available | unavailable
 	Connected   bool       `json:"connected"`
 	ConnectedAt *time.Time `json:"connectedAt"`
-	// ExpiresAt is when the personal access expires; nil — no expiry.
+	// ExpiresAt is when the personal access expires; nil — no live expiry.
 	ExpiresAt *time.Time `json:"expiresAt"`
+	// AccessState distinguishes a live, expired and non-expiring personal access
+	// (FTR.NAB.CMN-0001 R11); ExpiresAt keeps its original contract.
+	AccessState AccessState `json:"accessState"`
 	// NeedsReconnect: the server refused the personal access (FTR.NAB.CMN-0001
 	// R11): the user connects the item again instead of seeing «connected».
 	NeedsReconnect bool `json:"needsReconnect"`
+}
+
+func connectionAccessState(connected, personal bool, expiresAt *time.Time, needsReconnect bool, now time.Time) AccessState {
+	if !connected || !personal {
+		return AccessStateNone
+	}
+	if needsReconnect {
+		return AccessStateReconnect
+	}
+	if expiresAt == nil {
+		return AccessStateNoExpiry
+	}
+	if !expiresAt.After(now) {
+		return AccessStateExpired
+	}
+	return AccessStateValid
 }
 
 // ForUser lists published items with the user's state (CAT-08: unpublished items disappear).
@@ -680,6 +710,7 @@ func (s *Service) ForUser(ctx context.Context, uid uuid.UUID) ([]UserItem, error
 			return nil, err
 		}
 		u.Connected = u.ConnectedAt != nil
+		u.AccessState = connectionAccessState(u.Connected, personalKind(u.Mode, u.AuthKind), u.ExpiresAt, u.NeedsReconnect, now)
 		switch {
 		case !personalKind(u.Mode, u.AuthKind):
 			// a platform item shares the access of the administrator: there is
