@@ -40,8 +40,7 @@ RUN echo 'Acquire::Retries "5";' >/etc/apt/apt.conf.d/80retries \
 COPY sandbox/install-assets.sh sandbox/documents/assets.lock /tmp/
 RUN mkdir -p /out/opt/nabu && sh /tmp/install-assets.sh /tmp/assets.lock /out
 
-FROM ${DEBIAN_IMAGE} AS sandbox-base
-ARG VERSION=dev
+FROM ${DEBIAN_IMAGE} AS sandbox-base-unversioned
 ARG DEBIAN_SNAPSHOT
 COPY --from=node:24-trixie-slim /usr/local/bin/node /usr/local/bin/node
 # apt reads the archive of the snapshot day only: upgrade brings the security
@@ -70,16 +69,22 @@ RUN --mount=from=uv,source=/uv,target=/usr/local/bin/uv \
  && test ! -e /opt/py/bin/pip
 ENV PATH=/opt/py/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     LANG=C.UTF-8 HOME=/work \
-    MPLCONFIGDIR=/tmp/mpl XDG_CACHE_HOME=/tmp/cache PYTHONPYCACHEPREFIX=/tmp/pycache PYTHONDONTWRITEBYTECODE=1 \
-    NABU_BASE_VERSION=${VERSION}
-LABEL org.opencontainers.image.title="nabu-sandbox-base" \
-      org.opencontainers.image.version="${VERSION}" \
-      org.opencontainers.image.source="https://github.com/GreenOnGrey/nabu-core"
+    MPLCONFIGDIR=/tmp/mpl XDG_CACHE_HOME=/tmp/cache PYTHONPYCACHEPREFIX=/tmp/pycache PYTHONDONTWRITEBYTECODE=1
 USER 1000:1000
 WORKDIR /work
 
-FROM sandbox-base AS sandbox-documents
+# The version of the profile is metadata of a leaf stage: an ENV or a LABEL that changes
+# with VERSION changes the digest of its stage. documents and code build on
+# sandbox-base-unversioned, so the version must not live there: ci.yml builds with
+# VERSION=ci, a release with vX.Y.Z, and either value would rebuild both profiles.
+FROM sandbox-base-unversioned AS sandbox-base
 ARG VERSION=dev
+ENV NABU_BASE_VERSION=${VERSION}
+LABEL org.opencontainers.image.title="nabu-sandbox-base" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.source="https://github.com/GreenOnGrey/nabu-core"
+
+FROM sandbox-base-unversioned AS sandbox-documents
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends \
       poppler-utils qpdf libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz-subset0 \
@@ -95,7 +100,11 @@ COPY --from=sandbox-assets /out/ /
 # The font cache of matplotlib, copied to MPLCONFIGDIR when a sandbox starts.
 RUN MPLCONFIGDIR=/opt/nabu/mpl-cache python3 -c "import matplotlib.font_manager as f; f._load_fontmanager(try_read_cache=False)" \
  && chmod -R a+rX /opt/nabu
-LABEL org.opencontainers.image.title="nabu-sandbox-documents"
+ARG VERSION=dev
+ENV NABU_BASE_VERSION=${VERSION}
+LABEL org.opencontainers.image.title="nabu-sandbox-documents" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.source="https://github.com/GreenOnGrey/nabu-core"
 USER 1000:1000
 
 # The code profile (FTR.HMR.CMN-0007 R25): Go, Python and JavaScript for
@@ -110,8 +119,7 @@ USER 1000:1000
 # initdb needs a name for that user. No SSL: the snakeoil key of ssl-cert
 # goes, one key in every image is a leak. JIT is off; its LLVM stays installed:
 # removing it would leave dpkg broken for images built on this one.
-FROM sandbox-base AS sandbox-code
-ARG VERSION=dev
+FROM sandbox-base-unversioned AS sandbox-code
 USER root
 RUN mkdir -p /etc/postgresql-common/createcluster.d \
  && echo 'create_main_cluster = false' >/etc/postgresql-common/createcluster.d/nabu.conf \
@@ -144,7 +152,11 @@ ENV PATH=/opt/py/bin:/usr/local/go/bin:/work/go/bin:/usr/lib/postgresql/17/bin:/
     UV_CACHE_DIR=/work/.cache/uv npm_config_cache=/work/.npm \
     PGDATA=/work/.cache/pg PGHOST=127.0.0.1 PGPORT=5432 PGUSER=postgres \
     XDG_CACHE_HOME=/work/.cache XDG_CONFIG_HOME=/work/.cache/config XDG_DATA_HOME=/work/.cache/share XDG_STATE_HOME=/work/.cache/state
-LABEL org.opencontainers.image.title="nabu-sandbox-code"
+ARG VERSION=dev
+ENV NABU_BASE_VERSION=${VERSION}
+LABEL org.opencontainers.image.title="nabu-sandbox-code" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.source="https://github.com/GreenOnGrey/nabu-core"
 USER 1000:1000
 
 # Manifests of the built-in profiles for the api (space_info, the status of
