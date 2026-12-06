@@ -1,12 +1,16 @@
 package relay
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -156,7 +160,24 @@ func TestExtensionLoadsDeferredTool(t *testing.T) {
 			_ = json.Unmarshal(args, &a)
 			return "echo: " + a.Text, nil
 		}})
-	msrv := httptest.NewServer(tools)
+	// listed is closed when Pi asks the server for its tools: the handshake the
+	// test waits for before prompting (below).
+	var listedOnce sync.Once
+	listed := make(chan struct{})
+	msrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		var req struct {
+			Method string `json:"method"`
+		}
+		_ = json.Unmarshal(body, &req)
+		if req.Method == "tools/list" {
+			tools.ServeHTTP(w, r)
+			listedOnce.Do(func() { close(listed) })
+			return
+		}
+		tools.ServeHTTP(w, r)
+	}))
 	defer msrv.Close()
 	token := signer.Issue(jwt.Claims{Audience: jwt.AudMCP, Subject: "builtin", User: uuid.NewString()}, time.Hour)
 
@@ -179,7 +200,12 @@ func TestExtensionLoadsDeferredTool(t *testing.T) {
 		{Name: "mcp__tools__echo", Args: map[string]any{"text": "hi"}},
 		{Name: "mcp__tools__nope", Args: map[string]any{}},
 	}
+	// probe answers the prompt that waits for the deferred server (below).
+	const probe = "wait for the tools"
 	llm := &fakellm.Server{Key: "sk-d", Script: func(r fakellm.Request) *fakellm.Reply {
+		if r.LastUser() == probe {
+			return &fakellm.Reply{Text: "ready"}
+		}
 		if n := r.ToolResults(); n < len(calls) {
 			return &fakellm.Reply{ToolCalls: []fakellm.ToolCall{calls[n]}}
 		}
@@ -202,6 +228,19 @@ func TestExtensionLoadsDeferredTool(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
+	// A deferred server is not awaited at a prompt (mcp.md, Tool exposure), so
+	// the model could call its tool before the server connected: the extension
+	// cannot load a name that is not in getAllTools yet. Wait for the handshake
+	// and one prompt: Pi processes the tool list before that prompt's request,
+	// so the tools are registered when the test calls them.
+	select {
+	case <-listed:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the MCP server was not asked for its tools")
+	}
+	if err := s.Prompt(ctx, agent.PromptRequest{Text: probe}, func(agent.Event) {}); err != nil {
+		t.Fatal(err)
+	}
 	var steps []agent.Event
 	if err := s.Prompt(ctx, agent.PromptRequest{Text: "echo hi"}, func(e agent.Event) {
 		if e.Type == agent.EventToolResult {
