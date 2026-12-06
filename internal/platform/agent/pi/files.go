@@ -185,15 +185,14 @@ func HeaderEnv(n int, header string) string {
 // extensions of Pi are not used (arch §9a, TSK-13).
 func SettingsJSON(req agent.SessionRequest, extensionDir string) map[string]any {
 	s := map[string]any{
-		"defaultProjectTrust":    "never",
-		"enableInstallTelemetry": false,
-		"defaultProvider":        req.Model.Provider,
-		"defaultModel":           req.Model.ModelID,
-		"defaultThinkingLevel":   thinkingOrOff(req.Model.Thinking),
-		"retry":                  map[string]any{"enabled": true, "maxRetries": 3, "baseDelayMs": 2000},
-		"compaction":             map[string]any{"enabled": true},
-		"quietStartup":           true,
-		"extensions":             []string{},
+		"defaultProjectTrust":  "never",
+		"defaultProvider":      req.Model.Provider,
+		"defaultModel":         req.Model.ModelID,
+		"defaultThinkingLevel": thinkingOrOff(req.Model.Thinking),
+		"retry":                map[string]any{"enabled": true, "maxRetries": 3, "baseDelayMs": 2000},
+		"compaction":           map[string]any{"enabled": true},
+		"quietStartup":         true,
+		"extensions":           []string{},
 	}
 	// the extension gives the workspace tools and the tool subagent (FTR.NAB.CMN-0009)
 	if extensionDir != "" && (req.Workspace != nil || req.Subagents != nil) {
