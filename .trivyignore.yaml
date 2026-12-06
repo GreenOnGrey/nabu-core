@@ -129,27 +129,6 @@ vulnerabilities:
       npm runs only inside the sandbox of an agent, never as a service of
       Nabu: the archive it extracts is a command of that agent.
     expired_at: 2026-12-31
-  # cross-spawn 7.0.6 → 7.1.x inside eslint, pnpm and npm of the sandbox
-  # profile and inside Pi of the release image (FTR.HMR.CMN-0007 R25). By the
-  # expiry — an image with cross-spawn 7.1: the sandbox images rebuilt, Pi
-  # brought by a PI_VERSION update. The injection needs a Windows host with a
-  # .cmd launcher, and the images are Linux.
-  - id: CVE-2026-137197
-    paths: ["usr/local/lib/node_modules/**"]
-    statement: >-
-      cross-spawn runs inside eslint, pnpm and npm of the sandbox profile of
-      an agent and inside Pi of the release image, only for a command of the
-      agent or an MCP server of it; the injection needs a Windows host with a
-      .cmd launcher, and the images are Linux.
-    expired_at: 2026-12-31
-  - id: CVE-2026-137198
-    paths: ["usr/local/lib/node_modules/**"]
-    statement: >-
-      cross-spawn runs inside eslint, pnpm and npm of the sandbox profile of
-      an agent and inside Pi of the release image, only for a command of the
-      agent or an MCP server of it; the injection needs a Windows host with a
-      .cmd launcher, and the images are Linux.
-    expired_at: 2026-12-31
   - id: CVE-2026-137199
     paths: ["usr/local/lib/node_modules/**"]
     statement: >-
