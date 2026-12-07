@@ -255,10 +255,15 @@ func (a *API) voice(ctx context.Context, uid uuid.UUID, ch string, att uuid.UUID
 		a.auditRecognition(ctx, uid, channelLabel(ch), time.Now(), size, lang, errTooLong)
 	}
 	if err != nil {
-		if !errors.Is(err, errTooLong) {
+		// No speech is the user's input, not a failure of the recogniser: no warning, its own answer.
+		if !errors.Is(err, errTooLong) && !errors.Is(err, errNoWords) {
 			slog.WarnContext(ctx, "voice message", "channel", ch, "err", err)
 		}
-		a.say(ctx, uid, ch, channels.T(lang, "voice.failed"))
+		key := "voice.failed"
+		if errors.Is(err, errNoWords) {
+			key = "voice.no_words"
+		}
+		a.say(ctx, uid, ch, channels.T(lang, key))
 		return "", false
 	}
 	return text, true
@@ -291,6 +296,9 @@ func (a *API) transcribe(ctx context.Context, uid uuid.UUID, f io.Reader, name s
 	case errors.Is(err, errTooLong):
 		return "", apperr.Unprocessable("transcription_too_long", fmt.Sprintf("the recording is longer than %d seconds", a.maxVoiceSeconds())).
 			With("maxSeconds", a.maxVoiceSeconds())
+	case errors.Is(err, errNoWords):
+		// The recognizer is healthy: the recording carried no speech (R20).
+		return "", apperr.Unprocessable("transcription_empty", "no speech was recognized in the recording")
 	case err != nil:
 		slog.WarnContext(ctx, "transcription failed", "err", err)
 		return "", apperr.Unavailable("transcription_failed", "the voice message could not be recognized")
