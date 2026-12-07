@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -126,9 +127,10 @@ func (f *fakeAgent) last() agent.PromptRequest {
 
 // fakeWhisper recognizes "voice" and remembers the language.
 type fakeWhisper struct {
-	mu   sync.Mutex
-	lang string
-	fail bool
+	mu    sync.Mutex
+	lang  string
+	fail  bool
+	empty bool // a recording without speech: the recognizer answers an empty text
 }
 
 func (w *fakeWhisper) Transcribe(_ context.Context, audio io.Reader, _ string, lang string) (string, error) {
@@ -138,6 +140,9 @@ func (w *fakeWhisper) Transcribe(_ context.Context, audio io.Reader, _ string, l
 	w.lang = lang
 	if w.fail {
 		return "", errors.New("whisper is down")
+	}
+	if w.empty {
+		return "", nil
 	}
 	return "напомни завтра в 10 позвонить Ивану", nil
 }
@@ -176,7 +181,7 @@ func newChatRig(t *testing.T) *chatRig {
 	}
 	r.cat = &catalog.Service{Pool: pool, Box: box, S3: r.s3, Signer: signer, InternalURL: "http://api.test"}
 	r.api = &chat.API{Store: &chat.Store{Pool: pool}, Pool: pool, Users: repo(), Models: r.ms, Bus: r.bus, Events: r.ev, S3: r.s3, MaxFile: 1 << 20,
-		MaxVoiceSeconds: 2, QueueMax: 10}
+		MaxVoiceSeconds: 2, QueueMax: 10, Ledger: &ledger.Ledger{Pool: pool}}
 	r.api.Skills = func(ctx context.Context, uid uuid.UUID) ([]chat.Skill, error) {
 		list, err := r.cat.SkillsFor(ctx, uid)
 		out := []chat.Skill{}
@@ -232,6 +237,46 @@ func (r *chatRig) outbound() []string {
 	}
 	r.bus.msgs = rest
 	return out
+}
+
+// postVoice posts a recording of the site to POST /api/v1/transcribe as the site does, with a fake
+// principal: the route and its error answer are what is checked, not the auth middleware.
+func (r *chatRig) postVoice(uid uuid.UUID, name string, data []byte) (int, string) {
+	r.t.Helper()
+	router := chi.NewRouter()
+	router.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			next.ServeHTTP(w, req.WithContext(httpx.WithPrincipal(req.Context(), &domain.Principal{UserID: uid})))
+		})
+	})
+	router.Route("/api/v1", func(rr chi.Router) { r.api.Routes(rr, true) })
+	srv := httptest.NewServer(router)
+	defer srv.Close()
+
+	var form bytes.Buffer
+	mw := multipart.NewWriter(&form)
+	part, err := mw.CreateFormFile("file", name)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	if _, err := part.Write(data); err != nil {
+		r.t.Fatal(err)
+	}
+	if err := mw.Close(); err != nil {
+		r.t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/transcribe", &form)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(body)
 }
 
 func (r *chatRig) events(conv uuid.UUID) []chat.Event {
@@ -633,6 +678,34 @@ func TestChatSkillsAndVoice(t *testing.T) {
 	}
 	r.drain()
 	r.outbound()
+	// VOC-18: an empty recording is not a failure of the recognizer: the bot asks for a closer microphone
+	w.empty = true
+	w.lang = ""
+	silence, _ := r.api.Attachments().Store(ctx, uid, "voice.ogg", "audio/ogg", strings.NewReader("ogg"), 3)
+	if err := tg("", silence); err != nil {
+		t.Fatal(err)
+	}
+	_ = pool.QueryRow(ctx, `SELECT m.text, m.voice FROM messages m JOIN conversations c ON c.id = m.conversation_id WHERE c.user_id = $1 AND m.role = 'user'
+		ORDER BY m.created_at DESC LIMIT 1`, uid).Scan(&text, &isVoice)
+	if out := r.outbound(); isVoice || text != "" || len(out) != 1 || !strings.Contains(out[0], "Ничего не распознано") {
+		t.Fatalf("VOC-18 messenger: %q %v %v", text, isVoice, out)
+	}
+	r.drain()
+	if p := r.op.last(); !strings.Contains(p.Text, "attached voice.ogg") {
+		t.Fatalf("VOC-18: the empty recording did not reach the agent as a file: %q", p.Text)
+	}
+	r.outbound() // the turn of the file the failed recording left
+	// VOC-18: the site gets 422 transcription_empty, not 503 transcription_failed
+	code, body := r.postVoice(uid, "voice.ogg", []byte("ogg"))
+	if code != http.StatusUnprocessableEntity || !strings.Contains(body, "transcription_empty") {
+		t.Fatalf("VOC-18 web: %d %s", code, body)
+	}
+	var auditClass string
+	_ = pool.QueryRow(ctx, `SELECT COALESCE(error,'') FROM audit WHERE user_id = $1 AND tool = 'asr.voice' ORDER BY at DESC LIMIT 1`, uid).Scan(&auditClass)
+	if auditClass != "no_words" {
+		t.Fatalf("VOC-18 audit class: %q, want no_words", auditClass)
+	}
+	w.empty = false
 
 	// tech §4: a skill that left the session between the message and the turn fails the turn, not silently
 	if _, err := r.api.PostMessage(ctx, uid, nil, chat.PostInput{Text: "отчёт", Channel: domain.ChannelWeb, Skill: "weekly-report"}); err != nil {
@@ -645,7 +718,7 @@ func TestChatSkillsAndVoice(t *testing.T) {
 	r.drain()
 	var status, class string
 	_ = pool.QueryRow(ctx, `SELECT m.status, COALESCE(m.error_class,'') FROM messages m JOIN conversations c ON c.id = m.conversation_id
-		WHERE c.user_id = $1 AND m.role = 'assistant' ORDER BY m.created_at DESC LIMIT 1`, uid).Scan(&status, &class)
+		WHERE c.user_id = $1 AND m.role = 'assistant' AND m.channel = 'web' ORDER BY m.created_at DESC LIMIT 1`, uid).Scan(&status, &class)
 	if status != "failed" || class != "skill_unavailable" || len(r.op.prompts) != prompts {
 		t.Fatalf("a skill out of the session: %s %s, prompts %d → %d", status, class, prompts, len(r.op.prompts))
 	}

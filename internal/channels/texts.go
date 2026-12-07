@@ -43,6 +43,7 @@ var texts = map[string]map[string]string{
 		"cmd.model":             "— Model: %s —",
 		"cmd.help":              "Commands:",
 		"voice.failed":          "The voice message could not be recognized — send it as text.",
+		"voice.no_words":        "Nothing was recognized — hold the microphone and speak, then stop.",
 		// FTR.NAB.CHAT-0004 R4, R11: the queue and the stop of an answer
 		"queue_full":         "The queue is full: I am still answering your earlier messages. Write again when I answer.",
 		"cmd.stopped":        "Stopped.",
@@ -83,6 +84,7 @@ var texts = map[string]map[string]string{
 		"cmd.model":             "— Модель: %s —",
 		"cmd.help":              "Команды:",
 		"voice.failed":          "Не удалось распознать голосовое — отправьте текстом.",
+		"voice.no_words":        "Ничего не распознано — говорите ближе к микрофону и нажмите стоп.",
 		"queue_full":            "Очередь заполнена: я ещё отвечаю на прошлые сообщения. Напишите, когда я отвечу.",
 		"cmd.stopped":           "Остановил.",
 		"cmd.not_running":       "Сейчас я ничего не пишу.",
