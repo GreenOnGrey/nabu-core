@@ -162,3 +162,35 @@ func TestSTL22TurnAudit(t *testing.T) {
 		}
 	}
 }
+
+// CMT-22: refusals of the memory tools, each with another basis message, are counted apart from the repeat and
+// error counters and are not reset by a saved note (FTR.NAB.CMN-0003 decision 64).
+func TestCMT22ToolRefusals(t *testing.T) {
+	d := &stallDetector{repeatLimit: 5, errorLimit: 5, refusalLimit: 5}
+	for i := range 4 {
+		if r := d.observe("commitment_save", fmt.Sprintf(`{"basisMessageId":"m%d"}`, i),
+			`batch_thread_missing: the thread "1:abc:0" is not in the batch of this run`, true); r != "" {
+			t.Fatalf("fired on refusal %d: %s", i, r)
+		}
+		// a saved note in between resets the error counter, but not the refusals
+		if r := d.observe("comm_note_save", fmt.Sprintf(`{"threadKey":"t%d"}`, i), "Saved the note.", false); r != "" {
+			t.Fatalf("fired on a saved note %d: %s", i, r)
+		}
+	}
+	if r := d.observe("commitment_save", `{"basisMessageId":"m9"}`, "batch_thread_missing: the thread x is not in the batch", true); r != stallToolRefusals {
+		t.Fatalf("the fifth refusal: %q", r)
+	}
+}
+
+// CMT-22: the detector of a turn of an agent has no refusal counter: its coded errors are the errors it always
+// counted (FTR.NAB.CMN-0010 R2).
+func TestCMT22TurnsUnchanged(t *testing.T) {
+	d := newDetector()
+	var last string
+	for i := range 5 {
+		last = d.observe("commitment_save", fmt.Sprintf(`{"n":%d}`, i), "batch_thread_missing: the thread x is not in the batch", true)
+	}
+	if last != stallToolErrors {
+		t.Fatalf("without a refusal limit the errors count as before: %q", last)
+	}
+}

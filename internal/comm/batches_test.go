@@ -94,3 +94,83 @@ func TestCMT18SourceRefusalNamesThreads(t *testing.T) {
 		t.Fatalf("the refusal of a call in a batch without threads: %s", got)
 	}
 }
+
+// CMT-20: a commitment whose thread is not in the batch goes to the thread of its basis message, and the answer
+// names that thread; both the thread and the message outside the batch — the refusal asks for the message
+// (FTR.NAB.CMN-0003 R11, decision 64).
+func TestCMT20CommitmentByBasis(t *testing.T) {
+	b := batchOf(
+		collect.Thread{Key: "1:d1d56ea6cf17ef38:0", Messages: []collect.Msg{{ID: "m1"}}},
+		collect.Thread{Key: "chat-2", DayKey: "2026-12-01"},
+	)
+	if got, byBasis := b.threadOfCommitment("1:d1d56ea6cf17ef38:0", "", "m1"); got == nil || byBasis || got.Key != "1:d1d56ea6cf17ef38:0" {
+		t.Fatalf("the named thread: %+v byBasis=%v", got, byBasis)
+	}
+	got, byBasis := b.threadOfCommitment("1:abc:0", "", "m1")
+	if got == nil || !byBasis || got.Key != "1:d1d56ea6cf17ef38:0" {
+		t.Fatalf("the thread of the basis message: %+v byBasis=%v", got, byBasis)
+	}
+	if got, _ := b.threadOfCommitment("1:abc:0", "", "m9"); got != nil {
+		t.Fatalf("a thread and a message outside the batch: %+v", got)
+	}
+	err := b.commitmentRefusal("1:abc:0", "", "")
+	if err == nil || !strings.Contains(err.Error(), "pass basisMessageId") ||
+		!strings.Contains(err.Error(), `threadKey "chat-2" dayKey "2026-12-01"`) {
+		t.Fatalf("the refusal asks for the basis and names the threads: %v", err)
+	}
+	if err := b.commitmentRefusal("1:abc:0", "", "m9"); err == nil ||
+		!strings.Contains(err.Error(), `the basis message "m9" is not in the batch either`) {
+		t.Fatalf("the refusal of a basis outside the batch: %v", err)
+	}
+}
+
+// CMT-21: a refusal of a mistyped key names that exact pair of the batch; a key with no close thread keeps the
+// list of the first threads (FTR.NAB.CMN-0003 R6, decision 64).
+func TestCMT21RefusalNamesClosestThread(t *testing.T) {
+	b := batchOf(
+		collect.Thread{Key: "chat_sn_7713", DayKey: "2026-12-01"},
+		collect.Thread{Key: "chat_sn_7712"},
+		collect.Thread{Key: "mail-1"},
+	)
+	if got := b.closestThread("CHAT_SN_7712", ""); got == nil || got.Key != "chat_sn_7712" {
+		t.Fatalf("the same key in another case: %+v", got)
+	}
+	if got := b.closestThread("chat_sn_7713x", ""); got == nil || got.Key != "chat_sn_7713" {
+		t.Fatalf("a typo in the tail: %+v", got)
+	}
+	if got := b.closestThread("deadbeef", ""); got != nil {
+		t.Fatalf("a key close to nothing: %+v", got)
+	}
+	if got := b.closestThread("", ""); got != nil {
+		t.Fatalf("an empty key: %+v", got)
+	}
+	if err := b.threadRefusal("chat_sn_7713x", ""); err == nil ||
+		!strings.Contains(err.Error(), `did you mean threadKey "chat_sn_7713" dayKey "2026-12-01"?`) {
+		t.Fatalf("the refusal of a mistyped key names the pair: %v", err)
+	}
+	if err := b.threadRefusal("deadbeef", ""); err == nil || strings.Contains(err.Error(), "did you mean") {
+		t.Fatalf("a key close to nothing keeps the list: %v", err)
+	}
+}
+
+// CMT-21a: the day of the call decides between several days of one key, and a key that is a prefix of another names
+// the shorter one (FTR.NAB.CMN-0003 R6, decision 64).
+func TestCMT21ClosestThreadDay(t *testing.T) {
+	b := batchOf(
+		collect.Thread{Key: "chat-1", DayKey: "2026-11-26"},
+		collect.Thread{Key: "chat-1", DayKey: "2026-11-25"},
+		collect.Thread{Key: "chat-10"},
+	)
+	if got := b.closestThread("chat-1", "2026-11-25"); got == nil || got.DayKey != "2026-11-25" {
+		t.Fatalf("the day of the call: %+v", got)
+	}
+	if got := b.closestThread("chat-1", ""); got == nil || got.Key != "chat-1" {
+		t.Fatalf("a day of the key when the call names none: %+v", got)
+	}
+	if got := b.closestThread("chat-10x", ""); got == nil || got.Key != "chat-10" {
+		t.Fatalf("a prefix of the key: %+v", got)
+	}
+	if got := b.closestThread("chat-1", "2026-11-24"); got == nil || got.Key != "chat-1" {
+		t.Fatalf("a day the key does not have: %+v", got)
+	}
+}

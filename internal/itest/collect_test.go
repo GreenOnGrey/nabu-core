@@ -1363,3 +1363,140 @@ func TestCollectStall(t *testing.T) {
 		t.Fatalf("the notes after the wrap-up: %d %v", len(l.Items), err)
 	}
 }
+
+// CMT-22: a run whose calls of the memory tools are refused one after another, each with another basis message and
+// with a saved note in between, stops like a repeated call does and saves what it read (FTR.NAB.CMN-0003 decision 64).
+func TestCMT22RefusalsStall(t *testing.T) {
+	ctx := context.Background()
+	s := commStore(t)
+	on := true
+	box, _ := crypto.NewBox(key)
+	signer := jwt.NewSigner("https://nabu.test", key)
+	ms := &models.Service{Pool: pool, Box: box}
+	conn, err := ms.Create(ctx, models.Input{Type: models.TypeOpenAICompatible, Name: "Refusals " + uuid.NewString()[:6],
+		BaseURL: "http://llm.invalid", APIKey: "sk-fake-0004", Models: models.Refs("fake-1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SaveSettings(ctx, comm.SettingsPatch{Enabled: &on,
+		Model: []byte(fmt.Sprintf(`{"connectionId":%q,"model":"fake-1"}`, conn.ID))}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		off := false
+		_, _ = s.SaveSettings(ctx, comm.SettingsPatch{Enabled: &off})
+	})
+
+	gmail := &fakeGmail{token: "gmail-token-of-refusals", calls: map[string]int{}, threads: map[string][]gmailMsg{
+		"t1": {{ID: "m1", Sender: "ivanov@x.org", To: []string{"refusals-a@x.org"}, Date: "2026-10-12", Body: "Пришлю отчёт до пятницы."}},
+	}}
+	gsrv := httptest.NewServer(gmail)
+	defer gsrv.Close()
+
+	cat := &catalog.Service{Pool: pool, Box: box, Signer: signer}
+	cat.MemoryRun = s.ProxyGuard
+	cat.MemoryRateLimited = s.MarkRateLimited
+	userEmail := func(ctx context.Context, uid uuid.UUID) (string, bool) {
+		u, err := repo().Get(ctx, uid)
+		if err != nil || u == nil {
+			return "", false
+		}
+		return u.Email, true
+	}
+	builtin := mcp.NewServer(signer)
+	builtin.Register(s.Tools(nil, nil)...)
+	builtin.Register(s.CollectTools(func(ctx context.Context, uid uuid.UUID) comm.UserInfo {
+		e, _ := userEmail(ctx, uid)
+		return comm.UserInfo{Email: e, Timezone: "UTC"}
+	})...)
+	ir := chi.NewRouter()
+	ir.Handle("/internal/v1/mcp", builtin)
+	cat.ProxyRoutes(ir, userEmail, nil)
+	isrv := httptest.NewServer(ir)
+	defer isrv.Close()
+	cat.InternalURL = isrv.URL
+
+	mode, yes := "personal", true
+	item, err := cat.Save(ctx, nil, catalog.Input{Type: "mcp", Name: "gmail-" + uuid.NewString()[:6],
+		Source: &catalog.Source{Kind: "url", URL: gsrv.URL}, Mode: &mode, Published: &yes,
+		PersonalAuth: &catalog.PersonalAuth{Kind: "token"}, ReadOnly: ptr(false)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter := "gmail"
+	if err := s.SetSource(ctx, item.ID, &adapter, &yes); err != nil {
+		t.Fatal(err)
+	}
+	a := newUser(t, "refusals-a@x.org")
+	if _, err := cat.Connect(ctx, a, item.ID, "gmail-token-of-refusals"); err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Consent(ctx, a)
+
+	ev := &capture{}
+	op := &fakeCollector{}
+	eng := &engine.Engine{
+		Cfg: engine.Config{InternalURL: isrv.URL, StallDetector: true, StallRepeatLimit: 10, StallErrorLimit: 3,
+			StallWrapupTimeout: 10 * time.Second},
+		Pool: appPool(t), Op: op, Users: repo(), Chat: &chat.Store{Pool: pool}, Models: ms, Catalog: cat, Comm: s,
+		CollectCfg: engine.CollectConfig{BatchThreads: 20, RunTimeout: time.Minute, BackfillDays: 30},
+		Services:   &services.Service{Pool: pool, Events: ev}, Ledger: &ledger.Ledger{Pool: pool}, Signer: signer, Events: ev}
+	eng.Collector = eng
+	eng.MemoryOp = op
+
+	ids, err := s.CreateBatches(ctx, a, nil, item.ID, "gmail", []collect.Thread{{
+		Key: "t1", DayKey: "2026-10-12", Participants: []string{"ivanov@x.org"},
+		Messages: []collect.Msg{{ID: "m1", Author: "ivanov@x.org"}},
+	}}, false, 20, "")
+	if err != nil || len(ids) != 1 {
+		t.Fatalf("batches: %v %v", ids, err)
+	}
+
+	// every commitment names a thread and a message outside the batch, and a note of the thread it read is saved in
+	// between: the errors of the run reset on it, the refusals do not
+	var refused int
+	op.script = func(call func(server, tool string, args any) (string, bool)) {
+		if len(op.prompts) > 1 {
+			call("nabu", "comm_note_save", map[string]any{"threadKey": "t1", "title": "Отчёт", "summary": "Пришлёт отчёт до пятницы.",
+				"people": []map[string]string{{"email": "ivanov@x.org"}}, "topics": []string{}})
+			return
+		}
+		for i := 0; i < 4; i++ {
+			out, isErr := call("nabu", "commitment_save", map[string]any{"threadKey": "t-missing", "basisMessageId": fmt.Sprintf("m90%d", i),
+				"text": "Прислать отчёт", "direction": "theirs", "personEmail": "ivanov@x.org"})
+			if !isErr || !strings.Contains(out, "batch_thread_missing") {
+				return // the run was stopped: the operator aborts the call of a cancelled turn
+			}
+			refused++
+			call("nabu", "comm_note_save", map[string]any{"threadKey": "t1", "title": "Отчёт", "summary": "Пришлёт отчёт до пятницы.",
+				"people": []map[string]string{{"email": "ivanov@x.org"}}, "topics": []string{}})
+		}
+	}
+	msg, _ := json.Marshal(engine.CollectMessage{BatchID: ids[0], UserID: a})
+	if err := eng.HandleCollectBatch(ctx, nil, msg); err != nil {
+		t.Fatal(err)
+	}
+	// the fake operator does not honour the abort of the turn, so the script may run one call past the threshold
+	if refused < 3 {
+		t.Fatalf("the refusals before the run stopped: %d", refused)
+	}
+
+	var status, class string
+	if err := pool.QueryRow(ctx, `SELECT status, COALESCE(error_class,'') FROM comm_batches WHERE id = $1`, ids[0]).Scan(&status, &class); err != nil {
+		t.Fatal(err)
+	}
+	if status != "failed" || class != "stalled" {
+		t.Fatalf("the batch after the refusals: %s %s", status, class)
+	}
+	var reason string
+	if err := pool.QueryRow(ctx, `SELECT data->>'reason' FROM run_events WHERE type = 'stalled'
+		AND run_id = (SELECT id FROM runs WHERE agent = 'memory-collector' ORDER BY started_at DESC LIMIT 1)`).Scan(&reason); err != nil {
+		t.Fatal(err)
+	}
+	if reason != "tool_refusals" {
+		t.Fatalf("the reason of the stall: %q", reason)
+	}
+	if len(op.prompts) != 2 || !strings.Contains(op.prompts[1], "stops reading") {
+		t.Fatalf("the prompts of the run: %v", op.prompts)
+	}
+}

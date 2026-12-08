@@ -6,7 +6,9 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/GreenOnGrey/nabu-core/internal/apperr"
 	"github.com/GreenOnGrey/nabu-core/internal/channels"
+	"github.com/GreenOnGrey/nabu-core/internal/comm"
 	"github.com/GreenOnGrey/nabu-core/internal/ledger"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/agent"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/metrics"
@@ -16,6 +18,9 @@ import (
 const (
 	stallRepeatedCall = "repeated_call"
 	stallToolErrors   = "tool_errors"
+	// stallToolRefusals is a run whose calls of the memory tools are refused one after another, each with different
+	// arguments (FTR.NAB.CMN-0003 decision 64): the note or the commitment of the thread was not saved.
+	stallToolRefusals = "tool_refusals"
 	// stallNoOutput is the reason of the silence watchdog (R10): the operator
 	// brought no events for TURN_SILENCE_TIMEOUT.
 	stallNoOutput = "no_output"
@@ -29,8 +34,12 @@ const stallPrompt = "Stop: you have repeated the same action or kept failing wit
 // Only hashes are kept: no arguments or results stay in memory.
 type stallDetector struct {
 	repeatLimit, errorLimit int
-	last                    [sha256.Size]byte
-	repeats, errors         int
+	// refusalLimit counts the coded refusals of the run without a reset (FTR.NAB.CMN-0003 decision 64): it is set for
+	// a run of the collector only, where every refusal is a note or a commitment that was not saved.
+	refusalLimit    int
+	last            [sha256.Size]byte
+	repeats, errors int
+	refusals        int
 }
 
 // observe counts a finished call and returns the reason of a stall, or "".
@@ -49,12 +58,20 @@ func (d *stallDetector) observe(name, args, result string, isError bool) string 
 	}
 	if isError {
 		d.errors++
+		// A refusal of a memory tool is a note or a commitment that was not saved, and every such call has another
+		// basis message: the hash above never repeats them, and one saved note in between resets d.errors. These
+		// refusals of the run are counted apart and are not reset by a success (decision 64).
+		if d.refusalLimit > 0 && comm.IsMemoryTool(name) && apperr.CodeIn(result) != "" {
+			d.refusals++
+		}
 	} else {
 		d.errors = 0
 	}
 	switch {
 	case d.repeatLimit > 0 && d.repeats >= d.repeatLimit:
 		return stallRepeatedCall
+	case d.refusalLimit > 0 && d.refusals >= d.refusalLimit:
+		return stallToolRefusals
 	case d.errorLimit > 0 && d.errors >= d.errorLimit:
 		return stallToolErrors
 	}
@@ -62,7 +79,7 @@ func (d *stallDetector) observe(name, args, result string, isError bool) string 
 }
 
 // reset starts a new count: a new turn of the same session.
-func (d *stallDetector) reset() { d.repeats, d.errors = 0, 0 }
+func (d *stallDetector) reset() { d.repeats, d.errors, d.refusals = 0, 0, 0 }
 
 // watchStall turns the detector on for the turn of a collector; kind is the
 // label of the counter and of the journal: personal, group, task or service.
