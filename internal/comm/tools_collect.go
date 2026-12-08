@@ -27,6 +27,21 @@ func denied(msg string) error {
 	return &mcp.ToolError{Msg: msg}
 }
 
+// memoryTools are the tools of the memory of a run of the collector (FTR.NAB.CMN-0003 tech §5.1): a refusal of one
+// of them is a note or a commitment that was not saved, so the run counts it apart (decision 64).
+var memoryTools = map[string]bool{
+	"comm_batch": true, "comm_topic_find": true, "comm_note_save": true, "commitment_save": true, "commitment_close": true,
+}
+
+// IsMemoryTool reports whether the tool belongs to the memory of a run of the collector. The name may carry the
+// server of the call ("mcp__nabu__commitment_save"): the tool is what follows its last segment.
+func IsMemoryTool(name string) bool {
+	if i := strings.LastIndex(name, "__"); i >= 0 {
+		name = name[i+len("__"):]
+	}
+	return memoryTools[name]
+}
+
 // CollectTools are the tools of a run of the collector agent (tech §5.1):
 // comm_batch, comm_note_save, commitment_save and commitment_close. They
 // exist only in the scope of a collector run. The user and the run come from
@@ -336,9 +351,9 @@ func (s *Service) CollectTools(user func(ctx context.Context, uid uuid.UUID) Use
 				if err := json.Unmarshal(args, &in); err != nil {
 					return "", &mcp.ToolError{Msg: "invalid arguments"}
 				}
-				t := b.thread(in.ThreadKey, in.DayKey)
+				t, byBasis := b.threadOfCommitment(in.ThreadKey, in.DayKey, in.BasisMessageID)
 				if t == nil {
-					return "", b.threadRefusal(in.ThreadKey, in.DayKey)
+					return "", b.commitmentRefusal(in.ThreadKey, in.DayKey, in.BasisMessageID)
 				}
 				sc := SaveCommitment{ItemID: b.ItemID, Source: b.Source, ThreadKey: t.Key, DayKey: t.DayKey, Text: in.Text, Direction: in.Direction}
 				for _, p := range t.Participants {
@@ -368,14 +383,20 @@ func (s *Service) CollectTools(user func(ctx context.Context, uid uuid.UUID) Use
 					}
 					sc.SameAs = &same
 				}
+				// FTR.NAB.CMN-0003 decision 64: the thread of the basis message is the one the commitment belongs
+				// to, and the answer names it so the next call of the run uses the key of the batch.
+				note := ""
+				if byBasis {
+					note = fmt.Sprintf(" It belongs to the thread %s: the key you named is not in the batch of this run.", threadLabel(*t))
+				}
 				id, err := s.SaveCommitment(ctx, g.UserID, sc)
 				if err != nil {
 					return "", &mcp.ToolError{Msg: err.Error()}
 				}
 				if sc.SameAs != nil {
-					return "Linked the commitment " + id.String() + " from the chat to the thread.", nil
+					return "Linked the commitment " + id.String() + " from the chat to the thread." + note, nil
 				}
-				return "Saved the commitment " + id.String() + ".", nil
+				return "Saved the commitment " + id.String() + "." + note, nil
 			}),
 		tool("commitment_close", "Close an open commitment from the batch's list when a new message shows it is done; name the message.",
 			mcp.Schema(map[string]any{

@@ -134,14 +134,94 @@ func (b *Batch) threadRefusal(key, dayKey string) error {
 }
 
 // missingThread is the answer of a call whose thread is not in the batch, with the
-// day when the call names one (FTR.NAB.CMN-0003 R6, decision 62). Both the tools of
+// day when the call names one (FTR.NAB.CMN-0003 R6, decisions 62, 64). Both the tools of
 // the memory and a read of the source answer it: the collector sees the keys it got
 // wrong and corrects the call instead of repeating it.
 func (b *Batch) missingThread(key, dayKey string) string {
-	if dayKey == "" {
-		return "batch_thread_missing: the thread " + key + " is not in the batch of this run: " + b.threadHint()
+	msg := "batch_thread_missing: the thread " + key + " is not in the batch of this run"
+	if dayKey != "" {
+		msg = fmt.Sprintf("batch_thread_missing: the thread %q (dayKey %q) is not in the batch of this run", key, dayKey)
 	}
-	return fmt.Sprintf("batch_thread_missing: the thread %q (dayKey %q) is not in the batch of this run: %s", key, dayKey, b.threadHint())
+	return msg + ": " + b.notFoundHint(key, dayKey)
+}
+
+// notFoundHint names the threads of the batch and, when the key looks like a mistake in one of them, that thread by
+// its exact pair (FTR.NAB.CMN-0003 decision 64): a batch of dozens of threads left the model guessing again, and the
+// call with a mistyped key costs a step of the run.
+func (b *Batch) notFoundHint(key, dayKey string) string {
+	if near := b.closestThread(key, dayKey); near != nil {
+		return fmt.Sprintf("did you mean %s? %s", threadLabel(*near), b.threadHint())
+	}
+	return b.threadHint()
+}
+
+// closestThread is the thread a key was probably meant to name: the same key up to the case of its letters, or the
+// one that shares the longest prefix with it — a typo in the tail of a long mail thread id. The day decides between
+// several days of one key: the day of the call wins, then the only day of the key. nil when nothing is close:
+// "1:abc:0" shares only two characters with "1:d1d5…:0" and names no thread of the batch.
+func (b *Batch) closestThread(key, dayKey string) *collect.Thread {
+	k := strings.ToLower(strings.TrimSpace(key))
+	if k == "" {
+		return nil
+	}
+	// the same key: the day of the call, else the first day of it
+	var same *collect.Thread
+	for i := range b.Threads {
+		t := &b.Threads[i]
+		if !strings.EqualFold(t.Key, key) {
+			continue
+		}
+		if t.DayKey == dayKey {
+			return t
+		}
+		if same == nil {
+			same = t
+		}
+	}
+	if same != nil {
+		return same
+	}
+	// then the longest common prefix; half of the shorter key is the bar, and a common "1:" of two mail ids says
+	// nothing about which thread was meant
+	var best *collect.Thread
+	bestLen := 0
+	for i := range b.Threads {
+		t := &b.Threads[i]
+		tk := strings.ToLower(t.Key)
+		n := 0
+		for n < len(tk) && n < len(k) && tk[n] == k[n] {
+			n++
+		}
+		if n < bestLen || n*2 < min(len(tk), len(k)) {
+			continue
+		}
+		best, bestLen = t, n
+	}
+	return best
+}
+
+// threadOfCommitment is the thread a commitment belongs to: the one the call names, else the one that holds its
+// basis message (FTR.NAB.CMN-0003 R11, decision 64). The model read the message through the source tools, so its
+// thread is known even when the key the model named is not; byBasis reports that the call named a thread the batch
+// does not have and the basis message decided it.
+func (b *Batch) threadOfCommitment(key, dayKey, basis string) (t *collect.Thread, byBasis bool) {
+	if t := b.thread(key, dayKey); t != nil {
+		return t, false
+	}
+	if t := b.threadOf(basis); t != nil {
+		return t, true
+	}
+	return nil, false
+}
+
+// commitmentRefusal is the answer of a call whose thread and basis message are both outside the batch: the tool
+// saves by the thread of the basis message, so the refusal names what to pass (FTR.NAB.CMN-0003 decision 64).
+func (b *Batch) commitmentRefusal(key, dayKey, basis string) error {
+	msg := b.missingThread(key, dayKey)
+	if basis == "" {
+		return denied(msg + "; pass basisMessageId of a message you read in this run and the commitment is saved to its thread")
+	}
+	return denied(fmt.Sprintf("%s; the basis message %q is not in the batch either: pass a message you read in this run", msg, basis))
 }
 
 // sourceThreadRefusal is the answer of a read of the source whose thread is not in

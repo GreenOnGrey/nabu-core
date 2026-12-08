@@ -827,7 +827,10 @@ func (e *Engine) collectTurn(ctx context.Context, u *users.User, b *comm.Batch, 
 	// notes it has (FTR.NAB.CMN-0003 decision 63): a model that keeps a key the batch does not
 	// have spent the whole run on paas-lab, and the next ticks the same way. The thresholds are
 	// those of the stand; the switch of the turn detector does not govern this rule of collection.
-	stall := &stallDetector{repeatLimit: e.Cfg.StallRepeatLimit, errorLimit: e.Cfg.StallErrorLimit}
+	// A refusal of a memory tool is a different call every time (its basis message), so it is
+	// counted apart, without a reset by a success (decision 64).
+	stall := &stallDetector{repeatLimit: e.Cfg.StallRepeatLimit, errorLimit: e.Cfg.StallErrorLimit,
+		refusalLimit: e.Cfg.StallErrorLimit}
 	stalled := ""
 	pctx, cancel := context.WithCancel(ctx)
 	defer cancel()
