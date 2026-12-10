@@ -601,9 +601,18 @@ func (s *Service) Check(ctx context.Context, id uuid.UUID, email string, admin u
 				headers = s.delegationHeaders(ctx, it, email)
 			}
 		case "oauth", KindMCPOAuth, "token":
-			tok, err := s.userToken(ctx, admin, it)
-			if admin == uuid.Nil || err != nil {
+			if admin == uuid.Nil {
 				// as before: the server may list its tools without a token
+				needsConnection = true
+				break
+			}
+			tok, err := s.userToken(ctx, admin, it)
+			if err != nil {
+				// a provider that did not answer is not a missing connection: the
+				// administrator is told what happened (FTR.NAB.CMN-0001 R11)
+				if accessUnavailable(err) {
+					return nil, err
+				}
 				needsConnection = true
 				break
 			}
@@ -886,46 +895,44 @@ func (s *Service) Connect(ctx context.Context, uid, id uuid.UUID, token string, 
 			if err != nil {
 				return nil, err
 			}
-			if err := s.saveNewAccess(ctx, uid, id, enc, nil, nil); err != nil {
+			if err := s.saveNewAccess(ctx, s.Pool, uid, id, enc, nil, nil); err != nil {
 				return nil, err
 			}
 			return &ConnectResult{Connected: true}, nil
 		}
 	}
-	if err := s.saveNewAccess(ctx, uid, id, nil, nil, nil); err != nil {
+	if err := s.saveNewAccess(ctx, s.Pool, uid, id, nil, nil, nil); err != nil {
 		return nil, err
 	}
 	return &ConnectResult{Connected: true}, nil
-}
-
-// saveConnection stores an access obtained without the user: a refreshed token
-// keeps the session of a conversation (FTR.NAB.CMN-0001 R11).
-func (s *Service) saveConnection(ctx context.Context, uid, id uuid.UUID, cred, refresh []byte, exp *time.Time) error {
-	return s.putConnection(ctx, uid, id, cred, refresh, exp, false)
 }
 
 // saveNewAccess stores an access the user issued: the version grows, so the
 // next turn of a conversation opens its session with the new tools, and the
 // refusal of the previous access is cleared (FTR.NAB.CMN-0001 R11,
 // FTR.NAB.CHAT-0002 tech §3.3).
-func (s *Service) saveNewAccess(ctx context.Context, uid, id uuid.UUID, cred, refresh []byte, exp *time.Time) error {
-	return s.putConnection(ctx, uid, id, cred, refresh, exp, true)
+func (s *Service) saveNewAccess(ctx context.Context, ex execer, uid, id uuid.UUID, cred, refresh []byte, exp *time.Time) error {
+	if err := s.putConnection(ctx, ex, uid, id, cred, refresh, exp, true); err != nil {
+		return err
+	}
+	s.publishConnection(ctx, uid, id)
+	return nil
 }
 
-func (s *Service) putConnection(ctx context.Context, uid, id uuid.UUID, cred, refresh []byte, exp *time.Time, newAccess bool) error {
+// putConnection writes the access. A renewed one keeps the version of the
+// credential — the sessions of the open conversations stay — and clears the
+// refusal: the provider accepted the access again (FTR.NAB.CMN-0001 R11).
+func (s *Service) putConnection(ctx context.Context, ex execer, uid, id uuid.UUID, cred, refresh []byte, exp *time.Time, newAccess bool) error {
 	// item_type is filled by the trigger of the migration: the invariant «one
 	// context per user» holds for every path that connects an item
 	// (A6 of the contexts).
 	q := `INSERT INTO user_connections (user_id, item_id, credentials_enc, refresh_enc, expires_at) VALUES ($1,$2,$3,$4,$5)
 		ON CONFLICT (user_id, item_id) DO UPDATE SET credentials_enc = EXCLUDED.credentials_enc, refresh_enc = EXCLUDED.refresh_enc,
-		expires_at = EXCLUDED.expires_at, connected_at = now()`
+		expires_at = EXCLUDED.expires_at, connected_at = now(), auth_error_at = NULL`
 	if newAccess {
-		q += `, credential_version = user_connections.credential_version + 1, auth_error_at = NULL`
+		q += `, credential_version = user_connections.credential_version + 1`
 	}
-	_, err := s.Pool.Exec(ctx, q, uid, id, cred, refresh, exp)
-	if err == nil && s.Events != nil {
-		s.Events.Publish(ctx, events.Event{Type: events.ConnectionsChanged, UserID: &uid, Data: map[string]any{"itemId": id}})
-	}
+	_, err := ex.Exec(ctx, q, uid, id, cred, refresh, exp)
 	return err
 }
 
