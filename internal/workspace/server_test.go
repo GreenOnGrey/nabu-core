@@ -210,7 +210,7 @@ func TestGlobToRegexp(t *testing.T) {
 }
 
 // The tree of the connected context is read-only; the rest of the space is
-// written as before (the case CTX-17 of the contexts).
+// written as before (the acceptance case of the contexts).
 func TestWorkspaceContextReadOnly(t *testing.T) {
 	_, srv, root := wsServer(t)
 	if r, b := call(t, srv, "/v1/fs/write", "ws-token", map[string]string{"path": "context/knowledge/x.md", "content": b64("poison")}); r.StatusCode != 403 || !strings.Contains(string(b), "context_read_only") {
