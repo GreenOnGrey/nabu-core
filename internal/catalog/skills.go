@@ -176,8 +176,8 @@ func (s *Service) cloneRepo(ctx context.Context, it *Item, prefix string) (strin
 	return dir, cleanup, nil
 }
 
-// Sync clones a git source and stores the snapshot of its skills (CAT-06) or
-// its tree — a context (FTR.NAB.CMN-0011 R2).
+// Sync clones a git source and stores the snapshot of its skills (CAT-06);
+// a context is synchronized by SyncContext.
 func (s *Service) Sync(ctx context.Context, id uuid.UUID) (*Item, error) {
 	it, err := s.Get(ctx, id)
 	if err != nil {

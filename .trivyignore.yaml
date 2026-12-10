@@ -9,6 +9,18 @@ vulnerabilities:
   # an npm with node-tar 8. npm runs only inside the sandbox of an agent,
   # never as a service of Nabu: an archive it extracts is a command of that
   # agent.
+  - id: CVE-2026-140118
+    paths: ["usr/local/lib/node_modules/npm/**"]
+    statement: >-
+      npm runs only inside the sandbox of an agent, never as a service of
+      Nabu: the archive it extracts is a command of that agent.
+    expired_at: 2026-12-31
+  - id: CVE-2026-140119
+    paths: ["usr/local/lib/node_modules/npm/**"]
+    statement: >-
+      npm runs only inside the sandbox of an agent, never as a service of
+      Nabu: the archive it extracts is a command of that agent.
+    expired_at: 2026-12-31
   - id: CVE-2026-140229
     paths: ["usr/local/lib/node_modules/npm/**"]
     statement: >-
