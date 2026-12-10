@@ -65,12 +65,12 @@ const (
 var ErrOutside = errors.New("path_outside_workspace")
 
 // ErrContextReadOnly is a write into the tree of the connected context
-// (FTR.NAB.CMN-0011 R6): the source of truth is the repository.
+// (R6): the source of truth is the repository.
 var ErrContextReadOnly = errors.New("context_read_only")
 
 // inContextDir reports whether an absolute path of the workspace is inside
 // context/. The path is already resolved (Resolve), so «/work/context/x» and
-// «./context/x» cannot pass as something else (FTR.NAB.CMN-0011 A5).
+// «./context/x» cannot pass as something else (A5).
 func (w *Workspace) inContextDir(abs string) bool {
 	root, err := filepath.Abs(w.Root)
 	if err != nil {

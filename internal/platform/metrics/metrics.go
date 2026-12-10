@@ -222,7 +222,7 @@ func init() {
 	Registry.MustRegister(MCPProxyCalls, MCPProxyCallSeconds, MCPToolRefused)
 }
 
-// FTR.NAB.CMN-0011 arch §8: synchronization of contexts.
+// Arch §8 of the contexts: synchronization.
 var (
 	ContextSync = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "nabu_context_sync_total", Help: "Synchronizations of contexts by result (ok, error).",

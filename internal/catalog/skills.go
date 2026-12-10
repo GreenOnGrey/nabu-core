@@ -140,7 +140,7 @@ func repoURL(repo string) string {
 
 // cloneRepo clones the branch of an item into a temporary directory and
 // returns the directory of its source path with the function that removes
-// the clone (FTR.NAB.CMN-0011 A2: skills and contexts share the clone).
+// the clone (A2 of the contexts: skills and contexts share the clone).
 func (s *Service) cloneRepo(ctx context.Context, it *Item, prefix string) (string, func(), error) {
 	tmp, err := os.MkdirTemp("", prefix)
 	if err != nil {

@@ -200,7 +200,7 @@ func (e *Engine) personalRequest(ctx context.Context, u *users.User, conv uuid.U
 		titles = append(titles, s.Description)
 	}
 	req.Skills = e.sessionSkills(ctx, cat)
-	// FTR.NAB.CMN-0011: the tree of the connected context is the read-only
+	// The tree of the connected context is the read-only
 	// context/ of the space, and its card follows the persona (arch A3, A4, A7).
 	card := ""
 	if cat.Context != nil {

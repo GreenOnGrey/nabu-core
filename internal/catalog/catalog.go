@@ -103,7 +103,7 @@ type Item struct {
 	// CheckedAt is the time of the last successful check.
 	CheckedAt *time.Time `json:"checkedAt"`
 	Skills    []string   `json:"skills"`
-	// Context is set for a context item (FTR.NAB.CMN-0011): the paths, the exclusions,
+	// Context is set for a context item: the paths, the exclusions,
 	// the declared connections and what the last synchronization measured.
 	Context   *ContextMeta `json:"context,omitempty"`
 	SyncedAt  *time.Time   `json:"syncedAt"`
@@ -693,7 +693,7 @@ type UserItem struct {
 	// R11): the user connects the item again instead of seeing «connected».
 	NeedsReconnect bool `json:"needsReconnect"`
 	// SyncedAt is the date of the last successful synchronization of a context
-	// (FTR.NAB.CMN-0011 R11).
+	// (R11 of the contexts).
 	SyncedAt *time.Time `json:"syncedAt,omitempty"`
 	// MissingConnections are the required connections of a context the user has
 	// not connected (R8); contracts only, the item works without them.
@@ -770,7 +770,7 @@ func (s *Service) ForUser(ctx context.Context, uid uuid.UUID) ([]UserItem, error
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	// FTR.NAB.CMN-0011 R8: the required connections a context names and the user
+	// R8 of the contexts: the required connections a context names and the user
 	// has not connected. Computed for the published items, before the access
 	// filter — the missing list is part of the card, not of the access.
 	if hasContext(out) {
@@ -841,7 +841,7 @@ type ConnectResult struct {
 
 // Connect connects an item for a user: OAuth returns the authorize URL; a
 // personal token is stored encrypted; platform items and skills are enabled.
-// A context replaces the one the user has (FTR.NAB.CMN-0011 R7): without
+// A context replaces the one the user has (R7 of the contexts): without
 // replace the answer is a conflict that names the current context.
 func (s *Service) Connect(ctx context.Context, uid, id uuid.UUID, token string, replace bool) (*ConnectResult, error) {
 	it, err := s.Get(ctx, id)
@@ -915,7 +915,7 @@ func (s *Service) saveNewAccess(ctx context.Context, uid, id uuid.UUID, cred, re
 func (s *Service) putConnection(ctx context.Context, uid, id uuid.UUID, cred, refresh []byte, exp *time.Time, newAccess bool) error {
 	// item_type is filled by the trigger of the migration: the invariant «one
 	// context per user» holds for every path that connects an item
-	// (FTR.NAB.CMN-0011 A6).
+	// (A6 of the contexts).
 	q := `INSERT INTO user_connections (user_id, item_id, credentials_enc, refresh_enc, expires_at) VALUES ($1,$2,$3,$4,$5)
 		ON CONFLICT (user_id, item_id) DO UPDATE SET credentials_enc = EXCLUDED.credentials_enc, refresh_enc = EXCLUDED.refresh_enc,
 		expires_at = EXCLUDED.expires_at, connected_at = now()`
@@ -978,9 +978,9 @@ type SessionMCP struct {
 	SkillSnapshots map[string]string
 	// SkillPrefixes maps a skill to the directory of its snapshot the skill
 	// lives in: empty for a skill item, the skills path for a context
-	// (FTR.NAB.CMN-0011 A2).
+	// (A2 of the contexts).
 	SkillPrefixes map[string]string
-	// Context is the connected context of the session (FTR.NAB.CMN-0011 R4–R6).
+	// Context is the connected context of the session (R4–R6 of the contexts).
 	Context *ContextRef
 	// Fingerprint changes when an MCP item of the session, its tools, the tools
 	// the administrator allowed or the version of the personal access change:
@@ -1115,7 +1115,7 @@ func (s *Service) ForSession(ctx context.Context, uid uuid.UUID, ch, conv string
 			continue
 		}
 		if typ == "context" {
-			// FTR.NAB.CMN-0011: the card, the skills and the files of the context;
+			// The card, the skills and the files of the context;
 			// its hash is part of the fingerprint, so a new snapshot opens the
 			// session again (arch A10).
 			meta := &ContextMeta{}
