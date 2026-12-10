@@ -137,7 +137,7 @@ func TestAccessToolCalls(t *testing.T) {
 	owner, member := newUser(t, "enf-owner-"+uuid.NewString()[:6]+"@x.org"), newUser(t, "enf-member-"+uuid.NewString()[:6]+"@x.org")
 	m1 := access.Choice{ConnectionID: r.conn.ID, Model: "m-1"}
 	g := r.group(access.Grants{Models: []access.Choice{m1}, DefaultModel: &m1, CatalogItems: []uuid.UUID{r.item.ID}}, owner, member)
-	if _, err := r.cat.Connect(ctx, member, r.item.ID, ""); err != nil {
+	if _, err := r.cat.Connect(ctx, member, r.item.ID, "", false); err != nil {
 		t.Fatal(err)
 	}
 	ga := groupAgent(t, &owner)

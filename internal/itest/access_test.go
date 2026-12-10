@@ -88,7 +88,7 @@ func TestAccessGroups(t *testing.T) {
 		t.Fatalf("RES-03: %v", err)
 	}
 	// RES-07 (part): an item out of the access cannot be connected
-	if _, err := cat.Connect(ctx, u, item.ID, "token-of-u"); !isCodeErr(err, "access_denied_item") {
+	if _, err := cat.Connect(ctx, u, item.ID, "token-of-u", false); !isCodeErr(err, "access_denied_item") {
 		t.Fatalf("connect without access: %v", err)
 	}
 
@@ -166,7 +166,7 @@ func TestAccessGroups(t *testing.T) {
 	}
 
 	// RES-07, RES-10, RES-11: connections and the taking of access
-	if _, err := cat.Connect(ctx, u, item.ID, "token-of-u"); err != nil {
+	if _, err := cat.Connect(ctx, u, item.ID, "token-of-u", false); err != nil {
 		t.Fatal(err)
 	}
 	imp, err := acc.Impact(ctx, a.ID, access.Grants{Models: []access.Choice{x1, x2}, DefaultModel: &x1}, ms.ModelInfo)
@@ -234,7 +234,7 @@ func TestAccessGroups(t *testing.T) {
 	if !acc.ItemGranted(ctx, u, item.ID) {
 		t.Fatal("ADM-01: an administrator has every published item")
 	}
-	if _, err := cat.Connect(ctx, u, item.ID, "token-of-u"); err != nil {
+	if _, err := cat.Connect(ctx, u, item.ID, "token-of-u", false); err != nil {
 		t.Fatal(err)
 	}
 	ea, _ = acc.Effective(ctx, u)

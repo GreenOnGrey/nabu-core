@@ -204,7 +204,7 @@ func TestProductTurnContext(t *testing.T) {
 	}
 	email := "turn-" + uuid.NewString()[:6] + "@x.org"
 	uid := newUser(t, email)
-	if _, err := cat.Connect(ctx, uid, it.ID, ""); err != nil {
+	if _, err := cat.Connect(ctx, uid, it.ID, "", false); err != nil {
 		t.Fatal(err)
 	}
 	router := chi.NewRouter()
@@ -260,7 +260,7 @@ func TestSessionCatalogChange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.cat.Connect(ctx, uid, it.ID, ""); err != nil {
+	if _, err := r.cat.Connect(ctx, uid, it.ID, "", false); err != nil {
 		t.Fatal(err)
 	}
 	_, _ = pool.Exec(ctx, `UPDATE catalog_items SET tools = '[{"name":"read_issue"}]', allowed_tools = '["read_issue"]' WHERE id = $1`, it.ID)

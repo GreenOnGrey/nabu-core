@@ -33,6 +33,7 @@ import (
 	"github.com/GreenOnGrey/nabu-core/internal/platform/crypto"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/events"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/jwt"
+	"github.com/GreenOnGrey/nabu-core/internal/platform/metrics"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/postgres"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/storage"
 )
@@ -102,8 +103,11 @@ type Item struct {
 	// CheckedAt is the time of the last successful check.
 	CheckedAt *time.Time `json:"checkedAt"`
 	Skills    []string   `json:"skills"`
-	SyncedAt  *time.Time `json:"syncedAt"`
-	CreatedAt time.Time  `json:"createdAt"`
+	// Context is set for a context item: the paths, the exclusions,
+	// the declared connections and what the last synchronization measured.
+	Context   *ContextMeta `json:"context,omitempty"`
+	SyncedAt  *time.Time   `json:"syncedAt"`
+	CreatedAt time.Time    `json:"createdAt"`
 	snapshot  *string
 }
 
@@ -164,16 +168,16 @@ type Service struct {
 var nameRe = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
 
 const itemCols = `id, type, name, COALESCE(title,''), COALESCE(description,''), source, mode, personal_auth, personal_auth_secret_enc IS NOT NULL,
-	platform_auth_enc, read_only, exposure, published, status, status_reason, tools, skills, skills_snapshot, synced_at, created_at,
+	platform_auth_enc, read_only, exposure, published, status, status_reason, tools, skills, skills_snapshot, context_meta, synced_at, created_at,
 	allowed_tools, file_args, file_max_bytes, new_tools, checked_at, result_args, result_max_bytes, space_only_tools`
 
 func (s *Service) scan(row pgx.Row) (*Item, error) {
 	var it Item
-	var src, pa, tools, skills, allowed, fileArgs, newTools, resultArgs, spaceOnly []byte
+	var src, pa, tools, skills, ctxMeta, allowed, fileArgs, newTools, resultArgs, spaceOnly []byte
 	var hasSecret bool
 	var platEnc []byte
 	if err := row.Scan(&it.ID, &it.Type, &it.Name, &it.Title, &it.Description, &src, &it.Mode, &pa, &hasSecret, &platEnc, &it.ReadOnly,
-		&it.Exposure, &it.Published, &it.Status, &it.StatusReason, &tools, &skills, &it.snapshot, &it.SyncedAt, &it.CreatedAt,
+		&it.Exposure, &it.Published, &it.Status, &it.StatusReason, &tools, &skills, &it.snapshot, &ctxMeta, &it.SyncedAt, &it.CreatedAt,
 		&allowed, &fileArgs, &it.FileMaxBytes, &newTools, &it.CheckedAt, &resultArgs, &it.ResultMaxBytes, &spaceOnly); err != nil {
 		return nil, err
 	}
@@ -210,6 +214,10 @@ func (s *Service) scan(row pgx.Row) (*Item, error) {
 	}
 	if len(skills) > 0 {
 		_ = json.Unmarshal(skills, &it.Skills)
+	}
+	if len(ctxMeta) > 0 {
+		it.Context = &ContextMeta{}
+		_ = json.Unmarshal(ctxMeta, it.Context)
 	}
 	if it.Tools == nil {
 		it.Tools = []agent.MCPTool{}
@@ -298,11 +306,12 @@ type Input struct {
 	FileArgs     *[]FileArg         `json:"fileArgs"`
 	FileMaxBytes *int64             `json:"fileMaxBytes"`
 	// FTR.NAB.CHAT-0003 tech §4.2
-	ResultArgs     *[]FileArg `json:"resultArgs"`
-	ResultMaxBytes *int64     `json:"resultMaxBytes"`
-	SpaceOnlyTools *[]string  `json:"spaceOnlyTools"`
-	Exposure       *string    `json:"exposure"`
-	Published      *bool      `json:"published"`
+	ResultArgs     *[]FileArg   `json:"resultArgs"`
+	ResultMaxBytes *int64       `json:"resultMaxBytes"`
+	SpaceOnlyTools *[]string    `json:"spaceOnlyTools"`
+	Exposure       *string      `json:"exposure"`
+	Published      *bool        `json:"published"`
+	Context        *ContextMeta `json:"context"`
 }
 
 func validURL(u string) bool {
@@ -337,6 +346,10 @@ func (s *Service) validate(it *Item) error {
 		if it.Exposure != "direct" && it.Exposure != "deferred" {
 			return apperr.Unprocessable("invalid_exposure", "exposure is direct or deferred").With("field", "exposure")
 		}
+	case "context":
+		if err := validContext(it); err != nil {
+			return err
+		}
 	case "skill":
 		switch it.Source.Kind {
 		case "upload":
@@ -349,7 +362,7 @@ func (s *Service) validate(it *Item) error {
 		}
 		it.Mode = nil
 	default:
-		return apperr.Unprocessable("invalid_type", "type is mcp or skill").With("field", "type")
+		return apperr.Unprocessable("invalid_type", "type is mcp, skill or context").With("field", "type")
 	}
 	if !nameRe.MatchString(it.Name) || len(it.Name) > 64 || it.Name == "nabu" {
 		return apperr.Unprocessable("invalid_name", "the name is lower-case words with dashes").With("field", "name")
@@ -425,6 +438,9 @@ func (s *Service) Save(ctx context.Context, id *uuid.UUID, in Input) (*Item, err
 	if in.Exposure != nil {
 		it.Exposure = *in.Exposure
 	}
+	if in.Context != nil {
+		it.Context = in.Context
+	}
 	if in.Published != nil {
 		it.Published = *in.Published
 	}
@@ -476,16 +492,20 @@ func (s *Service) Save(ctx context.Context, id *uuid.UUID, in Input) (*Item, err
 	if it.NewTools == nil {
 		nt = []byte("[]")
 	}
+	var ctxMeta []byte
+	if it.Type == "context" && it.Context != nil {
+		ctxMeta, _ = json.Marshal(it.Context)
+	}
 	var err error
 	// in_development is written false: the mark is gone (FTR.NAB.ADM-0001 R13, migration 0021)
 	if id == nil {
 		var nid uuid.UUID
 		err = s.Pool.QueryRow(ctx, `INSERT INTO catalog_items (type, name, title, description, source, mode, personal_auth, personal_auth_secret_enc,
 			platform_auth_enc, read_only, exposure, published, in_development, allowed_tools, file_args, file_max_bytes,
-			result_args, result_max_bytes, space_only_tools)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) RETURNING id`,
+			result_args, result_max_bytes, space_only_tools, context_meta)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20) RETURNING id`,
 			it.Type, it.Name, it.Title, it.Description, src, it.Mode, pa, paSecret, platEnc, it.ReadOnly, it.Exposure, it.Published, false,
-			allowed, fileArgs, it.FileMaxBytes, resultArgs, it.ResultMaxBytes, spaceOnly).Scan(&nid)
+			allowed, fileArgs, it.FileMaxBytes, resultArgs, it.ResultMaxBytes, spaceOnly, ctxMeta).Scan(&nid)
 		if postgres.IsUniqueViolation(err) {
 			e := apperr.Conflict("name_taken", "an item with this name exists").With("field", "name")
 			// the id lets the form of the administration open the item that is already there instead of a retry;
@@ -501,9 +521,9 @@ func (s *Service) Save(ctx context.Context, id *uuid.UUID, in Input) (*Item, err
 		_, err = s.Pool.Exec(ctx, `UPDATE catalog_items SET title = $2, description = $3, source = $4, mode = $5, personal_auth = $6,
 			personal_auth_secret_enc = $7, platform_auth_enc = $8, read_only = $9, exposure = $10, published = $11, in_development = $12,
 			allowed_tools = $13, file_args = $14, file_max_bytes = $15, new_tools = $16,
-			result_args = $17, result_max_bytes = $18, space_only_tools = $19, updated_at = now()
+			result_args = $17, result_max_bytes = $18, space_only_tools = $19, context_meta = $20, updated_at = now()
 			WHERE id = $1`, *id, it.Title, it.Description, src, it.Mode, pa, paSecret, platEnc, it.ReadOnly, it.Exposure, it.Published, false,
-			allowed, fileArgs, it.FileMaxBytes, nt, resultArgs, it.ResultMaxBytes, spaceOnly)
+			allowed, fileArgs, it.FileMaxBytes, nt, resultArgs, it.ResultMaxBytes, spaceOnly, ctxMeta)
 	}
 	if err != nil {
 		return nil, err
@@ -672,6 +692,14 @@ type UserItem struct {
 	// NeedsReconnect: the server refused the personal access (FTR.NAB.CMN-0001
 	// R11): the user connects the item again instead of seeing «connected».
 	NeedsReconnect bool `json:"needsReconnect"`
+	// SyncedAt is the date of the last successful synchronization of a context
+	// (R11 of the contexts).
+	SyncedAt *time.Time `json:"syncedAt,omitempty"`
+	// MissingConnections are the required connections of a context the user has
+	// not connected (R8); contracts only, the item works without them.
+	MissingConnections []ContextLink `json:"missingConnections,omitempty"`
+	// SkillCount is how many skills a context brings (R7: the replace dialog names it).
+	SkillCount int `json:"skillCount,omitempty"`
 }
 
 func connectionAccessState(connected, personal bool, expiresAt *time.Time, needsReconnect bool, now time.Time) AccessState {
@@ -693,7 +721,8 @@ func connectionAccessState(connected, personal bool, expiresAt *time.Time, needs
 // ForUser lists published items with the user's state (CAT-08: unpublished items disappear).
 func (s *Service) ForUser(ctx context.Context, uid uuid.UUID) ([]UserItem, error) {
 	rows, err := s.Pool.Query(ctx, `SELECT c.id, c.type, c.name, COALESCE(c.title,''), COALESCE(c.description,''), c.mode,
-		COALESCE(c.personal_auth->>'kind',''), c.read_only, c.status, u.connected_at, u.expires_at, u.auth_error_at IS NOT NULL
+		COALESCE(c.personal_auth->>'kind',''), c.read_only, c.status, u.connected_at, u.expires_at, u.auth_error_at IS NOT NULL,
+		c.synced_at, c.context_meta, COALESCE(jsonb_array_length(c.skills), 0)
 		FROM catalog_items c LEFT JOIN user_connections u ON u.item_id = c.id AND u.user_id = $1
 		WHERE c.published ORDER BY c.type, COALESCE(c.title, c.name)`, uid)
 	if err != nil {
@@ -701,13 +730,21 @@ func (s *Service) ForUser(ctx context.Context, uid uuid.UUID) ([]UserItem, error
 	}
 	defer rows.Close()
 	out := []UserItem{}
+	metas := map[uuid.UUID]*ContextMeta{}
 	now := time.Now()
 	for rows.Next() {
 		var u UserItem
 		var status *string
+		var ctxMeta []byte
 		if err := rows.Scan(&u.ID, &u.Type, &u.Name, &u.Title, &u.Description, &u.Mode, &u.AuthKind, &u.ReadOnly, &status,
-			&u.ConnectedAt, &u.ExpiresAt, &u.NeedsReconnect); err != nil {
+			&u.ConnectedAt, &u.ExpiresAt, &u.NeedsReconnect, &u.SyncedAt, &ctxMeta, &u.SkillCount); err != nil {
 			return nil, err
+		}
+		if len(ctxMeta) > 0 {
+			meta := &ContextMeta{}
+			if json.Unmarshal(ctxMeta, meta) == nil {
+				metas[u.ID] = meta
+			}
 		}
 		u.Connected = u.ConnectedAt != nil
 		u.AccessState = connectionAccessState(u.Connected, personalKind(u.Mode, u.AuthKind), u.ExpiresAt, u.NeedsReconnect, now)
@@ -733,6 +770,35 @@ func (s *Service) ForUser(ctx context.Context, uid uuid.UUID) ([]UserItem, error
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	// R8 of the contexts: the required connections a context names and the user
+	// has not connected. Computed for the published items, before the access
+	// filter — the missing list is part of the card, not of the access.
+	if hasContext(out) {
+		connected := map[string]bool{}
+		rs, err := s.Pool.Query(ctx, `SELECT c.name FROM user_connections u JOIN catalog_items c ON c.id = u.item_id
+			WHERE u.user_id = $1 AND u.item_type = 'mcp'`, uid)
+		if err != nil {
+			return nil, err
+		}
+		for rs.Next() {
+			var n string
+			if err := rs.Scan(&n); err == nil {
+				connected[n] = true
+			}
+		}
+		rs.Close()
+		for i := range out {
+			m := metas[out[i].ID]
+			if m == nil {
+				continue
+			}
+			for _, l := range m.Connections {
+				if l.Required && !connected[l.Name] {
+					out[i].MissingConnections = append(out[i].MissingConnections, l)
+				}
+			}
+		}
+	}
 	// FTR.NAB.CMN-0007 R10: only the items of the user's access
 	g, err := s.granted(ctx, uid)
 	if err != nil || g == nil {
@@ -745,6 +811,16 @@ func (s *Service) ForUser(ctx context.Context, uid uuid.UUID) ([]UserItem, error
 		}
 	}
 	return shown, nil
+}
+
+// hasContext reports whether the list has a context item.
+func hasContext(items []UserItem) bool {
+	for _, u := range items {
+		if u.Type == "context" {
+			return true
+		}
+	}
+	return false
 }
 
 // ErrNoAccess is access_denied_item (FTR.NAB.CMN-0007 R10).
@@ -765,7 +841,9 @@ type ConnectResult struct {
 
 // Connect connects an item for a user: OAuth returns the authorize URL; a
 // personal token is stored encrypted; platform items and skills are enabled.
-func (s *Service) Connect(ctx context.Context, uid, id uuid.UUID, token string) (*ConnectResult, error) {
+// A context replaces the one the user has (R7 of the contexts): without
+// replace the answer is a conflict that names the current context.
+func (s *Service) Connect(ctx context.Context, uid, id uuid.UUID, token string, replace bool) (*ConnectResult, error) {
 	it, err := s.Get(ctx, id)
 	if err != nil {
 		return nil, err
@@ -775,6 +853,25 @@ func (s *Service) Connect(ctx context.Context, uid, id uuid.UUID, token string) 
 	}
 	if s.Access != nil && !s.Access.ItemGranted(ctx, uid, id) { // FTR.NAB.CMN-0007 R10
 		return nil, ErrNoAccess(it.Title)
+	}
+	if it.Type == "context" {
+		other, err := s.ContextOf(ctx, uid)
+		if err != nil {
+			return nil, err
+		}
+		if other != nil && other.ID != id {
+			if !replace {
+				return nil, apperr.Conflict("context_exists", "a context is already connected").With("current",
+					map[string]any{"id": other.ID.String(), "title": other.Title, "skills": len(other.Skills), "syncedAt": other.SyncedAt})
+			}
+			// R7, tech §3.2: the old row leaves and the new one appears in one
+			// transaction — the user never has two contexts or none
+			if err := s.replaceContext(ctx, uid, id); err != nil {
+				return nil, err
+			}
+			s.observeContextUsers(ctx)
+			return &ConnectResult{Connected: true}, nil
+		}
 	}
 	if it.Type == "mcp" && it.Mode != nil && *it.Mode == "personal" {
 		switch it.PersonalAuth.Kind {
@@ -816,6 +913,9 @@ func (s *Service) saveNewAccess(ctx context.Context, uid, id uuid.UUID, cred, re
 }
 
 func (s *Service) putConnection(ctx context.Context, uid, id uuid.UUID, cred, refresh []byte, exp *time.Time, newAccess bool) error {
+	// item_type is filled by the trigger of the migration: the invariant «one
+	// context per user» holds for every path that connects an item
+	// (A6 of the contexts).
 	q := `INSERT INTO user_connections (user_id, item_id, credentials_enc, refresh_enc, expires_at) VALUES ($1,$2,$3,$4,$5)
 		ON CONFLICT (user_id, item_id) DO UPDATE SET credentials_enc = EXCLUDED.credentials_enc, refresh_enc = EXCLUDED.refresh_enc,
 		expires_at = EXCLUDED.expires_at, connected_at = now()`
@@ -829,6 +929,31 @@ func (s *Service) putConnection(ctx context.Context, uid, id uuid.UUID, cred, re
 	return err
 }
 
+// replaceContext swaps the context of a user in one transaction (R7).
+func (s *Service) replaceContext(ctx context.Context, uid, id uuid.UUID) error {
+	if err := postgres.InTx(ctx, s.Pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `DELETE FROM user_connections WHERE user_id = $1 AND item_type = 'context'`, uid); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO user_connections (user_id, item_id) VALUES ($1, $2)`, uid, id)
+		return err
+	}); err != nil {
+		return err
+	}
+	if s.Events != nil {
+		s.Events.Publish(ctx, events.Event{Type: events.ConnectionsChanged, UserID: &uid, Data: map[string]any{"itemId": id}})
+	}
+	return nil
+}
+
+// observeContextUsers keeps the gauge of connected contexts (arch §8).
+func (s *Service) observeContextUsers(ctx context.Context) {
+	var n int
+	if err := s.Pool.QueryRow(ctx, `SELECT count(*) FROM user_connections WHERE item_type = 'context'`).Scan(&n); err == nil {
+		metrics.ContextConnected.Set(float64(n))
+	}
+}
+
 // Disconnect revokes a personal access or disables an item (CAT-03).
 func (s *Service) Disconnect(ctx context.Context, uid, id uuid.UUID) error {
 	if _, err := s.Pool.Exec(ctx, `DELETE FROM user_connections WHERE user_id = $1 AND item_id = $2`, uid, id); err != nil {
@@ -837,6 +962,7 @@ func (s *Service) Disconnect(ctx context.Context, uid, id uuid.UUID) error {
 	if s.Events != nil {
 		s.Events.Publish(ctx, events.Event{Type: events.ConnectionsChanged, UserID: &uid, Data: map[string]any{"itemId": id}})
 	}
+	s.observeContextUsers(ctx)
 	return nil
 }
 
@@ -850,6 +976,12 @@ type SessionMCP struct {
 	Skills  []string
 	// SkillSnapshots maps a skill to its snapshot hash.
 	SkillSnapshots map[string]string
+	// SkillPrefixes maps a skill to the directory of its snapshot the skill
+	// lives in: empty for a skill item, the skills path for a context
+	// (A2 of the contexts).
+	SkillPrefixes map[string]string
+	// Context is the connected context of the session (R4–R6 of the contexts).
+	Context *ContextRef
 	// Fingerprint changes when an MCP item of the session, its tools, the tools
 	// the administrator allowed or the version of the personal access change:
 	// the session is opened again (FTR.NAB.CHAT-0002 tech §3.3).
@@ -861,6 +993,17 @@ type SessionMCP struct {
 	// the last session; the session opens again after a pause (FTR.NAB.CMN-0001
 	// tech §9).
 	Retry bool
+}
+
+// ContextRef is the context of a personal session: the snapshot, the paths
+// inside it and the skills of the context.
+type ContextRef struct {
+	Hash             string
+	SkillsPath       string
+	InstructionsPath string
+	Names            []string
+	// SyncedAt is the date of the snapshot, kept in the space marker (R11).
+	SyncedAt *time.Time
 }
 
 // documentsTool is the tool that marks the service of documents.
@@ -943,14 +1086,14 @@ func (s *Service) ProxyToken(uid uuid.UUID, item uuid.UUID, ch, conv string, ttl
 func (s *Service) ForSession(ctx context.Context, uid uuid.UUID, ch, conv string, ttl time.Duration) (*SessionMCP, error) {
 	rows, err := s.Pool.Query(ctx, `SELECT c.id, c.type, c.name, COALESCE(c.title,''), COALESCE(c.description,''), c.exposure, c.skills, c.skills_snapshot,
 			md5(COALESCE(c.tools::text, '') || '|' || COALESCE(c.allowed_tools::text, '') || '|' || c.exposure),
-			COALESCE(`+fmt.Sprintf(givesTool, "$2")+`, false), u.credential_version, c.list_error_at IS NOT NULL
+			COALESCE(`+fmt.Sprintf(givesTool, "$2")+`, false), u.credential_version, c.list_error_at IS NOT NULL, c.context_meta, c.synced_at
 		FROM catalog_items c JOIN user_connections u ON u.item_id = c.id AND u.user_id = $1
 		WHERE c.published ORDER BY c.name`, uid, documentsTool)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := &SessionMCP{Headers: map[string]map[string]string{}, SkillSnapshots: map[string]string{}}
+	out := &SessionMCP{Headers: map[string]map[string]string{}, SkillSnapshots: map[string]string{}, SkillPrefixes: map[string]string{}}
 	g, err := s.granted(ctx, uid)
 	if err != nil {
 		return nil, err
@@ -960,14 +1103,40 @@ func (s *Service) ForSession(ctx context.Context, uid uuid.UUID, ch, conv string
 	for rows.Next() {
 		var id uuid.UUID
 		var typ, name, title, desc, exposure, toolsHash string
-		var skills []byte
+		var skills, ctxMeta []byte
 		var snap *string
 		var docs, listErr bool
 		var version int
-		if err := rows.Scan(&id, &typ, &name, &title, &desc, &exposure, &skills, &snap, &toolsHash, &docs, &version, &listErr); err != nil {
+		var syncedAt *time.Time
+		if err := rows.Scan(&id, &typ, &name, &title, &desc, &exposure, &skills, &snap, &toolsHash, &docs, &version, &listErr, &ctxMeta, &syncedAt); err != nil {
 			return nil, err
 		}
 		if g != nil && !g[id] { // FTR.NAB.CMN-0007 R10, R11: connected, but no longer granted
+			continue
+		}
+		if typ == "context" {
+			// The card, the skills and the files of the context;
+			// its hash is part of the fingerprint, so a new snapshot opens the
+			// session again (arch A10).
+			meta := &ContextMeta{}
+			_ = json.Unmarshal(ctxMeta, meta)
+			meta = normalizeContext(meta)
+			ref := &ContextRef{SkillsPath: meta.SkillsPath, InstructionsPath: meta.InstructionsPath, SyncedAt: syncedAt}
+			if snap != nil {
+				ref.Hash = *snap
+			}
+			fp.Write([]byte(name + ":context:" + ref.Hash + ";"))
+			var names []string
+			_ = json.Unmarshal(skills, &names)
+			ref.Names = names
+			out.Context = ref
+			for _, n := range names {
+				out.Skills = append(out.Skills, n)
+				if snap != nil {
+					out.SkillSnapshots[n] = *snap
+					out.SkillPrefixes[n] = meta.SkillsPath
+				}
+			}
 			continue
 		}
 		if typ == "mcp" {

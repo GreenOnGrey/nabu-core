@@ -222,6 +222,30 @@ func init() {
 	Registry.MustRegister(MCPProxyCalls, MCPProxyCallSeconds, MCPToolRefused)
 }
 
+// Arch §8 of the contexts: synchronization.
+var (
+	ContextSync = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "nabu_context_sync_total", Help: "Synchronizations of contexts by result (ok, error).",
+	}, []string{"result"})
+	ContextSnapshotBytes = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "nabu_context_snapshot_bytes", Help: "Size of the last snapshot of a context.",
+	})
+	ContextSnapshotFiles = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "nabu_context_snapshot_files", Help: "Number of files in the last snapshot of a context.",
+	})
+	ContextSyncSeconds = prometheus.NewHistogram(prometheus.HistogramOpts{
+		Name: "nabu_context_sync_seconds", Help: "Duration of a synchronization of a context.",
+		Buckets: []float64{1, 2, 5, 10, 20, 30, 60, 120, 300},
+	})
+	ContextConnected = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "nabu_context_connected_users", Help: "Users with a connected context.",
+	})
+)
+
+func init() {
+	Registry.MustRegister(ContextSync, ContextSnapshotBytes, ContextSnapshotFiles, ContextSyncSeconds, ContextConnected)
+}
+
 // FTR.NAB.CHAT-0001 arch §7: the context of conversations, skills, images,
 // models of connections, the GigaChat bridge and voice.
 var (

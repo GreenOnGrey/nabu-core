@@ -10,6 +10,8 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -136,20 +138,15 @@ func repoURL(repo string) string {
 	return "https://github.com/" + strings.TrimSuffix(repo, ".git") + ".git"
 }
 
-// Sync clones a git source and stores the snapshot of its skills (CAT-06).
-func (s *Service) Sync(ctx context.Context, id uuid.UUID) (*Item, error) {
-	it, err := s.Get(ctx, id)
+// cloneRepo clones the branch of an item into a temporary directory and
+// returns the directory of its source path with the function that removes
+// the clone (A2 of the contexts: skills and contexts share the clone).
+func (s *Service) cloneRepo(ctx context.Context, it *Item, prefix string) (string, func(), error) {
+	tmp, err := os.MkdirTemp("", prefix)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
-	if it.Type != "skill" || it.Source.Kind != "git" {
-		return nil, apperr.Unprocessable("not_git", "the item is not a git skill source")
-	}
-	tmp, err := os.MkdirTemp("", "skills-git-")
-	if err != nil {
-		return nil, err
-	}
-	defer os.RemoveAll(tmp)
+	cleanup := func() { _ = os.RemoveAll(tmp) }
 	ref := it.Source.Ref
 	if ref == "" {
 		ref = "main"
@@ -164,17 +161,40 @@ func (s *Service) Sync(ctx context.Context, id uuid.UUID) (*Item, error) {
 		cmd.Env = append(cmd.Env, "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=http.extraHeader", "GIT_CONFIG_VALUE_0=Authorization: Basic "+basic)
 	}
 	if out, err := cmd.CombinedOutput(); err != nil {
+		cleanup()
 		msg := strings.TrimSpace(string(out))
 		if len(msg) > 300 {
 			msg = msg[len(msg)-300:]
 		}
-		_, _ = s.Pool.Exec(ctx, `UPDATE catalog_items SET status = 'error', status_reason = $2 WHERE id = $1`, id, "git clone: "+msg)
-		return nil, apperr.Unprocessable("sync_failed", "git clone failed: "+msg)
+		return "", nil, fmt.Errorf("git clone: %s", msg)
 	}
 	dir := filepath.Join(tmp, "repo", filepath.FromSlash(strings.Trim(it.Source.Path, "/")))
 	if rel, err := filepath.Rel(filepath.Join(tmp, "repo"), dir); err != nil || strings.HasPrefix(rel, "..") {
-		return nil, apperr.Unprocessable("invalid_source", "invalid path")
+		cleanup()
+		return "", nil, errors.New("invalid path")
 	}
+	return dir, cleanup, nil
+}
+
+// Sync clones a git source and stores the snapshot of its skills (CAT-06);
+// a context is synchronized by SyncContext.
+func (s *Service) Sync(ctx context.Context, id uuid.UUID) (*Item, error) {
+	it, err := s.Get(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if it.Type == "context" {
+		return s.SyncContext(ctx, id)
+	}
+	if it.Type != "skill" || it.Source.Kind != "git" {
+		return nil, apperr.Unprocessable("not_git", "the item is not a git skill source")
+	}
+	dir, cleanup, err := s.cloneRepo(ctx, it, "skills-git-")
+	if err != nil {
+		_, _ = s.Pool.Exec(ctx, `UPDATE catalog_items SET status = 'error', status_reason = $2 WHERE id = $1`, id, err.Error())
+		return nil, apperr.Unprocessable("sync_failed", err.Error())
+	}
+	defer cleanup()
 	bundle, names, err := Pack(dir)
 	if err != nil {
 		_, _ = s.Pool.Exec(ctx, `UPDATE catalog_items SET status = 'error', status_reason = $2 WHERE id = $1`, id, "no directory "+it.Source.Path)
@@ -185,7 +205,7 @@ func (s *Service) Sync(ctx context.Context, id uuid.UUID) (*Item, error) {
 
 // SyncAll synchronizes every git source (on schedule).
 func (s *Service) SyncAll(ctx context.Context) {
-	rows, err := s.Pool.Query(ctx, `SELECT id FROM catalog_items WHERE type = 'skill' AND source->>'kind' = 'git'`)
+	rows, err := s.Pool.Query(ctx, `SELECT id FROM catalog_items WHERE type IN ('skill','context') AND source->>'kind' = 'git'`)
 	if err != nil {
 		return
 	}
@@ -199,9 +219,10 @@ func (s *Service) SyncAll(ctx context.Context) {
 	rows.Close()
 	for _, id := range ids {
 		if _, err := s.Sync(ctx, id); err != nil {
-			slog.Warn("skills sync", "item", id, "err", err)
+			slog.Warn("catalog sync", "item", id, "err", err)
 		}
 	}
+	s.observeContextUsers(ctx)
 }
 
 // HookSecret is the secret of the push webhook of a git source.

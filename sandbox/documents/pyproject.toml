@@ -6,6 +6,7 @@ version = "0"
 requires-python = ">=3.13,<3.14"
 dependencies = [
     "charset-normalizer",
+    "croniter",
     "jinja2",
     "openpyxl",
     "pillow",

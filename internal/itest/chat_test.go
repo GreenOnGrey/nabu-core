@@ -523,7 +523,7 @@ func TestChatSkillsAndVoice(t *testing.T) {
 		if _, err := r.cat.Upload(ctx, it.ID, strings.NewReader(string(packSkills(t, skills)))); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := r.cat.Connect(ctx, uid, it.ID, ""); err != nil {
+		if _, err := r.cat.Connect(ctx, uid, it.ID, "", false); err != nil {
 			t.Fatal(err)
 		}
 		if published != nil && !*published {

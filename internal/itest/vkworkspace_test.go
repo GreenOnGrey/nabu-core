@@ -269,7 +269,7 @@ func TestVKWorkSpaceCollect(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := newUser(t, self)
-	if _, err := cat.Connect(ctx, a, item.ID, "vk-token"); err != nil {
+	if _, err := cat.Connect(ctx, a, item.ID, "vk-token", false); err != nil {
 		t.Fatal(err)
 	}
 	_ = s.Consent(ctx, a)
@@ -569,7 +569,7 @@ func TestMCPOAuthCatalog(t *testing.T) {
 
 	// OAUTH-06: the connection names the resource and the code challenge
 	uid := newUser(t, "oauth-"+uuid.NewString()[:6]+"@x.org")
-	res, err := cat.Connect(ctx, uid, item.ID, "")
+	res, err := cat.Connect(ctx, uid, item.ID, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -583,7 +583,7 @@ func TestMCPOAuthCatalog(t *testing.T) {
 	}
 	// OAUTH-11: a state of an MCP item does not complete the flow of a manual
 	// OAuth item.
-	manual, err := cat.Connect(ctx, uid, item.ID, "")
+	manual, err := cat.Connect(ctx, uid, item.ID, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -677,7 +677,7 @@ func TestCatalogNoInDevelopment(t *testing.T) {
 		t.Fatal(err)
 	}
 	uid := newUser(t, "nodev-"+uuid.NewString()[:6]+"@x.org")
-	if _, err := cat.Connect(ctx, uid, it.ID, ""); err != nil {
+	if _, err := cat.Connect(ctx, uid, it.ID, "", false); err != nil {
 		t.Fatalf("CAT-NODEV-01: %v", err)
 	}
 	items, _ := cat.ForUser(ctx, uid)

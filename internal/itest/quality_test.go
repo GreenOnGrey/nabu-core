@@ -106,7 +106,7 @@ func TestCollectQuality(t *testing.T) {
 		t.Fatal(err)
 	}
 	uid := newUser(t, "quality-"+uuid.NewString()[:6]+"@x.org")
-	if _, err := cat.Connect(ctx, uid, item.ID, "quality-token"); err != nil {
+	if _, err := cat.Connect(ctx, uid, item.ID, "quality-token", false); err != nil {
 		t.Fatal(err)
 	}
 	_ = s.Consent(ctx, uid)
