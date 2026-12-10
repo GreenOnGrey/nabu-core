@@ -85,7 +85,7 @@ func TestConnectionHealth(t *testing.T) {
 		t.Fatal(err)
 	}
 	uid := newUser(t, "health-"+uuid.NewString()[:6]+"@x.org")
-	if _, err := cat.Connect(ctx, uid, it.ID, "token-1234"); err != nil {
+	if _, err := cat.Connect(ctx, uid, it.ID, "token-1234", false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -179,7 +179,7 @@ func TestConnectionHealth(t *testing.T) {
 
 	// CAT-12, CAT-13: the user connects the item again — the refusal is cleared
 	// and the version opens the session with the new access
-	if _, err := cat.Connect(ctx, uid, it.ID, "token-5678"); err != nil {
+	if _, err := cat.Connect(ctx, uid, it.ID, "token-5678", false); err != nil {
 		t.Fatal(err)
 	}
 	if renewed := userItem(it.ID); renewed.NeedsReconnect || renewed.AccessState != "no_expiry" {
@@ -196,7 +196,7 @@ func TestConnectionHealth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := cat.Connect(ctx, uid, shared.ID, ""); err != nil {
+	if _, err := cat.Connect(ctx, uid, shared.ID, "", false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := pool.Exec(ctx, `UPDATE user_connections SET expires_at = now() + interval '1 hour', auth_error_at = now() WHERE user_id = $1 AND item_id = $2`, uid, shared.ID); err != nil {
@@ -270,7 +270,7 @@ func TestSessionMCPRetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.cat.Connect(ctx, uid, it.ID, "token-1234"); err != nil {
+	if _, err := r.cat.Connect(ctx, uid, it.ID, "token-1234", false); err != nil {
 		t.Fatal(err)
 	}
 	say := func(text string) {
@@ -335,7 +335,7 @@ func TestSessionMCPReconnect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.cat.Connect(ctx, uid, it.ID, "token-1234"); err != nil {
+	if _, err := r.cat.Connect(ctx, uid, it.ID, "token-1234", false); err != nil {
 		t.Fatal(err)
 	}
 	say := func(text string) {
@@ -359,7 +359,7 @@ func TestSessionMCPReconnect(t *testing.T) {
 		t.Fatalf("a refused access reopened the session: %d", len(r.op.opened))
 	}
 	// the user connects the item again: the version grows and the next turn opens the session
-	if _, err := r.cat.Connect(ctx, uid, it.ID, "token-5678"); err != nil {
+	if _, err := r.cat.Connect(ctx, uid, it.ID, "token-5678", false); err != nil {
 		t.Fatal(err)
 	}
 	say("три")

@@ -45,7 +45,7 @@ func (s *Service) Routes(r chi.Router) {
 				return err
 			}
 		}
-		res, err := s.Connect(r.Context(), p.UserID, id, in.Token)
+		res, err := s.Connect(r.Context(), p.UserID, id, in.Token, r.URL.Query().Get("replace") == "1")
 		if err != nil {
 			return err
 		}

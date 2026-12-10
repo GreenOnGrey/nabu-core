@@ -64,6 +64,26 @@ const (
 // ErrOutside is a path outside the working copy (RUN-04).
 var ErrOutside = errors.New("path_outside_workspace")
 
+// ErrContextReadOnly is a write into the tree of the connected context
+// (FTR.NAB.CMN-0011 R6): the source of truth is the repository.
+var ErrContextReadOnly = errors.New("context_read_only")
+
+// inContextDir reports whether an absolute path of the workspace is inside
+// context/. The path is already resolved (Resolve), so «/work/context/x» and
+// «./context/x» cannot pass as something else (FTR.NAB.CMN-0011 A5).
+func (w *Workspace) inContextDir(abs string) bool {
+	root, err := filepath.Abs(w.Root)
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(filepath.Clean(root), filepath.Clean(abs))
+	if err != nil {
+		return false
+	}
+	rel = filepath.ToSlash(rel)
+	return rel == "context" || strings.HasPrefix(rel, "context/")
+}
+
 // Resolve maps a path relative to the checkout (or "/"-rooted inside it) to
 // an absolute path, refusing ".." escapes and symlinks that lead outside —
 // also for files that do not exist yet. An absolute path under the root, as
@@ -161,6 +181,8 @@ func (w *Workspace) Handler() http.Handler {
 			}
 			if err := fn(rw, r); err != nil {
 				switch {
+				case errors.Is(err, ErrContextReadOnly):
+					wsErr(rw, http.StatusForbidden, "context_read_only", "the connected context is read-only: change it in its repository")
 				case errors.Is(err, ErrOutside):
 					wsErr(rw, http.StatusForbidden, "path_outside_workspace", "the path is outside the working copy")
 				case errors.Is(err, fs.ErrNotExist):
@@ -348,6 +370,9 @@ func (w *Workspace) write(rw http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	if w.inContextDir(p) {
+		return ErrContextReadOnly
+	}
 	b, err := base64.StdEncoding.DecodeString(req.Content)
 	if err != nil {
 		return errors.New("content must be base64")
@@ -366,6 +391,9 @@ func (w *Workspace) mkdir(rw http.ResponseWriter, r *http.Request) error {
 	_, p, err := w.resolveReq(r)
 	if err != nil {
 		return err
+	}
+	if w.inContextDir(p) {
+		return ErrContextReadOnly
 	}
 	if err := os.MkdirAll(p, 0o755); err != nil {
 		return err

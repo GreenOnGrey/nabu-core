@@ -179,7 +179,7 @@ func TestCatalogTools(t *testing.T) {
 	if _, err := cat.Check(ctx, gi.ID, "tools-admin@x.org", admin); !hasCode(err, "catalog_check_needs_connection") {
 		t.Fatalf("not connected: %v", err)
 	}
-	if _, err := cat.Connect(ctx, admin, gi.ID, "admin-token"); err != nil {
+	if _, err := cat.Connect(ctx, admin, gi.ID, "admin-token", false); err != nil {
 		t.Fatal(err)
 	}
 	if gi, err = cat.Check(ctx, gi.ID, "tools-admin@x.org", admin); err != nil || sent["Authorization"] != "Bearer admin-token" || len(gi.Tools) != 3 {
@@ -228,7 +228,7 @@ func TestMCPProxyFiles(t *testing.T) {
 	}
 	uid := newUser(t, "files@x.org")
 	other := newUser(t, "files-other@x.org")
-	if _, err := cat.Connect(ctx, uid, it.ID, ""); err != nil {
+	if _, err := cat.Connect(ctx, uid, it.ID, "", false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := sp.Put(ctx, uid, "docs/a.pdf", strings.NewReader("%PDF-a"), 6, "agent"); err != nil {
@@ -453,7 +453,7 @@ func TestMCPProxyHoldAndMetrics(t *testing.T) {
 		t.Fatal(err)
 	}
 	uid := newUser(t, "hold@x.org")
-	if _, err := cat.Connect(ctx, uid, it.ID, ""); err != nil {
+	if _, err := cat.Connect(ctx, uid, it.ID, "", false); err != nil {
 		t.Fatal(err)
 	}
 	var held []string
@@ -619,7 +619,7 @@ func TestMCPProxyResults(t *testing.T) {
 		t.Fatalf("saved item: %+v", it)
 	}
 	uid := newUser(t, "results@x.org")
-	if _, err := cat.Connect(ctx, uid, it.ID, ""); err != nil {
+	if _, err := cat.Connect(ctx, uid, it.ID, "", false); err != nil {
 		t.Fatal(err)
 	}
 	r := chi.NewRouter()

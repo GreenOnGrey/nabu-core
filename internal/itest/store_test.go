@@ -544,7 +544,7 @@ func TestClientsAndRuns(t *testing.T) {
 		t.Fatal(err)
 	}
 	uid := newUser(t, "c1@x.org")
-	if _, err := cat.Connect(ctx, uid, it.ID, ""); err != nil {
+	if _, err := cat.Connect(ctx, uid, it.ID, "", false); err != nil {
 		t.Fatal(err)
 	}
 	sm, err := cat.ForSession(ctx, uid, "web", "", time.Hour)

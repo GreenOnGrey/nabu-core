@@ -184,9 +184,15 @@ func walkTar(bundle []byte, fn func(name string, data []byte)) error {
 // SessionSkills returns the snapshot of a session with skills from several
 // items: one snapshot as is, several merged into one stored in S3 under its
 // own hash, so the operator receives one bundle (FTR.NAB.CHAT-0001 R5). The
-// names are deduplicated.
+// names are deduplicated. A skill of a context lives in a subdirectory of the
+// snapshot (FTR.NAB.CMN-0011 A2): the merged bundle strips that prefix, so
+// the operator copies skills from the root as before.
 func (s *Service) SessionSkills(ctx context.Context, m *SessionMCP) (string, []string, error) {
-	parts := map[string][]string{} // snapshot → names
+	type part struct {
+		hash, prefix string
+		names        []string
+	}
+	parts := map[string]*part{}
 	var names []string
 	seen := map[string]bool{}
 	for _, n := range m.Skills {
@@ -196,29 +202,37 @@ func (s *Service) SessionSkills(ctx context.Context, m *SessionMCP) (string, []s
 		}
 		seen[n] = true
 		names = append(names, n)
-		parts[h] = append(parts[h], n)
+		prefix := m.SkillPrefixes[n]
+		key := h + "\x00" + prefix
+		if parts[key] == nil {
+			parts[key] = &part{hash: h, prefix: prefix}
+		}
+		parts[key].names = append(parts[key].names, n)
 	}
 	if len(parts) == 0 {
 		return "", nil, nil
 	}
 	sort.Strings(names)
 	if len(parts) == 1 {
-		for h := range parts {
-			return h, names, nil
+		for _, p := range parts {
+			if p.prefix == "" {
+				return p.hash, names, nil
+			}
 		}
 	}
-	hashes := make([]string, 0, len(parts))
-	for h := range parts {
-		sort.Strings(parts[h])
-		hashes = append(hashes, h)
+	keys := make([]string, 0, len(parts))
+	for k := range parts {
+		sort.Strings(parts[k].names)
+		keys = append(keys, k)
 	}
-	sort.Strings(hashes)
-	var key strings.Builder
-	for _, h := range hashes {
-		key.WriteString(h + "=" + strings.Join(parts[h], ",") + ";")
+	sort.Strings(keys)
+	var keyb strings.Builder
+	for _, k := range keys {
+		p := parts[k]
+		keyb.WriteString(p.hash + "#" + p.prefix + "=" + strings.Join(p.names, ",") + ";")
 	}
 	cache.mu.Lock()
-	if h, ok := cache.merged[key.String()]; ok {
+	if h, ok := cache.merged[keyb.String()]; ok {
 		cache.mu.Unlock()
 		return h, names, nil
 	}
@@ -232,18 +246,26 @@ func (s *Service) SessionSkills(ctx context.Context, m *SessionMCP) (string, []s
 		data []byte
 	}
 	var files []file
-	for _, h := range hashes {
-		b, err := s.Bundle(ctx, h)
+	for _, k := range keys {
+		p := parts[k]
+		b, err := s.Bundle(ctx, p.hash)
 		if err != nil {
 			return "", nil, err
 		}
 		want := map[string]bool{}
-		for _, n := range parts[h] {
+		for _, n := range p.names {
 			want[n] = true
 		}
 		if err := walkTar(b, func(name string, data []byte) {
-			if top, _, _ := strings.Cut(name, "/"); want[top] {
-				files = append(files, file{name, data})
+			rel := name
+			if p.prefix != "" {
+				if !strings.HasPrefix(name, p.prefix+"/") {
+					return
+				}
+				rel = strings.TrimPrefix(name, p.prefix+"/")
+			}
+			if top, _, _ := strings.Cut(rel, "/"); want[top] {
+				files = append(files, file{rel, data})
 			}
 		}); err != nil {
 			return "", nil, err
@@ -270,7 +292,7 @@ func (s *Service) SessionSkills(ctx context.Context, m *SessionMCP) (string, []s
 		return "", nil, err
 	}
 	cache.mu.Lock()
-	cache.merged[key.String()] = hash
+	cache.merged[keyb.String()] = hash
 	cache.mu.Unlock()
 	return hash, names, nil
 }

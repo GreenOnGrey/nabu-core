@@ -355,7 +355,7 @@ func TestCollect(t *testing.T) {
 		t.Fatal(err)
 	}
 	a, b := newUser(t, "col-a@x.org"), newUser(t, "col-b@x.org")
-	if _, err := cat.Connect(ctx, a, item.ID, "gmail-token-of-a"); err != nil {
+	if _, err := cat.Connect(ctx, a, item.ID, "gmail-token-of-a", false); err != nil {
 		t.Fatal(err)
 	}
 	_ = s.Consent(ctx, a)
@@ -857,7 +857,7 @@ func TestCollect(t *testing.T) {
 
 	// TASK-13: the history of a first collection takes only its share of the pool — a batch over it goes back to the queue.
 	uc := newUser(t, "col-c@x.org")
-	if _, err := cat.Connect(ctx, uc, item.ID, "gmail-token-of-a"); err != nil {
+	if _, err := cat.Connect(ctx, uc, item.ID, "gmail-token-of-a", false); err != nil {
 		t.Fatal(err)
 	}
 	_ = s.Consent(ctx, uc)
@@ -1288,7 +1288,7 @@ func TestCollectStall(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := newUser(t, "stall-a@x.org")
-	if _, err := cat.Connect(ctx, a, item.ID, "gmail-token-of-stall"); err != nil {
+	if _, err := cat.Connect(ctx, a, item.ID, "gmail-token-of-stall", false); err != nil {
 		t.Fatal(err)
 	}
 	_ = s.Consent(ctx, a)
@@ -1428,7 +1428,7 @@ func TestCMT22RefusalsStall(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := newUser(t, "refusals-a@x.org")
-	if _, err := cat.Connect(ctx, a, item.ID, "gmail-token-of-refusals"); err != nil {
+	if _, err := cat.Connect(ctx, a, item.ID, "gmail-token-of-refusals", false); err != nil {
 		t.Fatal(err)
 	}
 	_ = s.Consent(ctx, a)

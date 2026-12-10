@@ -200,6 +200,15 @@ func (e *Engine) personalRequest(ctx context.Context, u *users.User, conv uuid.U
 		titles = append(titles, s.Description)
 	}
 	req.Skills = e.sessionSkills(ctx, cat)
+	// FTR.NAB.CMN-0011: the tree of the connected context is the read-only
+	// context/ of the space, and its card follows the persona (arch A3, A4, A7).
+	card := ""
+	if cat.Context != nil {
+		card = e.Catalog.ContextCard(ctx, cat.Context.Hash, cat.Context.InstructionsPath)
+		e.ensureContext(ctx, u.ID, cat.Context)
+	} else if e.Space != nil && e.Space.Enabled {
+		_ = e.Space.DropContext(ctx, u.ID)
+	}
 	if e.Space.Enabled {
 		wsID := space.WorkspaceID(u.ID)
 		call := e.Signer.Issue(jwt.Claims{Audience: jwt.AudCall, Workspace: wsID}, tokenTTL)
@@ -210,7 +219,26 @@ func (e *Engine) personalRequest(ctx context.Context, u *users.User, conv uuid.U
 	req.Subagents = e.Cfg.Subagents // FTR.NAB.CMN-0009 tech §2.1
 	p := Persona{User: u, Agent: ag, Memory: mem, Spaces: e.Space.Enabled, Now: time.Now(), Catalog: titles, Documents: cat.Documents}
 	req.SystemAppend = p.Instructions()
+	if card != "" {
+		req.SystemAppend += "\n\n" + card
+	}
 	return &built{req: req, persona: p, secrets: secrets, model: model, mcpHash: cat.Fingerprint, mcpRetry: cat.Retry}, nil
+}
+
+// ensureContext puts the snapshot of the connected context into the space
+// when it changed; an unreachable snapshot is not fatal (tech §6).
+func (e *Engine) ensureContext(ctx context.Context, uid uuid.UUID, ref *catalog.ContextRef) {
+	if e.Space == nil || !e.Space.Enabled || ref == nil || ref.Hash == "" {
+		return
+	}
+	b, err := e.Catalog.Bundle(ctx, ref.Hash)
+	if err != nil {
+		slog.WarnContext(ctx, "context: bundle", "err", err)
+		return
+	}
+	if err := e.Space.EnsureContext(ctx, uid, ref.Hash, ref.SyncedAt, b); err != nil {
+		slog.WarnContext(ctx, "context: space", "err", err)
+	}
 }
 
 func (e *Engine) bundle(hash string) func(ctx context.Context) ([]byte, error) {
