@@ -158,3 +158,13 @@ vulnerabilities:
       never as a service of Nabu; a long wildcard pattern compiles in quadratic
       time and ends one command of that agent.
     expired_at: 2026-12-31
+  # glibc of the Debian base (CVE-2026-136270): the fixed package is
+  # 2.41-12+deb13u6; it arrives with the next rebuild of the base image. Until
+  # then the finding is accepted: the sandbox runs as user 1000 without setuid
+  # programs, so the AT_SECURE escalation has no target inside it.
+  - id: CVE-2026-136270
+    statement: >-
+      glibc of the Debian base: the fixed package comes with the next rebuild of
+      the image; the sandbox runs as user 1000 and has no setuid programs, so
+      the AT_SECURE escalation has no target.
+    expired_at: 2026-12-31
