@@ -5,6 +5,7 @@ package space
 import (
 	"context"
 	"log/slog"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/GreenOnGrey/nabu-core/internal/platform/jwt"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/k8s"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/metrics"
+	"github.com/GreenOnGrey/nabu-core/internal/platform/postgres"
 	"github.com/GreenOnGrey/nabu-core/internal/proxies"
 	"github.com/GreenOnGrey/nabu-core/internal/sandboxprofile"
 )
@@ -119,6 +121,8 @@ func (m *Sandboxes) Ensure(ctx context.Context, uid uuid.UUID) error {
 	}
 	man := m.manifest(uid, prof)
 	ps.apply(man)
+	// the workspace of a user is stable: the reason of its previous start is not this one
+	m.clearStartError(ctx, WorkspaceID(uid))
 	err = m.K8s.CreatePod(ctx, m.Cfg.Namespace, man)
 	if err != nil && !k8s.Conflict(err) {
 		_, _ = m.Pool.Exec(ctx, `UPDATE spaces SET state = 'sleeping', pod = NULL, state_changed_at = now() WHERE user_id = $1`, uid)
@@ -310,13 +314,16 @@ func (m *Sandboxes) Reap(ctx context.Context) {
 				continue
 			}
 			if reason == "" {
-				reason = "timeout"
+				reason = StartTimeout
 			}
 			prof, kind := p.Metadata.Labels["nabu.io/profile"], sandboxprofile.KindBuiltin
 			if m.Profiles != nil && prof != "" {
 				_ = m.Pool.QueryRow(ctx, `SELECT kind FROM sandbox_profiles WHERE name = $1`, prof).Scan(&kind)
 			}
+			detail := podDetail(p)
 			metrics.SandboxStartFailures.WithLabelValues(prof, kind, reason).Inc()
+			m.RecordStartError(ctx, "", s.uid, reason, detail)
+			slog.ErrorContext(ctx, "sandbox did not start", "user_id", s.uid, "reason", reason, "detail", detail)
 			_ = m.K8s.DeletePod(ctx, m.Cfg.Namespace, PodName(s.uid), 0)
 		} else if p != nil || (s.state == "starting" && !s.stale) {
 			continue
@@ -330,15 +337,77 @@ func (m *Sandboxes) Reap(ctx context.Context) {
 	metrics.Sandboxes.Set(float64(n))
 }
 
+// The reasons a workspace does not reach the relay (FTR.NAB.CMN-0008 R20, tech §7.10).
+const (
+	StartImagePull = "pull"        // the image does not pull
+	StartCrash     = "crash"       // the container failed
+	StartPodGone   = "pod_gone"    // the pod is gone
+	StartFetchCopy = "fetch_files" // the working copy of the run could not be fetched
+	StartTimeout   = "timeout"     // the relay was not reached in the wait
+)
+
+// knownStartReason reports a reason of the set: a sandbox names one of them.
+func knownStartReason(reason string) bool {
+	switch reason {
+	case StartImagePull, StartCrash, StartPodGone, StartFetchCopy, StartTimeout:
+		return true
+	}
+	return false
+}
+
+// SandboxStartError is a workspace that did not reach the relay: the reason names
+// the step that failed, so a run says what happened instead of calling a
+// workspace that is not there (FTR.NAB.CMN-0008 R20, tech §7.10).
+type SandboxStartError struct {
+	Workspace string
+	Reason    string
+	Detail    string
+}
+
+func (e *SandboxStartError) Error() string {
+	return "the workspace did not start: " + reasonText(e.Reason) + detailSuffix(e.Detail)
+}
+
+// reasonText is the reason of a failed start for the answer of a run.
+func reasonText(reason string) string {
+	switch reason {
+	case StartImagePull:
+		return "its image does not pull"
+	case StartCrash:
+		return "its container failed"
+	case StartPodGone:
+		return "its pod is gone"
+	case StartFetchCopy:
+		return "its working copy could not be fetched"
+	case StartTimeout:
+		return "it did not connect to the relay in " + startWait.String()
+	}
+	return reason
+}
+
+func detailSuffix(detail string) string {
+	if detail == "" {
+		return ""
+	}
+	return " (" + detail + ")"
+}
+
+// The wait of a temporary sandbox for the relay: longer than the wait of a call,
+// because a cold pull of the image is not a failure (R20).
+const (
+	startWait = 120 * time.Second
+	startPoll = 300 * time.Millisecond
+)
+
 // startFailure is why a starting pod will not come up by itself: "pull" — the
 // image does not pull, "crash" — the container fails; "" — it may still start.
 func startFailure(p *k8s.Pod) string {
 	for _, st := range append(append([]k8s.ContainerStatus{}, p.Status.InitContainerStatuses...), p.Status.ContainerStatuses...) {
 		switch st.Waiting() {
 		case "ErrImagePull", "ImagePullBackOff", "InvalidImageName":
-			return "pull"
+			return StartImagePull
 		case "CrashLoopBackOff", "CreateContainerError", "RunContainerError":
-			return "crash"
+			return StartCrash
 		}
 	}
 	return ""
@@ -494,43 +563,164 @@ func (m *Sandboxes) StartEphemeral(ctx context.Context, workspaceID, runID, prof
 		out.Secrets = append(out.Secrets, t)
 		return t
 	}).apply(man)
+	// the reason of an earlier start is not about this one: a pod that fails in a
+	// moment reports its own, and the clear must not wipe it
+	m.clearStartError(ctx, workspaceID)
 	if err := m.K8s.CreatePod(ctx, m.Cfg.Namespace, man); err != nil && !k8s.Conflict(err) {
 		return EphemeralStarted{}, err
 	}
-	go m.watchEphemeral(context.WithoutCancel(ctx), name, workspaceID, prof)
+	if err := m.waitStart(ctx, name, workspaceID, prof); err != nil {
+		// the pod goes even when the context of the wait is gone, else it stays for good
+		m.StopEphemeral(context.WithoutCancel(ctx), workspaceID)
+		return EphemeralStarted{}, err
+	}
 	return out, nil
 }
 
-// watchEphemeral records how a temporary sandbox started (FTR.NAB.CMN-0008
-// R20, tech §7.10): the time until it connects to the relay, or why it did
-// not. A run that ends earlier deletes the pod, and the watch ends silently.
-func (m *Sandboxes) watchEphemeral(ctx context.Context, pod, workspaceID string, prof sandboxprofile.Profile) {
-	const every, limit = time.Second, 5 * time.Minute
-	started := time.Now()
-	for i := 1; time.Since(started) < limit; i++ {
-		time.Sleep(every)
-		var connected bool
-		_ = m.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workspace_connections WHERE workspace_id = $1)`, workspaceID).Scan(&connected)
-		if connected {
+// waitStart waits until the workspace reaches the relay. A pod that failed, or a
+// reason the sandbox itself reported before it exited, ends the wait at once: a
+// run must not spend its turn on calls of a workspace that is not there
+// (FTR.NAB.CMN-0008 R20).
+func (m *Sandboxes) waitStart(ctx context.Context, pod, workspaceID string, prof sandboxprofile.Profile) error {
+	started, deadline, seen := time.Now(), time.Now().Add(startWait), false
+	for i := 1; ; i++ {
+		if m.connected(ctx, workspaceID) {
 			metrics.SandboxStartSeconds.WithLabelValues(prof.Name, prof.Kind, "runbox").Observe(time.Since(started).Seconds())
-			return
+			m.clearStartError(ctx, workspaceID)
+			return nil
 		}
-		if i%5 != 0 {
-			continue
+		if reason, detail, ok := m.startError(ctx, workspaceID); ok {
+			return m.failStart(ctx, workspaceID, prof, reason, detail)
 		}
-		p, err := m.K8s.GetPod(ctx, m.Cfg.Namespace, pod)
-		if err != nil {
-			continue
+		// the pod is read less often than the connection: a start takes seconds, and a
+		// pod the API has not shown yet is not a pod that is gone
+		if i%5 == 0 {
+			p, err := m.K8s.GetPod(ctx, m.Cfg.Namespace, pod)
+			switch {
+			case err == nil && p == nil && seen:
+				return m.failStart(ctx, workspaceID, prof, StartPodGone, "the pod of the run is gone")
+			case err == nil && p != nil:
+				seen = true
+				if reason := startFailure(p); reason != "" {
+					return m.failStart(ctx, workspaceID, prof, reason, podDetail(p))
+				}
+				if p.Status.Phase == "Failed" {
+					return m.failStart(ctx, workspaceID, prof, StartCrash, podDetail(p))
+				}
+			}
 		}
-		if p == nil {
-			return
+		if time.Now().After(deadline) {
+			return m.failStart(ctx, workspaceID, prof, StartTimeout, m.podDetailOf(ctx, pod))
 		}
-		if reason := startFailure(p); reason != "" {
-			metrics.SandboxStartFailures.WithLabelValues(prof.Name, prof.Kind, reason).Inc()
-			return
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(startPoll):
 		}
 	}
-	metrics.SandboxStartFailures.WithLabelValues(prof.Name, prof.Kind, "timeout").Inc()
+}
+
+// podDetailOf is the last state of the pod, when it can be read: the wait says
+// what the pod was doing when the time ran out.
+func (m *Sandboxes) podDetailOf(ctx context.Context, pod string) string {
+	p, err := m.K8s.GetPod(ctx, m.Cfg.Namespace, pod)
+	if err != nil || p == nil {
+		return ""
+	}
+	return podDetail(p)
+}
+
+// podDetail is the last word of the pod about itself: its phase and the state of
+// its containers, clipped for the answer of a run.
+func podDetail(p *k8s.Pod) string {
+	var parts []string
+	if p.Status.Phase != "" && p.Status.Phase != "Pending" && p.Status.Phase != "Running" {
+		parts = append(parts, "phase "+p.Status.Phase)
+	}
+	statuses := append(append([]k8s.ContainerStatus{}, p.Status.InitContainerStatuses...), p.Status.ContainerStatuses...)
+	for _, st := range statuses {
+		switch {
+		case st.Waiting() != "":
+			parts = append(parts, st.Name+" "+st.Waiting())
+		default:
+			if code, ok := st.Exited(); ok && code != 0 {
+				parts = append(parts, st.Name+" exit "+strconv.Itoa(code))
+			}
+		}
+	}
+	return clipDetail(strings.Join(parts, ", "))
+}
+
+// clipDetail keeps the detail of a failed start short: it reaches an answer and a log line.
+func clipDetail(s string) string {
+	if r := []rune(s); len(r) > 200 {
+		return string(r[:200]) + "…"
+	}
+	return s
+}
+
+// connected reports a workspace that reached the relay.
+func (m *Sandboxes) connected(ctx context.Context, workspaceID string) bool {
+	var ok bool
+	_ = m.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workspace_connections WHERE workspace_id = $1)`, workspaceID).Scan(&ok)
+	return ok
+}
+
+// startError is the reason a sandbox reported for itself before it exited.
+func (m *Sandboxes) startError(ctx context.Context, workspaceID string) (reason, detail string, ok bool) {
+	err := m.Pool.QueryRow(ctx, `SELECT reason, detail FROM sandbox_start_errors WHERE workspace_id = $1`, workspaceID).Scan(&reason, &detail)
+	if err != nil && !postgres.IsNoRows(err) {
+		slog.WarnContext(ctx, "sandbox start: the reason was not read", "workspace", workspaceID, "err", err)
+	}
+	return reason, detail, err == nil
+}
+
+// RunWorkspaceID is the workspace of a run: a temporary sandbox.
+func RunWorkspaceID(run string) string { return "run-" + run }
+
+// RecordStartError keeps the reason of a sandbox that did not come up: the signal
+// of the sandbox (a run or a user) and the reaper of a personal space call it. A
+// reason outside the set is not kept: nobody would know what it means.
+func (m *Sandboxes) RecordStartError(ctx context.Context, runID string, uid uuid.UUID, reason, detail string) {
+	workspace := WorkspaceID(uid)
+	if runID != "" {
+		workspace = RunWorkspaceID(runID)
+	} else if uid == uuid.Nil {
+		return
+	}
+	if !knownStartReason(reason) {
+		slog.WarnContext(ctx, "sandbox start: unknown reason", "workspace", workspace, "reason", reason)
+		return
+	}
+	if _, err := m.Pool.Exec(ctx, `INSERT INTO sandbox_start_errors (workspace_id, reason, detail) VALUES ($1,$2,$3)
+		ON CONFLICT (workspace_id) DO UPDATE SET reason = EXCLUDED.reason, detail = EXCLUDED.detail, created_at = now()`,
+		workspace, reason, clipDetail(detail)); err != nil {
+		slog.WarnContext(ctx, "sandbox start: the reason was not kept", "workspace", workspace, "err", err)
+	}
+}
+
+// recordStartError keeps the reason by the workspace id the caller already has.
+func (m *Sandboxes) recordStartError(ctx context.Context, workspaceID, reason, detail string) {
+	if _, err := m.Pool.Exec(ctx, `INSERT INTO sandbox_start_errors (workspace_id, reason, detail) VALUES ($1,$2,$3)
+		ON CONFLICT (workspace_id) DO UPDATE SET reason = EXCLUDED.reason, detail = EXCLUDED.detail, created_at = now()`,
+		workspaceID, reason, clipDetail(detail)); err != nil {
+		slog.WarnContext(ctx, "sandbox start: the reason was not kept", "workspace", workspaceID, "err", err)
+	}
+}
+
+func (m *Sandboxes) clearStartError(ctx context.Context, workspaceID string) {
+	if _, err := m.Pool.Exec(ctx, `DELETE FROM sandbox_start_errors WHERE workspace_id = $1`, workspaceID); err != nil {
+		slog.WarnContext(ctx, "sandbox start: the reason was not cleared", "workspace", workspaceID, "err", err)
+	}
+}
+
+// failStart records the reason, counts it and answers the run.
+func (m *Sandboxes) failStart(ctx context.Context, workspaceID string, prof sandboxprofile.Profile, reason, detail string) error {
+	m.recordStartError(ctx, workspaceID, reason, detail)
+	metrics.SandboxStartFailures.WithLabelValues(prof.Name, prof.Kind, reason).Inc()
+	slog.ErrorContext(ctx, "sandbox did not start", "workspace", workspaceID, "pod", ephemeralPod(workspaceID),
+		"reason", reason, "detail", detail)
+	return &SandboxStartError{Workspace: workspaceID, Reason: reason, Detail: clipDetail(detail)}
 }
 
 // StopEphemeral deletes a temporary sandbox.

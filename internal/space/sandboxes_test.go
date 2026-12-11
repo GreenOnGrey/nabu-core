@@ -2,6 +2,7 @@ package space
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -62,6 +63,45 @@ func TestSandboxManifestLegacy(t *testing.T) {
 	c := spec["containers"].([]map[string]any)[0]
 	if c["image"] != m.Cfg.Image || c["command"] != nil {
 		t.Fatalf("RUN-08: %v", c)
+	}
+}
+
+// FTR.NAB.CMN-0008 R20: the reason of a failed start is the answer of the run, and
+// the detail says what the pod was doing.
+func TestSandboxStartError(t *testing.T) {
+	for reason, want := range map[string]string{
+		"pull":        "its image does not pull",
+		"crash":       "its container failed",
+		"pod_gone":    "its pod is gone",
+		"fetch_files": "its working copy could not be fetched",
+	} {
+		if got := (&SandboxStartError{Reason: reason}).Error(); !strings.Contains(got, want) {
+			t.Errorf("%s: %q", reason, got)
+		}
+	}
+	if got := (&SandboxStartError{Reason: "timeout", Detail: "phase Failed"}).Error(); !strings.Contains(got, "relay") || !strings.Contains(got, "phase Failed") {
+		t.Errorf("a timeout names the wait and the detail: %q", got)
+	}
+
+	var p k8s.Pod
+	raw := `{"status":{"phase":"Failed","initContainerStatuses":[{"name":"fetch","state":{"terminated":{"exitCode":3}}}],
+		"containerStatuses":[{"name":"sandbox","state":{"waiting":{"reason":"CrashLoopBackOff"}}}]}}`
+	if err := json.Unmarshal([]byte(raw), &p); err != nil {
+		t.Fatal(err)
+	}
+	got := podDetail(&p)
+	for _, want := range []string{"phase Failed", "fetch exit 3", "sandbox CrashLoopBackOff"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("podDetail: %q lacks %q", got, want)
+		}
+	}
+	// a running pod says nothing: the wait answers with the timeout alone
+	var running k8s.Pod
+	if err := json.Unmarshal([]byte(`{"status":{"phase":"Running"}}`), &running); err != nil {
+		t.Fatal(err)
+	}
+	if got := podDetail(&running); got != "" {
+		t.Errorf("a running pod: %q", got)
 	}
 }
 
