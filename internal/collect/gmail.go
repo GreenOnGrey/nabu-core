@@ -42,6 +42,19 @@ func (g *Gmail) ReadCall(_ string, t Thread) ToolCall {
 	return ToolCall{Tool: "get_thread", Args: map[string]any{"threadId": t.Key, "messageFormat": "FULL_CONTENT"}}
 }
 
+// ReadIdentifiers reads the messages of a thread the answer names: the thread of the call
+// is the thread of each message (FTR.NAB.CMN-0003 decision 66).
+func (g *Gmail) ReadIdentifiers(tool string, args, answer json.RawMessage) []Identifier {
+	if tool != "get_thread" {
+		return nil
+	}
+	var a struct {
+		ThreadID string `json:"threadId"`
+	}
+	_ = json.Unmarshal(args, &a)
+	return identifiersOf(answer, a.ThreadID)
+}
+
 // ThreadOf reads threadId of a get_thread call.
 func (g *Gmail) ThreadOf(tool string, args json.RawMessage) (string, bool) {
 	if tool != "get_thread" {

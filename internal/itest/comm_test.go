@@ -110,7 +110,7 @@ func TestCommIsolation(t *testing.T) {
 	}
 
 	// ISO-01: a connection that did not name the user sees nothing.
-	for _, table := range []string{"comm_notes", "comm_note_messages", "comm_note_tags", "comm_people", "comm_topics", "commitments", "comm_tombstones"} {
+	for _, table := range []string{"comm_notes", "comm_note_messages", "comm_note_tags", "comm_people", "comm_topics", "commitments", "comm_tombstones", "comm_batch_reads"} {
 		var n int
 		if err := s.Pool.QueryRow(ctx, "SELECT count(*) FROM "+table).Scan(&n); err != nil || n != 0 {
 			t.Fatalf("%s without a user: %d rows, %v", table, n, err)

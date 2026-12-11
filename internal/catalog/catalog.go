@@ -153,6 +153,10 @@ type Service struct {
 	Files FileSnapshot
 	// Results moves result files of tools to the space (FTR.NAB.CHAT-0003 R10).
 	Results ResultStore
+	// MemoryRead records what a run of the collector has read (FTR.NAB.CMN-0003
+	// decision 66): the threads and the messages it may name later; nil — nothing is
+	// recorded, and the run may name only the batch.
+	MemoryRead func(ctx context.Context, uid, run, item uuid.UUID, tool string, args, answer json.RawMessage)
 	// MemoryRun checks a call of a run of the collector of communications
 	// (FTR.NAB.CMN-0003 tech §6.4): it returns the tools the run may see, or
 	// the reason the call is refused.
