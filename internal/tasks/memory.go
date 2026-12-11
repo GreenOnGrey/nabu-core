@@ -7,6 +7,7 @@ import (
 	"hash/fnv"
 	"net/http"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -114,10 +115,80 @@ type DigestWeekSettings struct {
 	Channel string `json:"channel"`
 }
 
-func defaultSettings(kind string) any {
+// collectIntervalSet is the set of the intervals of the collection (FTR.NAB.CMN-0003 R13).
+var collectIntervalSet = []string{"15m", "1h", "4h", "1d"}
+
+// CollectIntervals are the intervals of the collection an installation offers and the
+// default of a new task: the administrator sets them for the whole installation
+// (FTR.NAB.CMN-0003 R13), and the interface offers only those.
+type CollectIntervals struct {
+	Available []string `json:"availableIntervals"`
+	Default   string   `json:"defaultInterval"`
+}
+
+// CollectIntervalsSetting reads the setting: the set and the default of the stand, or
+// the built-in ones; a stored value outside the set is ignored.
+func (s *Service) CollectIntervalsSetting(ctx context.Context) CollectIntervals {
+	in := CollectIntervals{Available: collectIntervalSet, Default: "1h"}
+	var raw []byte
+	if err := s.Pool.QueryRow(ctx, `SELECT value FROM settings WHERE key = 'memory_collect'`).Scan(&raw); err == nil {
+		var stored CollectIntervals
+		if json.Unmarshal(raw, &stored) == nil && len(stored.Available) > 0 {
+			in = stored
+		}
+	}
+	return sanitizeIntervals(in)
+}
+
+// SetCollectIntervals saves the setting: an interval outside the set, an empty list and a
+// default outside the list are refused (FTR.NAB.CMN-0003 R13).
+func (s *Service) SetCollectIntervals(ctx context.Context, in CollectIntervals) (CollectIntervals, error) {
+	if len(in.Available) == 0 {
+		return CollectIntervals{}, apperr.Unprocessable("invalid_interval", "at least one interval is available").With("field", "availableIntervals")
+	}
+	for _, iv := range in.Available {
+		if !slices.Contains(collectIntervalSet, iv) {
+			return CollectIntervals{}, apperr.Unprocessable("invalid_interval", "interval is 15m, 1h, 4h or 1d").With("field", "availableIntervals")
+		}
+	}
+	if !slices.Contains(in.Available, in.Default) {
+		return CollectIntervals{}, apperr.Unprocessable("invalid_interval", "the default interval must be one of the available ones").With("field", "defaultInterval")
+	}
+	b, _ := json.Marshal(sanitizeIntervals(in))
+	if _, err := s.Pool.Exec(ctx, `INSERT INTO settings (key, value, updated_at) VALUES ('memory_collect', $1, now())
+		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`, b); err != nil {
+		return CollectIntervals{}, err
+	}
+	return sanitizeIntervals(in), nil
+}
+
+// sanitizeIntervals keeps the set in the supported order, drops what the code does not
+// know and falls back to the built-in default.
+func sanitizeIntervals(in CollectIntervals) CollectIntervals {
+	out := CollectIntervals{Available: []string{}}
+	seen := map[string]bool{}
+	for _, iv := range collectIntervalSet {
+		for _, have := range in.Available {
+			if have == iv && !seen[iv] {
+				seen[iv] = true
+				out.Available = append(out.Available, iv)
+			}
+		}
+	}
+	out.Default = in.Default
+	if len(out.Available) == 0 {
+		out.Available = collectIntervalSet
+	}
+	if !seen[out.Default] {
+		out.Default = out.Available[0]
+	}
+	return out
+}
+
+func (s *Service) defaultSettings(ctx context.Context, kind string) any {
 	switch kind {
 	case KindCollect:
-		return &CollectSettings{Sources: []SourceRef{}, Interval: "1h", Exclusions: Exclusions{Senders: []string{}, Folders: []string{}, Chats: []string{}},
+		return &CollectSettings{Sources: []SourceRef{}, Interval: s.CollectIntervalsSetting(ctx).Default, Exclusions: Exclusions{Senders: []string{}, Folders: []string{}, Chats: []string{}},
 			IncludeMuted: []string{}, Subordinates: Subordinates{People: []Subordinate{}}}
 	case KindDigestDay:
 		return &DigestDaySettings{Time: "09:00", Days: []int{1, 2, 3, 4, 5}, Channel: domain.ChannelWeb}
@@ -242,7 +313,7 @@ func (s *Service) cleanSubordinates(ctx context.Context, uid uuid.UUID, in []Sub
 // memoryPlan validates the settings of a memory task and gives its cron,
 // channel and the settings to store.
 func (s *Service) memoryPlan(ctx context.Context, uid uuid.UUID, kind string, raw json.RawMessage, cur json.RawMessage) (cronExpr, channel string, stored []byte, err error) {
-	set := defaultSettings(kind)
+	set := s.defaultSettings(ctx, kind)
 	for _, b := range []json.RawMessage{cur, raw} { // the patch replaces the fields it names
 		if len(b) > 0 && string(b) != "{}" {
 			if err := json.Unmarshal(b, set); err != nil {
@@ -271,6 +342,9 @@ func (s *Service) memoryPlan(ctx context.Context, uid uuid.UUID, kind string, ra
 	}
 	switch v := set.(type) {
 	case *CollectSettings:
+		if offered := s.CollectIntervalsSetting(ctx).Available; !slices.Contains(offered, v.Interval) {
+			return "", "", nil, apperr.Unprocessable("invalid_interval", "the installation offers the intervals "+strings.Join(offered, ", ")).With("field", "interval")
+		}
 		if cronExpr, err = CollectCron(uid, v.Interval, v.RoundTheClock); err != nil {
 			return
 		}
@@ -389,7 +463,7 @@ func (s *Service) memoryTask(ctx context.Context, uid uuid.UUID, short string) (
 	}
 	t, err := scanTask(s.Pool.QueryRow(ctx, `SELECT `+taskCols+taskFrom+` WHERE t.user_id = $1 AND t.kind = $2`, uid, kind))
 	if postgres.IsNoRows(err) {
-		b, _ := json.Marshal(defaultSettings(kind))
+		b, _ := json.Marshal(s.defaultSettings(ctx, kind))
 		return &MemoryTask{Kind: short, Status: "off", Settings: b}, nil, nil
 	}
 	if err != nil {
@@ -400,7 +474,7 @@ func (s *Service) memoryTask(ctx context.Context, uid uuid.UUID, short string) (
 		mt.Enabled, mt.Status = true, t.Status
 	}
 	// the stored settings over the defaults: a field added later has a value
-	set := defaultSettings(kind)
+	set := s.defaultSettings(ctx, kind)
 	_ = json.Unmarshal(t.Settings, set)
 	mt.Settings, _ = json.Marshal(set)
 	return mt, t, nil
@@ -589,6 +663,27 @@ func (s *Service) ResumeMemory(ctx context.Context, uid *uuid.UUID, pauseKind st
 	return n, nil
 }
 
+// AdminRoutes mounts the settings of the installation (/admin/api/v1): the intervals of
+// the collection (FTR.NAB.CMN-0003 R13).
+func (s *Service) AdminRoutes(r chi.Router) {
+	r.Get("/settings/memory-collect", httpx.Handler(func(w http.ResponseWriter, r *http.Request) error {
+		httpx.JSON(w, 200, s.CollectIntervalsSetting(r.Context()))
+		return nil
+	}))
+	r.Put("/settings/memory-collect", httpx.Handler(func(w http.ResponseWriter, r *http.Request) error {
+		var in CollectIntervals
+		if err := httpx.Decode(r, &in); err != nil {
+			return err
+		}
+		out, err := s.SetCollectIntervals(r.Context(), in)
+		if err != nil {
+			return err
+		}
+		httpx.JSON(w, 200, out)
+		return nil
+	}))
+}
+
 // MemoryRoutes mounts /memory-tasks (tech §3.2). allowed fails when the
 // memory of communications is not allowed in the instance.
 func (s *Service) MemoryRoutes(r chi.Router, allowed func(ctx context.Context) error) {
@@ -605,6 +700,17 @@ func (s *Service) MemoryRoutes(r chi.Router, allowed func(ctx context.Context) e
 			return err
 		}
 		httpx.JSON(w, 200, map[string]any{"items": l})
+		return nil
+	}))
+	// the intervals the installation offers: the interface shows only those (R13)
+	r.Get("/memory-tasks/intervals", httpx.Handler(func(w http.ResponseWriter, r *http.Request) error {
+		if _, err := httpx.MustPrincipal(r); err != nil {
+			return err
+		}
+		if err := allowed(r.Context()); err != nil {
+			return err
+		}
+		httpx.JSON(w, 200, s.CollectIntervalsSetting(r.Context()))
 		return nil
 	}))
 	r.Patch("/memory-tasks/{kind}", httpx.Handler(func(w http.ResponseWriter, r *http.Request) error {

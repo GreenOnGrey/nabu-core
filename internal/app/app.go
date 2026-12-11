@@ -696,6 +696,7 @@ func RunAPI(ctx context.Context, cfg *config.Config, version string) error {
 		c.services.AdminRoutes(r)
 		c.profiles.AdminRoutes(r)
 		c.proxies.AdminRoutes(r, c.proxyChecker)
+		c.tasks.AdminRoutes(r) // FTR.NAB.CMN-0003 R13: the intervals of the collection
 		c.pkgs.AdminRoutes(r)
 		c.clients.AdminRoutes(r)
 		c.ledger.AdminRoutes(r)
