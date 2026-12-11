@@ -113,6 +113,26 @@ func (v *VKWorkSpace) ReadPartCalls(source string, t Thread) []ToolCall {
 	return out
 }
 
+// ReadIdentifiers reads the messages and the discussions an answer of a read tool names
+// (FTR.NAB.CMN-0003 decision 66): the messages belong to the thread of the call.
+func (v *VKWorkSpace) ReadIdentifiers(tool string, args, answer json.RawMessage) []Identifier {
+	switch tool {
+	case vkListMsgs:
+		var a struct {
+			ChatSN string `json:"chat_sn"`
+		}
+		_ = json.Unmarshal(args, &a)
+		return identifiersOf(answer, a.ChatSN)
+	case vkMailThread:
+		var a struct {
+			ID string `json:"id"`
+		}
+		_ = json.Unmarshal(args, &a)
+		return identifiersOf(answer, a.ID)
+	}
+	return nil
+}
+
 // ThreadOf names the chat or the mail thread of a read call.
 func (v *VKWorkSpace) ThreadOf(tool string, args json.RawMessage) (string, bool) {
 	var a struct {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strconv"
 	"strings"
@@ -60,6 +61,23 @@ func (b *Batch) thread(key, dayKey string) *collect.Thread {
 		one = &b.Threads[i]
 	}
 	return one
+}
+
+// threadByKey is the thread of the batch by its key without the day: the latest day of
+// a key is the one the run works on (FTR.NAB.CMN-0003 decision 66).
+func (b *Batch) threadByKey(key string) *collect.Thread {
+	var out *collect.Thread
+	for i := range b.Threads {
+		t := &b.Threads[i]
+		// a discussion the answer named belongs to the day whose thread lists it
+		if slices.Contains(t.Parts, key) {
+			return t
+		}
+		if t.Key == key && (out == nil || t.DayKey > out.DayKey) {
+			out = t
+		}
+	}
+	return out
 }
 
 // threadOf is the thread of the batch that holds the message, or nil.
@@ -880,6 +898,79 @@ func (s *Service) AdapterOf(ctx context.Context, item uuid.UUID) (collect.Adapte
 	return collect.Get(*kind)
 }
 
+// ProxyRead records what a run of the collector has read: the messages of an answer and
+// the threads it named (FTR.NAB.CMN-0003 decision 66). The rows of a batch live with it.
+func (s *Service) ProxyRead(ctx context.Context, uid, run, item uuid.UUID, tool string, args, answer json.RawMessage) {
+	b, err := s.RunningBatch(ctx, uid, run)
+	if err != nil || b == nil || b.ItemID != item {
+		return
+	}
+	ad, ok := s.AdapterOf(ctx, item)
+	if !ok {
+		return
+	}
+	ids := ad.ReadIdentifiers(tool, args, answer)
+	if len(ids) == 0 {
+		return
+	}
+	if len(ids) > readIdentifiersMax {
+		ids = ids[:readIdentifiersMax]
+	}
+	kinds, values, keys := make([]string, len(ids)), make([]string, len(ids)), make([]string, len(ids))
+	for i, id := range ids {
+		kinds[i], values[i], keys[i] = "message", id.MessageID, id.ThreadKey
+		if id.MessageID == "" {
+			kinds[i], values[i] = "key", id.ThreadKey
+		}
+	}
+	// one statement for the whole answer: the agent waits for it, and a chat answer names a
+	// thousand messages
+	ctx, cancel := context.WithTimeout(ctx, readRecordTimeout)
+	defer cancel()
+	if err := s.as(ctx, uid, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `INSERT INTO comm_batch_reads (batch_id, user_id, kind, value, thread_key)
+			SELECT $1, $2, t.kind, t.value, t.thread_key FROM unnest($3::text[], $4::text[], $5::text[]) AS t(kind, value, thread_key)
+			ON CONFLICT DO NOTHING`, b.ID, uid, kinds, values, keys)
+		return err
+	}); err != nil {
+		slog.WarnContext(ctx, "collector: the read of the run was not kept", "batch", b.ID, "tool", tool, "err", err)
+	}
+}
+
+// readIdentifiersMax bounds what one answer records: a chat of a thousand messages is
+// read whole, and the run names the messages of it.
+const readIdentifiersMax = 2000
+
+// readRecordTimeout bounds the record of a read: the answer to the agent waits for it.
+const readRecordTimeout = 5 * time.Second
+
+// readKey reports a thread the run has read: the source answers with the threads of
+// other days and with discussions the batch did not list (FTR.NAB.CMN-0003 decision 66).
+func (s *Service) readKey(ctx context.Context, uid, batch uuid.UUID, key string) bool {
+	var ok bool
+	err := s.as(ctx, uid, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM comm_batch_reads WHERE batch_id = $1 AND kind = 'key' AND value = $2)`,
+			batch, key).Scan(&ok)
+	})
+	return err == nil && ok
+}
+
+// readMessage reports a message the run has read (FTR.NAB.CMN-0003 decision 66).
+func (s *Service) readMessage(ctx context.Context, uid, batch uuid.UUID, id string) bool {
+	_, ok := s.readMessageThread(ctx, uid, batch, id)
+	return ok
+}
+
+// readMessageThread is the thread of a message the run has read (FTR.NAB.CMN-0003 decision 66).
+func (s *Service) readMessageThread(ctx context.Context, uid, batch uuid.UUID, id string) (string, bool) {
+	var key string
+	err := s.as(ctx, uid, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT thread_key FROM comm_batch_reads WHERE batch_id = $1 AND kind = 'message' AND value = $2`,
+			batch, id).Scan(&key)
+	})
+	return key, err == nil && key != ""
+}
+
 // ProxyGuard checks a call a run of the collector makes through the MCP
 // proxy (tech §6.4, R26): the run is going, the item is the item of its
 // batch, the tool is a read tool of the adapter and the thread it reads is a
@@ -933,6 +1024,11 @@ func (s *Service) ProxyGuard(ctx context.Context, uid, run, item uuid.UUID, meth
 			}
 			return tools, ""
 		}
+	}
+	// a thread the run has read is part of its work: the source answers with discussions
+	// the batch did not list, and paging back reaches older days (FTR.NAB.CMN-0003 decision 66)
+	if s.readKey(ctx, uid, b.ID, key) {
+		return tools, ""
 	}
 	return refuse(b.sourceThreadRefusal(key))
 }

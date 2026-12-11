@@ -39,7 +39,7 @@ const rateLimitStop = "The source limits the rate of requests, and the wait for 
 // tool and names the wait. The proxy waits as the server says while the run has time, and calls again. A limit that
 // stays marks the batch: it fails without remembering its unread messages, and the next tick repeats it.
 func (s *Service) memoryRunCall(w http.ResponseWriter, r *http.Request, it *Item, headers map[string]string, body []byte,
-	id json.RawMessage, tool string, uid, run uuid.UUID, deadline time.Time) {
+	id json.RawMessage, tool string, args json.RawMessage, uid, run uuid.UUID, deadline time.Time) {
 	ctx := r.Context()
 	start := time.Now()
 	for {
@@ -64,6 +64,12 @@ func (s *Service) memoryRunCall(w http.ResponseWriter, r *http.Request, it *Item
 		if !limited {
 			copyAnswerHeaders(w, resp.header)
 			observe(it, tool, callResult(resp.status, isErr, nil), time.Since(start))
+			if !isErr && s.MemoryRead != nil {
+				// what the run has read outlives the answer: the threads and the messages it may name later
+				// (FTR.NAB.CMN-0003 decision 66). The text of the result is what the tool answered; the
+				// envelope around it names nothing.
+				s.MemoryRead(context.WithoutCancel(ctx), uid, run, it.ID, tool, args, json.RawMessage(text))
+			}
 			w.WriteHeader(resp.status)
 			_, _ = w.Write(resp.raw)
 			return

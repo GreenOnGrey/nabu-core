@@ -61,6 +61,19 @@ func (m *Mail) ReadCall(_ string, t Thread) ToolCall {
 	return ToolCall{Tool: mailThread, Args: args}
 }
 
+// ReadIdentifiers reads the messages of the thread an answer names: the thread of the call
+// is the thread of each message (FTR.NAB.CMN-0003 decision 66).
+func (m *Mail) ReadIdentifiers(tool string, args, answer json.RawMessage) []Identifier {
+	if tool != mailThread {
+		return nil
+	}
+	var a struct {
+		ThreadID string `json:"thread_id"`
+	}
+	_ = json.Unmarshal(args, &a)
+	return identifiersOf(answer, a.ThreadID)
+}
+
 // ThreadOf reads thread_id of a read_thread call.
 func (m *Mail) ThreadOf(tool string, args json.RawMessage) (string, bool) {
 	if tool != mailThread {
