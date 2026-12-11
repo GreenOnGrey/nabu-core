@@ -3,16 +3,24 @@
 package itest
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 
 	"github.com/GreenOnGrey/nabu-core/internal/pkgsignals"
+	"github.com/GreenOnGrey/nabu-core/internal/platform/jwt"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/mcp"
 	"github.com/GreenOnGrey/nabu-core/internal/sandboxprofile"
+	"github.com/GreenOnGrey/nabu-core/internal/space"
 )
 
 func profilesService() *sandboxprofile.Service {
@@ -25,7 +33,8 @@ func profilesService() *sandboxprofile.Service {
 func cleanSandboxTables(t *testing.T) {
 	t.Helper()
 	for _, q := range []string{`DELETE FROM sandbox_assignments`, `DELETE FROM sandbox_profiles`, `DELETE FROM package_signals`,
-		`DELETE FROM package_status`, `DELETE FROM package_status_log`, `DELETE FROM package_aliases WHERE NOT builtin`} {
+		`DELETE FROM package_status`, `DELETE FROM package_status_log`, `DELETE FROM package_aliases WHERE NOT builtin`,
+		`DELETE FROM sandbox_start_errors`} {
 		if _, err := pool.Exec(context.Background(), q); err != nil {
 			t.Fatal(err)
 		}
@@ -198,5 +207,77 @@ func TestPackageSignals(t *testing.T) {
 	}
 	if n, err := s.Purge(ctx); err != nil || n != 0 {
 		t.Fatalf("purge %d %v", n, err)
+	}
+}
+
+// SIG-14 (FTR.NAB.CMN-0008 R20, tech §7.10): a sandbox that could not fetch its
+// working copy reports why; the reason is kept by the workspace of the caller, so
+// the engine and the relay answer with it after the pod is gone.
+func TestSandboxStartErrorSignal(t *testing.T) {
+	ctx := context.Background()
+	cleanSandboxTables(t)
+	ps := profilesService()
+	signer := jwt.NewSigner("https://nabu.test", key)
+	s := &pkgsignals.Service{Pool: pool, Profiles: ps, Signer: signer,
+		StartFailure: (&space.Sandboxes{Pool: pool}).RecordStartError} // as app.go wires it
+	r := chi.NewRouter()
+	s.InternalRoutes(r)
+	hs := httptest.NewServer(r)
+	defer hs.Close()
+
+	send := func(tok string, reason, detail string) int {
+		b, _ := json.Marshal(map[string]any{"profile": "base", "startError": map[string]any{"reason": reason, "detail": detail}})
+		req, _ := http.NewRequest(http.MethodPost, hs.URL+"/internal/v1/sandbox/signals", bytes.NewReader(b))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	failure := func(workspace string) (string, string, bool) {
+		reason, detail, ok, err := (&space.RelayStore{Pool: pool}).Failure(ctx, workspace)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return reason, detail, ok
+	}
+
+	// a service run: the workspace is the one of the run
+	owner := newUser(t, "start-run-"+uuid.NewString()[:6]+"@example.com")
+	var runID uuid.UUID
+	if err := pool.QueryRow(ctx, `INSERT INTO runs (agent, user_id, status, input) VALUES ('memory-collector', $1, 'running', '{}') RETURNING id`, owner).Scan(&runID); err != nil {
+		t.Fatal(err)
+	}
+	runToken := sandboxprofile.RunToken(signer, runID.String(), time.Hour)
+	if code := send(runToken, "fetch_files", "the archive of the run is gone"); code != http.StatusNoContent {
+		t.Fatalf("a start failure of a run: %d", code)
+	}
+	if reason, detail, ok := failure("run-" + runID.String()); !ok || reason != "fetch_files" || !strings.Contains(detail, "archive") {
+		t.Fatalf("a start failure of a run: %q %q %v", reason, detail, ok)
+	}
+	// a reason the engine does not know is not kept
+	if code := send(runToken, "something-else", "x"); code != http.StatusNoContent {
+		t.Fatalf("an unknown reason: %d", code)
+	}
+	if reason, _, _ := failure("run-" + runID.String()); reason != "fetch_files" {
+		t.Fatalf("an unknown reason replaced the known one: %q", reason)
+	}
+
+	// a personal sandbox: the workspace of the user
+	uid := newUser(t, "start-"+uuid.NewString()[:6]+"@example.com")
+	userToken := signer.Issue(jwt.Claims{Audience: jwt.AudSandbox, Subject: "sandbox", User: uid.String()}, time.Hour)
+	if code := send(userToken, "fetch_files", "the space did not answer"); code != http.StatusNoContent {
+		t.Fatalf("a start failure of a sandbox: %d", code)
+	}
+	if reason, _, ok := failure("sandbox-" + uid.String()); !ok || reason != "fetch_files" {
+		t.Fatalf("a start failure of a sandbox: %q %v", reason, ok)
+	}
+	// a probe of a profile checks the image, it does not report a start
+	if code := send(sandboxprofile.ProbeToken(signer, "base", time.Hour), "fetch_files", "x"); code != http.StatusForbidden {
+		t.Fatalf("a probe reported a start failure: %d", code)
 	}
 }

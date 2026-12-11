@@ -31,6 +31,10 @@ type Store interface {
 	Ping(ctx context.Context, workspaceID, pod string) error
 	// Touch marks activity of the workspace (sandboxes sleep after idle, R7).
 	Touch(ctx context.Context, workspaceID string)
+	// Failure is why the workspace did not come up, when that is known
+	// (FTR.NAB.CMN-0001 R26, tech решение 34): the call answers at once instead of
+	// waiting.
+	Failure(ctx context.Context, workspaceID string) (reason, detail string, ok bool, err error)
 }
 
 // Config configures the relay.
@@ -264,9 +268,19 @@ func (s *Server) Connected(ctx context.Context, id string) bool {
 const forwardedHeader = "X-Nabu-Relay-Forwarded"
 
 func callErr(w http.ResponseWriter, status int, code, msg string) {
+	callErrReason(w, status, code, msg, "")
+}
+
+// callErrReason answers with the reason a workspace is not there: the agent tells
+// the user what failed instead of retrying the call (FTR.NAB.CMN-0001 R26).
+func callErrReason(w http.ResponseWriter, status int, code, msg, reason string) {
+	body := map[string]string{"error": code, "message": msg}
+	if reason != "" {
+		body["reason"] = reason
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]string{"error": code, "message": msg})
+	_ = json.NewEncoder(w).Encode(body)
 }
 
 func (s *Server) call(w http.ResponseWriter, r *http.Request) {
@@ -298,6 +312,15 @@ func (s *Server) call(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if c == nil {
+			// a workspace whose start failed is not coming: the call answers at once
+			// with the reason instead of waiting for the whole term (R20). The store
+			// reports a recent failure only, so a reason of a previous start does not
+			// keep a workspace that comes up now from connecting.
+			if reason, detail, ok, err := s.store.Failure(r.Context(), id); err == nil && ok {
+				metrics.WorkspaceCalls.WithLabelValues(op, "not_started").Inc()
+				callErrReason(w, http.StatusConflict, "workspace_not_connected", notStarted(reason, detail), reason)
+				return
+			}
 			if time.Now().After(deadline) {
 				metrics.WorkspaceCalls.WithLabelValues(op, "not_connected").Inc()
 				callErr(w, http.StatusConflict, "workspace_not_connected", "the workspace is not connected")
@@ -407,6 +430,15 @@ func (s *Server) do(w http.ResponseWriter, r *http.Request, c *conn, op string, 
 			}
 		}
 	}
+}
+
+// notStarted is the answer of a call of a workspace whose start failed.
+func notStarted(reason, detail string) string {
+	msg := "the workspace did not start: " + reason
+	if detail != "" {
+		msg += " (" + detail + ")"
+	}
+	return msg + "; report it to an administrator"
 }
 
 // forward passes a call to the relay pod that holds the workspace.

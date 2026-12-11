@@ -808,6 +808,9 @@ func RunWorker(ctx context.Context, cfg *config.Config) error {
 			IdleTimeout: cfg.SandboxIdleTimeout, RelayURL: cfg.RelaySandboxWSURL, APIURL: cfg.InternalURL, Exclude: cfg.SandboxExclude, TokenTTL: 7 * 24 * time.Hour,
 			InitImage: cfg.SandboxInitImage, PullSecrets: cfg.SandboxPullSecrets, EgressURL: cfg.EgressURL}, Profiles: c.profiles, Proxies: c.proxies}
 	}
+	if sandboxes != nil {
+		c.pkgs.StartFailure = sandboxes.RecordStartError // FTR.NAB.CMN-0008 R20: the reason of a start outlives the pod
+	}
 	hub := events.NewHub()
 	go hub.Listen(ctx, c.pool)
 	go c.registry.Listen(ctx, hub)
@@ -1175,8 +1178,10 @@ func RunCleaner(ctx context.Context, cfg *config.Config) error {
 		"run events":  `DELETE FROM run_events WHERE created_at < now() - interval '30 days'`,
 		// FTR.NAB.CMN-0008 R12
 		"package signals": `DELETE FROM package_signals WHERE day < current_date - 180`,
-		"connections":     `DELETE FROM workspace_connections WHERE last_ping_at < now() - interval '10 minutes'`,
-		"harness":         `DELETE FROM harness_sessions WHERE closed_at < now() - interval '30 days'`,
+		// FTR.NAB.CMN-0008 R20, FTR.NAB.CMN-0001 decision 34: the reason of a failed start
+		"sandbox starts": `DELETE FROM sandbox_start_errors WHERE created_at < now() - interval '1 day'`,
+		"connections":    `DELETE FROM workspace_connections WHERE last_ping_at < now() - interval '10 minutes'`,
+		"harness":        `DELETE FROM harness_sessions WHERE closed_at < now() - interval '30 days'`,
 	} {
 		tag, err := pool.Exec(ctx, q)
 		if err != nil {

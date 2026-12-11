@@ -92,6 +92,11 @@ type Signal struct {
 
 // Service records and reports signals.
 type Service struct {
+	// StartFailure records why a sandbox did not come up (FTR.NAB.CMN-0008 R20): the
+	// pod dies with its run, so the reason is kept where the engine and the relay
+	// read it. nil — the reason is lost.
+	StartFailure func(ctx context.Context, runID string, uid uuid.UUID, reason, detail string)
+
 	Pool     *pgxpool.Pool
 	Profiles *sandboxprofile.Service
 	Signer   *jwt.Signer
@@ -333,6 +338,13 @@ func (s *Service) InternalRoutes(r chi.Router) {
 				Ecosystem string `json:"ecosystem"`
 				Name      string `json:"name"`
 			} `json:"items"`
+			// StartError is why the sandbox did not come up: the pod is deleted with
+			// the run, so the reason is kept for the engine and the relay
+			// (FTR.NAB.CMN-0008 R20).
+			StartError *struct {
+				Reason string `json:"reason"`
+				Detail string `json:"detail"`
+			} `json:"startError"`
 		}
 		if err := httpx.DecodeMax(r, &in, 64<<10); err != nil {
 			return err
@@ -349,6 +361,10 @@ func (s *Service) InternalRoutes(r chi.Router) {
 		profile := in.Profile
 		if !utf8.ValidString(profile) || len(profile) > 40 || profile == "" {
 			profile = "base"
+		}
+		if in.StartError != nil && s.StartFailure != nil {
+			// the reason belongs to the workspace of the caller: a sandbox reports its own start
+			s.StartFailure(r.Context(), c.RunID, c.UserID, strings.TrimSpace(in.StartError.Reason), in.StartError.Detail)
 		}
 		for _, it := range in.Items {
 			if it.Ecosystem != PythonModule && it.Ecosystem != Command {

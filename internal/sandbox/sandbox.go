@@ -461,6 +461,8 @@ func Run(ctx context.Context, cfg Config) error {
 	s := New(cfg)
 	if !cfg.Ephemeral {
 		if err := s.Restore(ctx); err != nil {
+			slog.Error("restore", "err", err)
+			s.reportStartFailure(ctx, "fetch_files", err)
 			return err
 		}
 	}
@@ -470,7 +472,8 @@ func Run(ctx context.Context, cfg Config) error {
 		m, err := s.fetchFiles(ctx)
 		if err != nil {
 			slog.Error("working copy", "err", err)
-			os.Exit(3) // the engine ends the run with workspace_not_connected
+			s.reportStartFailure(ctx, "fetch_files", err) // the pod dies with the run: the reason must outlive it
+			os.Exit(3)                                    // the engine ends the run with workspace_not_connected
 		}
 		ws.Changes = func(ctx context.Context) (any, error) { return s.uploadChanges(ctx, m) }
 		ws.Changed = func() (bool, error) { return s.hasChanges(m) }
@@ -501,6 +504,35 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	slog.Info("final upload done")
 	return nil
+}
+
+// reportStartFailure tells the api why the sandbox could not come up: its pod is
+// deleted with the run, so the reason is kept where the engine and the relay read
+// it (FTR.NAB.CMN-0008 R20).
+func (s *Sandbox) reportStartFailure(ctx context.Context, reason string, failure error) {
+	tok := s.cfg.SandboxToken
+	if s.cfg.Ephemeral {
+		tok = s.cfg.RunToken
+	}
+	if tok == "" || s.cfg.APIURL == "" {
+		return
+	}
+	b, _ := json.Marshal(map[string]any{"profile": s.cfg.Profile,
+		"startError": map[string]string{"reason": reason, "detail": failure.Error()}})
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.cfg.APIURL+"/internal/v1/sandbox/signals", bytes.NewReader(b))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := s.http.Do(req)
+	if err != nil {
+		slog.Warn("start failure not reported", "err", err)
+		return
+	}
+	resp.Body.Close()
 }
 
 // reportMissing sends the modules and commands a command did not find to the

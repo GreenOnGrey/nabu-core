@@ -21,8 +21,9 @@ import (
 )
 
 type memStore struct {
-	mu sync.Mutex
-	m  map[string]string
+	mu     sync.Mutex
+	m      map[string]string
+	failed map[string]string // why a workspace did not start
 }
 
 func (s *memStore) Register(_ context.Context, id, _, pod string) error {
@@ -47,16 +48,30 @@ func (s *memStore) Lookup(_ context.Context, id string) (string, bool, error) {
 }
 func (s *memStore) Ping(context.Context, string, string) error { return nil }
 func (s *memStore) Touch(context.Context, string)              {}
+func (s *memStore) Failure(_ context.Context, id string) (reason, detail string, ok bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	reason, ok = s.failed[id]
+	return reason, "", ok, nil
+}
 
 func setup(t *testing.T) (*jwt.Signer, *httptest.Server, string) {
 	t.Helper()
+	signer, hs, _ := setupStore(t)
+	return signer, hs, "ws" + strings.TrimPrefix(hs.URL, "http") + "/v1/workspaces/connect"
+}
+
+// setupStore is setup with the store of the workspaces: a test names a failed start there.
+func setupStore(t *testing.T) (*jwt.Signer, *httptest.Server, *memStore) {
+	t.Helper()
 	signer := jwt.NewSigner("https://nabu", []byte("test-key"))
-	srv := NewServer(Config{Pod: "self", WaitConnect: 5 * time.Second, Reconnect: 2 * time.Second}, signer, &memStore{m: map[string]string{}})
+	store := &memStore{m: map[string]string{}, failed: map[string]string{}}
+	srv := NewServer(Config{Pod: "self", WaitConnect: 5 * time.Second, Reconnect: 2 * time.Second}, signer, store)
 	r := chi.NewRouter()
 	srv.Routes(r)
 	hs := httptest.NewServer(r)
 	t.Cleanup(hs.Close)
-	return signer, hs, "ws" + strings.TrimPrefix(hs.URL, "http") + "/v1/workspaces/connect"
+	return signer, hs, store
 }
 
 func connectWorkspace(t *testing.T, signer *jwt.Signer, wsURL, id string) (string, context.CancelFunc) {
@@ -165,6 +180,23 @@ func TestTokens(t *testing.T) {
 	other := signer.Issue(jwt.Claims{Audience: jwt.AudCall, Workspace: "other"}, time.Hour)
 	if r, _ := post(t, hs.URL+"/internal/v1/workspaces/x/v1/fs/read", other, map[string]string{}); r.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("call with another workspace's token: %d", r.StatusCode)
+	}
+}
+
+// RLY-07 (FTR.NAB.CMN-0001 tech решение 34): a workspace whose start failed answers
+// the call at once with the reason instead of waiting for it to connect.
+func TestNotStarted(t *testing.T) {
+	signer, hs, store := setupStore(t)
+	store.failed["broken"] = "fetch_files"
+	call := signer.Issue(jwt.Claims{Audience: jwt.AudCall, Workspace: "broken"}, time.Hour)
+	start := time.Now()
+	r, body := post(t, hs.URL+"/internal/v1/workspaces/broken/v1/fs/stat", call, map[string]string{"path": "."})
+	if r.StatusCode != http.StatusConflict || !strings.Contains(string(body), "workspace_not_connected") ||
+		!strings.Contains(string(body), "fetch_files") {
+		t.Fatalf("a workspace that did not start: %d %s", r.StatusCode, body)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("the call waited for a workspace that cannot come: %s", elapsed)
 	}
 }
 

@@ -460,6 +460,10 @@ func (r *RelayStore) Register(ctx context.Context, id, kind, pod string) error {
 	}
 	_, err := r.Pool.Exec(ctx, `INSERT INTO workspace_connections (workspace_id, kind, relay_pod) VALUES ($1,$2,$3)
 		ON CONFLICT (workspace_id) DO UPDATE SET kind = EXCLUDED.kind, relay_pod = EXCLUDED.relay_pod, connected_at = now(), last_ping_at = now()`, id, kind, pod)
+	if err == nil {
+		// the workspace is up: the reason of an earlier start is not about it (FTR.NAB.CMN-0008 R20)
+		_, _ = r.Pool.Exec(ctx, `DELETE FROM sandbox_start_errors WHERE workspace_id = $1`, id)
+	}
 	if uid, ok := UserOfWorkspace(id); ok && err == nil {
 		_, err = r.Pool.Exec(ctx, `UPDATE spaces SET state = 'running', state_changed_at = now(), last_activity_at = now() WHERE user_id = $1`, uid)
 		r.publish(ctx, uid, "running")
@@ -498,6 +502,19 @@ func (r *RelayStore) Lookup(ctx context.Context, id string) (string, bool, error
 		return "", false, nil
 	}
 	return pod, err == nil, err
+}
+
+// Failure implements relay.Store: the reason of a workspace that did not come up
+// (FTR.NAB.CMN-0008 R20); a workspace that connects clears it.
+func (r *RelayStore) Failure(ctx context.Context, id string) (reason, detail string, ok bool, err error) {
+	// a reason of the last two minutes: the workspace of a user keeps its id, and an
+	// old reason must not answer for a start that is fine (FTR.NAB.CMN-0008 R20)
+	err = r.Pool.QueryRow(ctx, `SELECT reason, detail FROM sandbox_start_errors
+		WHERE workspace_id = $1 AND created_at > now() - interval '2 minutes'`, id).Scan(&reason, &detail)
+	if postgres.IsNoRows(err) {
+		return "", "", false, nil
+	}
+	return reason, detail, err == nil, err
 }
 
 // Ping implements relay.Store.
