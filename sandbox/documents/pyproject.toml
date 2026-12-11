@@ -29,6 +29,11 @@ dependencies = [
     # PDF from code, asked by agents (FTR.NAB.CMN-0008 R3)
     "fpdf2",
     "reportlab",
+    # the formats of the files users bring: legacy xls, xlsb, spreadsheet engines, PDF text (FTR.NAB.CMN-0008 R3)
+    "xlrd",
+    "pyxlsb",
+    "python-calamine",
+    "pymupdf<2",
 ]
 
 [tool.uv]

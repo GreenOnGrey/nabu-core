@@ -190,4 +190,7 @@ const DocumentsRule = "For documents use the tools of the service of documents f
 	"render_spreadsheet, fill_template, edit_document, convert (also HTML → PDF) and pdf_tools; pass dest — the path of the result in the space — " +
 	"and send the file with chat_attach. Write code in the sandbox only when no tool fits, then convert its result with a tool. " +
 	"For HTML → PDF embed styles, images and scripts into the page or pass a .zip; take chart libraries from /opt/nabu/assets, never from a CDN; " +
-	"set window.status = 'ready' when the charts are drawn.\n"
+	"set window.status = 'ready' when the charts are drawn. " +
+	"python-pptx: the layouts belong to the presentation — slide = prs.slides.add_slide(prs.slide_layouts[i]) — and a slide has no slide_layouts of its own; " +
+	"openpyxl: a sheet title is 31 characters at most and has none of : \\ / ? * [ ]; check the name before ws.title = name, and keep sums safe with `x or 0` " +
+	"and a zero check before dividing.\n"
