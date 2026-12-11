@@ -488,11 +488,44 @@ func TestVKWorkSpaceCollect(t *testing.T) {
 
 // fakeOAuthMCP is an MCP server with the OAuth of MCP, like VK WorkSpace.
 type fakeOAuthMCP struct {
-	srv      *httptest.Server
-	mu       sync.Mutex
-	forms    []url.Values
-	regs     int
-	redirect string // the redirect URI of the last registration; a token request names it
+	srv         *httptest.Server
+	mu          sync.Mutex
+	forms       []url.Values
+	regs        int
+	tokenStatus int           // a status the token endpoint answers instead of tokens
+	tokenCode   string        // the OAuth error code of that answer
+	tokenDelay  time.Duration // how long the endpoint takes to answer
+	rt          string        // the refresh token the endpoint holds: it rotates, and a spent one is refused
+	rot         int
+	redirect    string // the redirect URI of the last registration; a token request names it
+}
+
+// setDelay makes the token endpoint slow: a call that holds the lock of the
+// connection is seen by the calls that wait for it.
+func (f *fakeOAuthMCP) setDelay(d time.Duration) {
+	f.mu.Lock()
+	f.tokenDelay = d
+	f.mu.Unlock()
+}
+
+// setToken makes the token endpoint fail: status 0 restores its answer.
+func (f *fakeOAuthMCP) setToken(status int, code string) {
+	f.mu.Lock()
+	f.tokenStatus, f.tokenCode = status, code
+	f.mu.Unlock()
+}
+
+// refreshes counts the refresh_token grants the endpoint was asked for.
+func (f *fakeOAuthMCP) refreshes() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, form := range f.forms {
+		if form.Get("grant_type") == "refresh_token" {
+			n++
+		}
+	}
+	return n
 }
 
 func newFakeOAuthMCP(t *testing.T) *fakeOAuthMCP {
@@ -529,15 +562,42 @@ func newFakeOAuthMCP(t *testing.T) *fakeOAuthMCP {
 		_ = r.ParseForm()
 		f.mu.Lock()
 		f.forms = append(f.forms, r.PostForm)
-		want := f.redirect
+		want, status, code, delay := f.redirect, f.tokenStatus, f.tokenCode, f.tokenDelay
 		f.mu.Unlock()
+		if delay > 0 {
+			time.Sleep(delay)
+		}
+		if status != 0 {
+			w.WriteHeader(status)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": code, "error_description": "the token endpoint refused the grant"})
+			return
+		}
 		// like VK WorkSpace: a redirect URI the client did not register is refused
 		if r.PostForm.Get("grant_type") == "authorization_code" && want != "" && r.PostForm.Get("redirect_uri") != want {
 			w.WriteHeader(http.StatusBadRequest)
 			_ = json.NewEncoder(w).Encode(map[string]any{"error": "invalid_request", "error_description": "redirect_uri is not one of the registered ones"})
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "at-" + r.PostForm.Get("grant_type"), "refresh_token": "rt", "expires_in": 60})
+		// a provider that rotates its refresh token: a spent one is refused
+		f.mu.Lock()
+		refresh := r.PostForm.Get("grant_type") == "refresh_token"
+		rt := f.rt
+		if refresh && rt != "" && r.PostForm.Get("refresh_token") != rt {
+			f.mu.Unlock()
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "invalid_grant", "error_description": "the refresh token was already spent"})
+			return
+		}
+		switch {
+		case refresh:
+			f.rot++
+			rt = fmt.Sprintf("rt-%d", f.rot)
+		case rt == "": // the grant of the code: the refresh token the connection starts with
+			rt = "rt"
+		}
+		f.rt = rt
+		f.mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "at-" + r.PostForm.Get("grant_type"), "refresh_token": rt, "expires_in": 60})
 	})
 	f.srv = httptest.NewTLSServer(mux)
 	t.Cleanup(f.srv.Close)

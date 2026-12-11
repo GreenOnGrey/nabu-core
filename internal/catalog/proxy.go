@@ -18,7 +18,6 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 
-	"github.com/GreenOnGrey/nabu-core/internal/apperr"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/httpx"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/jwt"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/mcp"
@@ -162,11 +161,18 @@ func (s *Service) itemHeaders(ctx context.Context, it *Item, uid uuid.UUID) (map
 	}
 	tok, err := s.userToken(ctx, uid, it)
 	if err != nil {
-		// FTR.NAB.CMN-0001 R11: the user sees «reconnect required» instead of «connected»
-		if e, ok := apperr.As(err); (ok && e.Code == "reconnect_required") || errors.Is(err, errNoCredential) {
+		// FTR.NAB.CMN-0001 R11: the user sees «reconnect required» when the provider
+		// refused the grant; a provider that did not answer is not a refusal and the
+		// state of the connection stays
+		switch {
+		case accessUnavailable(err):
+			return nil, &proxyErr{http.StatusServiceUnavailable, "the personal access could not be renewed: the provider of the access did not answer; try again"}
+		case accessRefused(err):
 			s.recordAuthError(ctx, uid, it.ID)
+			return nil, &proxyErr{http.StatusUnauthorized, "the personal access is missing or expired; connect the item again in Connections"}
+		default:
+			return nil, &proxyErr{http.StatusBadGateway, "the personal access is unreadable"}
 		}
-		return nil, &proxyErr{http.StatusUnauthorized, "the personal access is missing or expired; connect the item again in Connections"}
 	}
 	return pa.tokenHeaders(tok), nil
 }
