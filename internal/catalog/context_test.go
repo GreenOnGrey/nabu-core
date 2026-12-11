@@ -86,6 +86,9 @@ func TestPackContextExcludes(t *testing.T) {
 	write(t, root, "evals/tasks/t01.toml", "trap")
 	write(t, root, "tools/check.py", "check")
 	write(t, root, ".git/config", "repo")
+	write(t, root, ".gitlab-ci.yml", "ci")
+	write(t, root, ".gitignore", "ignore")
+	write(t, root, ".github/workflows/ci.yml", "workflow")
 
 	bundle, size, count, err := PackContext(root, []string{"evals/", "tools"})
 	if err != nil {
@@ -143,7 +146,12 @@ func TestExcludedByMask(t *testing.T) {
 		{"a.md", "*.md", true},
 		{"drafts/a.sql", "drafts/*.sql", true},
 		{"drafts/sub/a.sql", "drafts/*.sql", false},
+		// A hidden file or directory is never delivered.
 		{".git/config", "", true},
+		{".gitlab-ci.yml", "", true},
+		{".github/workflows/ci.yml", "", true},
+		{"a/.hidden", "", true},
+		{"a/b.txt", "", false},
 	}
 	for _, c := range cases {
 		if got := excludedBy(c.rel, []string{c.mask}); got != c.match {
