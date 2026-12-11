@@ -361,6 +361,13 @@ func (s *Service) validate(it *Item) error {
 			if it.Source.Repo == "" {
 				return apperr.Unprocessable("invalid_source", "a git source needs repo").With("field", "source")
 			}
+			// FTR.NAB.CMN-0001 R14: the address of a skill repository takes the same
+			// short forms as a context (FTR.NAB.CMN-0011 tech §3.1).
+			repo, err := fullRepoAddress(it.Source.Repo)
+			if err != nil {
+				return err
+			}
+			it.Source.Repo = repo
 		default:
 			return apperr.Unprocessable("invalid_source", "a skill source is upload or git").With("field", "source")
 		}

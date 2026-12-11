@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -102,16 +103,63 @@ func checkContextPath(field, p string) error {
 	return nil
 }
 
+// fullRepoAddress brings the address of a context repository to the full form
+// (FTR.NAB.CMN-0011 tech §3.1, decision 11): `owner/repo` is GitHub, a first
+// segment with a dot or a port names the host of the company git — the short
+// form is the input, the full address is what the item keeps. A ready URL is
+// left as it is.
+func fullRepoAddress(repo string) (string, error) {
+	repo = strings.TrimSpace(repo)
+	if strings.HasPrefix(repo, "https://") || strings.HasPrefix(repo, "http://") {
+		u, err := url.Parse(repo)
+		if err != nil || u.Host == "" || strings.Trim(u.Path, "/") == "" || u.RawQuery != "" || u.Fragment != "" {
+			return "", errRepoAddress
+		}
+		return repo, nil
+	}
+	if repo == "" || strings.Contains(repo, "://") {
+		return "", errRepoAddress
+	}
+	clean := path.Clean(strings.TrimRight(repo, "/"))
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.Contains(clean, "/../") {
+		return "", errRepoAddress
+	}
+	host, rest, ok := strings.Cut(clean, "/")
+	if !ok || host == "" || strings.HasSuffix(host, ":") || rest == "" {
+		return "", errRepoAddress
+	}
+	if looksLikeHost(host) {
+		return "https://" + clean, nil
+	}
+	return "https://github.com/" + clean, nil
+}
+
+// looksLikeHost — the first segment of a short address names a host, not the
+// owner of a GitHub repository: it has a port, or a dot that is not the dot of a
+// path of its own (`.github/workflows` stays a GitHub path, an invalid one).
+func looksLikeHost(s string) bool {
+	if strings.HasSuffix(s, ":") {
+		return false
+	}
+	if strings.Contains(s, ":") {
+		return true
+	}
+	return strings.Contains(s, ".") && !strings.HasPrefix(s, ".") && !strings.HasSuffix(s, ".")
+}
+
+// errRepoAddress — the address names neither a repository of GitHub nor a host.
+var errRepoAddress = apperr.Unprocessable("invalid_source", "the repository address must be owner/repo, host/group/repo or a full http(s) URL").With("field", "source")
+
 // validContext checks the type-specific rules of a context item (R1, R3, R8).
 func validContext(it *Item) error {
 	if it.Source.Kind != "git" || strings.TrimSpace(it.Source.Repo) == "" {
 		return apperr.Unprocessable("invalid_source", "a context needs a git repository").With("field", "source")
 	}
-	if !strings.HasPrefix(it.Source.Repo, "https://") && !strings.HasPrefix(it.Source.Repo, "http://") {
-		// repoURL adds github.com to the short form; a context of the company git
-		// must name its full address (FTR.NAB.CMN-0011 tech §3.1)
-		return apperr.Unprocessable("invalid_source", "the repository address must be a full http(s) URL").With("field", "source")
+	repo, err := fullRepoAddress(it.Source.Repo)
+	if err != nil {
+		return err
 	}
+	it.Source.Repo = repo
 	if it.Source.Ref == "" {
 		it.Source.Ref = "main"
 	}
