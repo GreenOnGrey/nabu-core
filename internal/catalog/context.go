@@ -135,12 +135,17 @@ func validContext(it *Item) error {
 	return nil
 }
 
-// excludedBy reports whether a repository path is excluded: an entry with a
-// trailing slash is a directory prefix, without it — the path itself or a
-// directory of that name. .git is never delivered.
+// excludedBy reports whether a repository path is excluded. A hidden file or
+// directory — a name that starts with a dot — is never delivered: .git,
+// .github/, .gitlab-ci.yml and the like are the machinery of the repository,
+// not the context of a team. An entry with a trailing slash is a directory
+// prefix, without it — the path itself or a directory of that name; a mask
+// matches one path of the tree.
 func excludedBy(rel string, exclude []string) bool {
-	if rel == ".git" || strings.HasPrefix(rel, ".git/") {
-		return true
+	for _, seg := range strings.Split(rel, "/") {
+		if strings.HasPrefix(seg, ".") {
+			return true
+		}
 	}
 	for _, e := range exclude {
 		if strings.HasSuffix(e, "/") {
