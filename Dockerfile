@@ -88,7 +88,7 @@ FROM sandbox-base-unversioned AS sandbox-documents
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends \
       poppler-utils qpdf libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz-subset0 \
-      fonts-montserrat \
+      fonts-montserrat procps xxd \
  && rm -rf /var/lib/apt/lists/* && fc-cache -f
 COPY sandbox/documents /tmp/sandbox
 RUN --mount=from=uv,source=/uv,target=/usr/local/bin/uv \

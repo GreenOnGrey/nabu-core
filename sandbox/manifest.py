@@ -12,7 +12,8 @@ import shutil
 import subprocess
 import sys
 
-# Group (a key: the panel translates it), tool, command printing the version (None — no version), profile.
+# Group (a key: the panel translates it), tool, command printing the version (None — no version), profiles:
+# a tool belongs to every profile of the space-separated list that the profile includes.
 TOOLS = [
     ("archives", "zip", ["zip", "-v"], "base"),
     ("archives", "unzip", ["unzip", "-v"], "base"),
@@ -35,7 +36,9 @@ TOOLS = [
     ("pdf", "qpdf", ["qpdf", "--version"], "documents"),
     # FTR.HMR.CMN-0007 R25
     ("utilities", "curl", ["curl", "--version"], "code"),
-    ("utilities", "ps", ["ps", "--version"], "code"),
+    ("utilities", "ps", ["ps", "--version"], "code documents"),
+    ("utilities", "xxd", ["xxd", "-v"], "code documents"),
+    ("utilities", "free", ["free", "--version"], "code documents"),
     ("utilities", "postgres", ["postgres", "--version"], "code"),
     ("utilities", "psql", ["psql", "--version"], "code"),
     ("go", "go", ["go", "version"], "code"),
@@ -119,7 +122,7 @@ def assets():
 def main():
     profile = sys.argv[1]
     groups = PROFILES[profile]
-    tools = [{"group": g, "name": n, "version": version_of(c)} for g, n, c, p in TOOLS if p in groups and shutil.which(n)]
+    tools = [{"group": g, "name": n, "version": version_of(c)} for g, n, c, p in TOOLS if set(p.split()) & groups and shutil.which(n)]
     m = {
         "name": profile,
         "kind": "builtin",
