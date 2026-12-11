@@ -305,6 +305,10 @@ var (
 	SandboxStartFailures = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "nabu_sandbox_start_failures_total", Help: "Sandbox pods that did not start by profile and reason (pull, crash, timeout).",
 	}, []string{"profile", "profile_kind", "reason"})
+	// FTR.NAB.CMN-0001 SPC-09: a file of a message waited for in the working copy of the sandbox.
+	AttachmentWaits = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "nabu_attachment_waits_total", Help: "Files of a message waited for in the working copy, by result (present, timeout).",
+	}, []string{"result"})
 	SandboxPrepullNodes = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "nabu_sandbox_prepull_nodes", Help: "Nodes where the image of a profile is preloaded (ready) or not yet (pending).",
 	}, []string{"profile", "state"})
@@ -321,7 +325,7 @@ var (
 
 func init() {
 	Registry.MustRegister(SandboxStartSeconds, SandboxStartFailures, SandboxPrepullNodes, SandboxProbes,
-		SandboxPackageSignals, SandboxImageRestarts)
+		SandboxPackageSignals, SandboxImageRestarts, AttachmentWaits)
 }
 
 // FTR.NAB.CHAT-0003 tech §6.4: previews of office files.

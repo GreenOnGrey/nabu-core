@@ -40,21 +40,41 @@ func (s *Snapshots) WaitFor(ctx context.Context, uid uuid.UUID, p string, timeou
 		timeout = waitDefault
 	}
 	deadline := time.Now().Add(timeout)
+	// the look at the space and at the sandbox is bounded by the term of the wait: a
+	// slow relay does not stretch the pause of the turn (SPC-09)
+	dctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
 	for {
-		f, err := s.Space.Stat(ctx, uid, p)
-		if err == nil && s.inSandbox(ctx, uid, p) {
-			return f, nil
-		}
 		if time.Now().After(deadline) {
 			// the file may still be uploading, or the path is a typo: the agent asks the user instead of guessing
 			return File{}, ErrWaitTimeout
 		}
+		f, err := s.Space.Stat(dctx, uid, p)
+		if err == nil && s.inSandbox(dctx, uid, p) {
+			return f, nil
+		}
 		select {
-		case <-ctx.Done():
-			return File{}, ctx.Err()
+		case <-dctx.Done():
+			if ctx.Err() != nil {
+				return File{}, ctx.Err()
+			}
+			return File{}, ErrWaitTimeout
 		case <-time.After(waitStep):
 		}
 	}
+}
+
+// where says where the file is, for the answer of a wait that ran out: the space,
+// the working copy, or neither (SPC-09).
+func (s *Snapshots) where(ctx context.Context, uid uuid.UUID, p string) string {
+	f, err := s.Space.Stat(ctx, uid, p)
+	if err != nil {
+		return "it is not in the space either: the upload may have failed"
+	}
+	if ok, err := s.existsInSandbox(ctx, uid, p); err == nil && ok {
+		return "it is in the space and in the working copy"
+	}
+	return fmt.Sprintf("it is in the space (%d bytes) and the working copy has not taken it yet", f.Size)
 }
 
 // inSandbox reports whether the working copy has the file; with no sandbox the space is the only copy and the next
@@ -99,7 +119,8 @@ func (s *Snapshots) WaitTool() mcp.Tool {
 			case errors.Is(err, catalog.ErrFileInvalid):
 				return "", &mcp.ToolError{Msg: "the path is not one of your space: " + in.Path}
 			case errors.Is(err, ErrWaitTimeout):
-				return "", &mcp.ToolError{Msg: fmt.Sprintf("%s did not appear in %d seconds: the file may still be uploading — ask the user, or call again once they say it is ready", in.Path, int(timeout.Seconds()))}
+				return "", &mcp.ToolError{Msg: fmt.Sprintf("%s did not appear in %d seconds: %s — ask the user, or call again once they say it is ready",
+					in.Path, int(timeout.Seconds()), s.where(ctx, g.UserID, in.Path))}
 			case err != nil:
 				return "", err
 			}

@@ -40,6 +40,10 @@ type Workspace struct {
 	// a command runs (tech §5.4). Both run outside the request and may be nil.
 	OnMissing func([]Missing)
 	Heartbeat func()
+	// SpaceWait — the agent has space_wait, the tool that waits for a file of the
+	// space: a personal sandbox of a conversation. A run of a task works on the
+	// files it came with (FTR.NAB.CMN-0001 SPC-09).
+	SpaceWait bool
 	// Changes collects and uploads the changes of the working copy of a run
 	// (FTR.HMR.CMN-0007 tech §2.5); nil — the operation is not served.
 	Changes func(ctx context.Context) (any, error)
@@ -262,7 +266,7 @@ func (w *Workspace) read(rw http.ResponseWriter, r *http.Request) error {
 		if slashed := filepath.ToSlash(req.Path); slashed == "/tmp" || strings.HasPrefix(slashed, "/tmp/") {
 			return fmt.Errorf("%w: /tmp is outside the space: the temporary files of the shell are not visible to the file tools, keep them under /work/tmp", fs.ErrNotExist)
 		}
-		return notFoundHint(p)
+		return notFoundHint(p, w.SpaceWait)
 	}
 	if err != nil {
 		return err
@@ -280,14 +284,24 @@ func (w *Workspace) read(rw http.ResponseWriter, r *http.Request) error {
 	return wsJSON(rw, map[string]string{"data": base64.StdEncoding.EncodeToString(b)})
 }
 
+// notFoundAdvice is the advice about a missing file of the space: a file the user has just uploaded reaches the
+// working copy a moment later, and only a conversation has the tool that waits for it (FTR.NAB.CMN-0001 SPC-09).
+func notFoundAdvice(spaceWait bool) string {
+	if spaceWait {
+		return "; a file the user has just uploaded may still be on its way to the working copy: space_wait(path) waits for it"
+	}
+	return "; a run works on the files it came with: the file is not in the working copy"
+}
+
 // notFoundHint is the error of a missing file with the names of its directory: a name of the space comes from the
 // conversation, memory or the instructions of the agent and may differ from the stored one; the list lets the model
 // use the exact name instead of guessing again (FTR.NAB.CMN-0001 tech, decision 28).
-func notFoundHint(p string) error {
+func notFoundHint(p string, spaceWait bool) error {
+	hint := notFoundAdvice(spaceWait)
 	dir := filepath.Dir(p)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return fmt.Errorf("%w: %s", fs.ErrNotExist, filepath.Base(p))
+		return fmt.Errorf("%w: %s%s", fs.ErrNotExist, filepath.Base(p), hint)
 	}
 	base := filepath.Base(p)
 	// the names that share the first part of the wanted one first: the files of a topic usually do
@@ -311,9 +325,9 @@ func notFoundHint(p string) error {
 		names = names[:20]
 	}
 	if len(names) == 0 {
-		return fmt.Errorf("%w: %s", fs.ErrNotExist, base)
+		return fmt.Errorf("%w: %s%s", fs.ErrNotExist, base, hint)
 	}
-	return fmt.Errorf("%w: no %s in %s; the names there: %s", fs.ErrNotExist, base, filepath.Base(dir), strings.Join(names, ", "))
+	return fmt.Errorf("%w: no %s in %s; the names there: %s%s", fs.ErrNotExist, base, filepath.Base(dir), strings.Join(names, ", "), hint)
 }
 
 func (w *Workspace) access(rw http.ResponseWriter, r *http.Request) error {

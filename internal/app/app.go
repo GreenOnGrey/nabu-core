@@ -826,7 +826,7 @@ func RunWorker(ctx context.Context, cfg *config.Config) error {
 			StallDetector: cfg.StallDetectorEnabled, StallRepeatLimit: cfg.StallRepeatLimit, StallErrorLimit: cfg.StallErrorLimit,
 			StallWrapupTimeout: cfg.StallWrapupTimeout},
 		Pool: c.pool, Op: c.operator, Users: c.users, Chat: c.chat, Models: c.models, Catalog: c.catalog, Memory: c.memory, Tasks: c.tasks, Comm: c.comm,
-		Space: c.space, Sandboxes: sandboxes, Services: c.services, Ledger: c.ledger, Signer: c.signer, S3: c.s3, Events: c.events,
+		Space: c.space, Sandboxes: sandboxes, Files: c.snapshots, Services: c.services, Ledger: c.ledger, Signer: c.signer, S3: c.s3, Events: c.events,
 		Bus: c.producer, Adapters: adapters, Registry: c.registry, Keys: c.keys, Groups: c.groups, Mail: c.mail,
 		Connected: func(ctx context.Context, id string) bool {
 			_, ok, _ := relayStore.Lookup(ctx, id)
