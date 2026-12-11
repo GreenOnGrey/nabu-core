@@ -28,6 +28,35 @@ func newContext(t *testing.T, cat *catalog.Service, name string, meta *catalog.C
 	return it
 }
 
+// FTR.NAB.CMN-0011 qa CTX-32: the short address of a context repository is
+// stored as the full one — the clone, the display and the snapshot see one form.
+func TestContextShortRepoAddress(t *testing.T) {
+	ctx := context.Background()
+	box, _ := crypto.NewBox(key)
+	cat := &catalog.Service{Pool: pool, Box: box}
+	for repo, want := range map[string]string{
+		"owner/name":                 "https://github.com/owner/name",
+		"gitlab.company/dwh/ai-main": "https://gitlab.company/dwh/ai-main",
+		"https://gitlab.company/x/y": "https://gitlab.company/x/y",
+	} {
+		it, err := cat.Save(ctx, nil, catalog.Input{Type: "context", Name: "ctx-" + uuid.NewString()[:8],
+			Source: &catalog.Source{Kind: "git", Repo: repo}})
+		if err != nil {
+			t.Fatalf("%s: %v", repo, err)
+		}
+		if it.Source.Repo != want {
+			t.Fatalf("%s: the item keeps %s, want %s", repo, it.Source.Repo, want)
+		}
+		var stored string
+		if err := pool.QueryRow(ctx, `SELECT source->>'repo' FROM catalog_items WHERE id = $1`, it.ID).Scan(&stored); err != nil {
+			t.Fatal(err)
+		}
+		if stored != want {
+			t.Fatalf("%s: the database keeps %s, want %s", repo, stored, want)
+		}
+	}
+}
+
 // FTR.NAB.CMN-0011 qa CTX-19, CTX-20: one context per user; the second connection
 // is refused, the replacement keeps one row, and the database holds the invariant.
 func TestContextConnectSingle(t *testing.T) {

@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GreenOnGrey/nabu-core/internal/apperr"
+
 	"github.com/GreenOnGrey/nabu-core/internal/platform/storage"
 )
 
@@ -207,8 +209,8 @@ exclude:
 	}
 }
 
-// FTR.NAB.CMN-0011 R1, CTX-03: the paths of a context stay inside the
-// repository and the repository is a full URL.
+// FTR.NAB.CMN-0011 R1, CTX-03, CTX-32: the paths of a context stay inside the
+// repository, and the address is kept in full whatever form it came in.
 func TestValidContext(t *testing.T) {
 	base := func() *Item {
 		return &Item{Type: "context", Name: "ctx", Source: Source{Kind: "git", Repo: "https://gitlab.company/dwh/ai-main.git"}}
@@ -220,10 +222,37 @@ func TestValidContext(t *testing.T) {
 	if it.Source.Ref != "main" || it.Context.SkillsPath != "skills" || it.Context.InstructionsPath != "AGENTS.md" {
 		t.Fatalf("defaults: %+v %+v", it.Source, it.Context)
 	}
-	short := base()
-	short.Source.Repo = "owner/name"
-	if err := validContext(short); err == nil {
-		t.Fatal("a short repository address must be refused")
+	for _, c := range []struct{ repo, want string }{
+		{"owner/name", "https://github.com/owner/name"},
+		{"owner/name.git", "https://github.com/owner/name.git"},
+		{"owner//name", "https://github.com/owner/name"},
+		{"owner/./name", "https://github.com/owner/name"},
+		{".github/workflows", "https://github.com/.github/workflows"},
+		{"gitlab.company/dwh/ai-main", "https://gitlab.company/dwh/ai-main"},
+		{"gitlab.local:8443/team/context/", "https://gitlab.local:8443/team/context"},
+		{"https://gitlab.company/x/y", "https://gitlab.company/x/y"},
+		{"https://gitlab.company/x/y/", "https://gitlab.company/x/y/"},
+	} {
+		short := base()
+		short.Source.Repo = c.repo
+		if err := validContext(short); err != nil {
+			t.Fatalf("%s: %v", c.repo, err)
+		}
+		if short.Source.Repo != c.want {
+			t.Fatalf("%s: got %s, want %s", c.repo, short.Source.Repo, c.want)
+		}
+	}
+	for _, repo := range []string{"owner", "../x/y", "owner/../y", "owner/../../y", "ssh://git@gitlab.company/x/y",
+		"https://", "https://github.com", "https:/x/y", "https://gitlab.company/x/y?ref=main", ""} {
+		bad := base()
+		bad.Source.Repo = repo
+		err := validContext(bad)
+		if err == nil {
+			t.Fatalf("%q must be refused", repo)
+		}
+		if apperr.CodeOf(err) != "invalid_source" {
+			t.Fatalf("%q: %v", repo, err)
+		}
 	}
 	abs := base()
 	abs.Context = &ContextMeta{SkillsPath: "/etc"}
