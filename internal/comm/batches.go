@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -117,20 +118,137 @@ func threadLabel(t collect.Thread) string {
 
 // threadRefusal is the answer of a call whose thread is not in the batch: it
 // names the threads of the batch and, for a key with several days, asks for the
-// day (FTR.NAB.CMN-0003 R6).
+// day; a day the batch does not have says that the earlier days are collected
+// already (FTR.NAB.CMN-0003 R6).
 func (b *Batch) threadRefusal(key, dayKey string) error {
-	if dayKey == "" {
-		days := 0
-		for i := range b.Threads {
-			if b.Threads[i].Key == key {
-				days++
-			}
+	if dayKey != "" {
+		if days := b.daysOf(key); len(days) > 0 && !slices.Contains(days, dayKey) {
+			return denied(b.dayRefusal(key, dayKey, days))
 		}
-		if days > 1 {
-			return denied(fmt.Sprintf("batch_thread_missing: the thread %q has %d days in the batch of this run: give dayKey with it; %s", key, days, b.threadHint()))
+	}
+	if dayKey == "" {
+		if n := len(b.daysOf(key)); n > 1 {
+			return denied(fmt.Sprintf("batch_thread_missing: the thread %q has %d days in the batch of this run: give dayKey with it; %s", key, n, b.threadHint()))
 		}
 	}
 	return denied(b.missingThread(key, dayKey))
+}
+
+// daysOf are the days the batch has for a thread: a chat has one thread of a day.
+func (b *Batch) daysOf(key string) []string {
+	var days []string
+	for i := range b.Threads {
+		if b.Threads[i].Key == key {
+			days = append(days, b.Threads[i].DayKey)
+		}
+	}
+	return days
+}
+
+// dayRefusal is the answer of a call for a day the batch does not have. A mail thread
+// has no day at all; a day before the batch is in the memory already, and a note of it
+// would rewrite what an earlier run saved; a day after the batch waits for the next run
+// (FTR.NAB.CMN-0003 R6).
+func (b *Batch) dayRefusal(key, dayKey string, days []string) string {
+	if len(days) == 1 && days[0] == "" {
+		return fmt.Sprintf("batch_day_not_in_batch: the thread %q has no dayKey (a mail thread): pass dayKey \"\" with it; %s", key, b.threadHint())
+	}
+	quoted := make([]string, len(days))
+	for i, d := range days {
+		quoted[i] = strconv.Quote(d)
+	}
+	earlier := slices.Min(days)
+	if dayKey < earlier {
+		return fmt.Sprintf("batch_day_not_in_batch: the thread %q is in the batch for the day %s, not for %q: that day was collected before this batch — save the note of a day of the batch and keep the older messages as its context; %s",
+			key, strings.Join(quoted, ", "), dayKey, b.threadHint())
+	}
+	return fmt.Sprintf("batch_day_not_in_batch: the thread %q is in the batch for the day %s, not for %q: that day is not read in this run — save the note of a day of the batch; %s",
+		key, strings.Join(quoted, ", "), dayKey, b.threadHint())
+}
+
+// commitmentPerson is the person of a commitment: a participant of the thread, or —
+// for the subordinate direction — a chosen subordinate by the address the model gives,
+// because the promise of a subordinate may be made outside the participants of the
+// thread. ok is false when the call names a person the batch does not have.
+func (b *Batch) commitmentPerson(t *collect.Thread, direction, email string) (string, bool) {
+	email = strings.TrimSpace(email)
+	for _, p := range t.Participants {
+		if strings.EqualFold(p, email) {
+			return p, true
+		}
+	}
+	if direction == Subordinate && b.isSubordinate(email) {
+		return strings.ToLower(email), true
+	}
+	return "", false
+}
+
+// commitmentInput is a call of commitment_save as the tool reads it.
+type commitmentInput struct {
+	ThreadKey, DayKey, Text, Direction, PersonEmail, Due, BasisMessageID, SameAs string
+}
+
+// commitmentOf is the commitment a call of commitment_save saves: the thread of the
+// batch, its person and its basis message, and the note of the answer when the basis
+// message named the thread. A refusal names the step that fixes the call
+// (FTR.NAB.CMN-0003 R12, decisions 64, 65; FTR.NAB.MEM-0002 R3).
+func (b *Batch) commitmentOf(in commitmentInput) (SaveCommitment, string, error) {
+	t, byBasis := b.threadOfCommitment(in.ThreadKey, in.DayKey, in.BasisMessageID)
+	if t == nil {
+		return SaveCommitment{}, "", b.commitmentRefusal(in.ThreadKey, in.DayKey, in.BasisMessageID)
+	}
+	person, known := b.commitmentPerson(t, in.Direction, in.PersonEmail)
+	if in.Direction == Subordinate && !known {
+		// the subordinate direction is the one that names a person of the batch
+		return SaveCommitment{}, "", denied(b.personRefusal(in.PersonEmail))
+	}
+	sc := SaveCommitment{ItemID: b.ItemID, Source: b.Source, ThreadKey: t.Key, DayKey: t.DayKey, Text: in.Text,
+		Direction: in.Direction, PersonEmail: person}
+	for _, m := range t.Messages {
+		if m.ID == in.BasisMessageID {
+			sc.BasisMessageID = m.ID
+		}
+	}
+	if in.Due != "" {
+		d, err := ParseDate(in.Due)
+		if err != nil {
+			return SaveCommitment{}, "", denied("due is YYYY-MM-DD")
+		}
+		sc.Due = &d
+	}
+	if in.SameAs != "" {
+		same, err := uuid.Parse(in.SameAs)
+		if err != nil {
+			return SaveCommitment{}, "", denied("invalid sameAs")
+		}
+		sc.SameAs = &same
+	}
+	note := ""
+	if byBasis {
+		note = fmt.Sprintf(" It belongs to the thread %s: the key you named is not in the batch of this run.", threadLabel(*t))
+	}
+	return sc, note, nil
+}
+
+// personRefusal is the answer of a subordinate call whose person is not of the batch:
+// the step that fixes it — an address, then a person of the list (FTR.NAB.MEM-0002 R3).
+func (b *Batch) personRefusal(email string) string {
+	named := strings.TrimSpace(email)
+	if !strings.Contains(named, "@") {
+		return "not_a_subordinate: direction subordinate needs personEmail — the address of the person who owes; " +
+			b.subordinatesHint() + "; use mine or theirs for a promise without a person of the batch"
+	}
+	return "not_a_subordinate: " + named + " is not among the subordinates of this batch: " +
+		b.subordinatesHint() + "; use mine or theirs otherwise"
+}
+
+// subordinatesHint names the chosen subordinates of the batch: a call that names
+// another person sees whom it may name, so the next call is right (decision 64).
+func (b *Batch) subordinatesHint() string {
+	if len(b.Subordinates) == 0 {
+		return "the batch has no subordinates"
+	}
+	return "the subordinates of the batch: " + strings.Join(b.Subordinates, ", ")
 }
 
 // missingThread is the answer of a call whose thread is not in the batch, with the
@@ -218,6 +336,11 @@ func (b *Batch) threadOfCommitment(key, dayKey, basis string) (t *collect.Thread
 // saves by the thread of the basis message, so the refusal names what to pass (FTR.NAB.CMN-0003 decision 64).
 func (b *Batch) commitmentRefusal(key, dayKey, basis string) error {
 	msg := b.missingThread(key, dayKey)
+	if dayKey != "" {
+		if days := b.daysOf(key); len(days) > 0 && !slices.Contains(days, dayKey) {
+			msg = b.dayRefusal(key, dayKey, days)
+		}
+	}
 	if basis == "" {
 		return denied(msg + "; pass basisMessageId of a message you read in this run and the commitment is saved to its thread")
 	}

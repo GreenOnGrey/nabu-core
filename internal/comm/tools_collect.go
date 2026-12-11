@@ -339,55 +339,19 @@ func (s *Service) CollectTools(user func(ctx context.Context, uid uuid.UUID) Use
 				"dayKey":         map[string]any{"type": "string"},
 				"text":           map[string]any{"type": "string", "description": "What to do, one sentence"},
 				"direction":      map[string]any{"type": "string", "enum": []string{Mine, Theirs, Subordinate}},
-				"personEmail":    map[string]any{"type": "string", "description": "The other side: a participant of the thread"},
+				"personEmail":    map[string]any{"type": "string", "description": "The other side: a participant of the thread; for direction subordinate — the address of a chosen subordinate, a participant of the thread or not"},
 				"due":            map[string]any{"type": "string", "description": "The due day YYYY-MM-DD when the text names it; omit otherwise"},
 				"basisMessageId": map[string]any{"type": "string", "description": "The message the commitment comes from"},
 				"sameAs":         map[string]any{"type": "string", "description": "The id of any open commitment of the batch that is this same commitment: it is linked to the thread instead of a second one"},
 			}, "threadKey", "text", "direction"),
 			func(ctx context.Context, g mcp.Grant, b *Batch, _ collect.Adapter, args json.RawMessage) (string, error) {
-				var in struct {
-					ThreadKey, DayKey, Text, Direction, PersonEmail, Due, BasisMessageID, SameAs string
-				}
+				var in commitmentInput
 				if err := json.Unmarshal(args, &in); err != nil {
 					return "", &mcp.ToolError{Msg: "invalid arguments"}
 				}
-				t, byBasis := b.threadOfCommitment(in.ThreadKey, in.DayKey, in.BasisMessageID)
-				if t == nil {
-					return "", b.commitmentRefusal(in.ThreadKey, in.DayKey, in.BasisMessageID)
-				}
-				sc := SaveCommitment{ItemID: b.ItemID, Source: b.Source, ThreadKey: t.Key, DayKey: t.DayKey, Text: in.Text, Direction: in.Direction}
-				for _, p := range t.Participants {
-					if strings.EqualFold(p, strings.TrimSpace(in.PersonEmail)) {
-						sc.PersonEmail = p
-					}
-				}
-				for _, m := range t.Messages {
-					if m.ID == in.BasisMessageID {
-						sc.BasisMessageID = m.ID
-					}
-				}
-				if in.Due != "" {
-					d, err := ParseDate(in.Due)
-					if err != nil {
-						return "", &mcp.ToolError{Msg: "due is YYYY-MM-DD"}
-					}
-					sc.Due = &d
-				}
-				if sc.Direction == Subordinate && !b.isSubordinate(sc.PersonEmail) {
-					return "", &mcp.ToolError{Msg: "not_a_subordinate: direction subordinate needs the person of the commitment among the subordinates of this batch; use mine or theirs otherwise"}
-				}
-				if in.SameAs != "" {
-					same, err := uuid.Parse(in.SameAs)
-					if err != nil {
-						return "", &mcp.ToolError{Msg: "invalid sameAs"}
-					}
-					sc.SameAs = &same
-				}
-				// FTR.NAB.CMN-0003 decision 64: the thread of the basis message is the one the commitment belongs
-				// to, and the answer names it so the next call of the run uses the key of the batch.
-				note := ""
-				if byBasis {
-					note = fmt.Sprintf(" It belongs to the thread %s: the key you named is not in the batch of this run.", threadLabel(*t))
+				sc, note, err := b.commitmentOf(in)
+				if err != nil {
+					return "", err
 				}
 				id, err := s.SaveCommitment(ctx, g.UserID, sc)
 				if err != nil {

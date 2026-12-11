@@ -174,3 +174,97 @@ func TestCMT21ClosestThreadDay(t *testing.T) {
 		t.Fatalf("a day the key does not have: %+v", got)
 	}
 }
+
+// CMT-23 (FTR.NAB.CMN-0003 R6): a day the batch does not have is not a mistyped key — the
+// earlier days are collected already, and the refusal says so in its own code.
+func TestCMT23DayOutsideBatch(t *testing.T) {
+	b := batchOf(
+		collect.Thread{Key: "chat-1", DayKey: "2026-12-02"},
+		collect.Thread{Key: "chat-1", DayKey: "2026-12-01"},
+	)
+	err := b.threadRefusal("chat-1", "2026-11-30")
+	if err == nil || !strings.Contains(err.Error(), "batch_day_not_in_batch") {
+		t.Fatalf("a day outside the batch: %v", err)
+	}
+	for _, want := range []string{`"2026-12-01"`, `"2026-12-02"`, `"2026-11-30"`, "collected before this batch"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("the refusal lacks %s: %v", want, err)
+		}
+	}
+	if b.thread("chat-1", "2026-12-01") == nil {
+		t.Fatal("a day of the batch is not there")
+	}
+	// a day after the batch is not collected yet: the run does not read it
+	err = b.threadRefusal("chat-1", "2026-12-03")
+	if err == nil || !strings.Contains(err.Error(), "not read in this run") || strings.Contains(err.Error(), "collected before") {
+		t.Fatalf("a day after the batch: %v", err)
+	}
+	// a mail thread has no day: a dayKey with it is the mistake, not another day of the key
+	mail := batchOf(collect.Thread{Key: "1:abc:0"})
+	if err := mail.threadRefusal("1:abc:0", "2026-12-09"); err == nil || !strings.Contains(err.Error(), "has no dayKey") {
+		t.Fatalf("a mail thread with a day: %v", err)
+	}
+	// a key the batch does not have keeps its own code
+	if err := b.threadRefusal("chat-2", "2026-12-01"); err == nil || !strings.Contains(err.Error(), "batch_thread_missing") {
+		t.Fatalf("another thread: %v", err)
+	}
+}
+
+// CMT-24 (FTR.NAB.MEM-0002 R3, FTR.NAB.CMN-0003 R12): the person of a subordinate's promise
+// is a participant of the thread or a chosen subordinate by the address, and the refusal of a
+// call names the step that fixes it — an address, then a person of the list.
+func TestCMT24CommitmentOf(t *testing.T) {
+	b := batchOf(collect.Thread{Key: "t1", DayKey: "2026-12-01", Participants: []string{"Ann@X.org", "bob@x.org"},
+		Messages: []collect.Msg{{ID: "m1"}}})
+	b.Subordinates = []string{"bob@x.org", "carol@x.org"}
+	text := "please send the report"
+
+	// a participant and a chosen subordinate outside the thread are both persons of a promise
+	for _, c := range []struct{ email, want, why string }{
+		{"bob@x.org", "bob@x.org", "a participant"},
+		{"ANN@x.org", "Ann@X.org", "the participant as the thread spells it"},
+		{"Carol@x.org", "carol@x.org", "a chosen subordinate outside the thread"},
+	} {
+		sc, _, err := b.commitmentOf(commitmentInput{ThreadKey: "t1", DayKey: "2026-12-01", Text: text, Direction: Subordinate, PersonEmail: c.email})
+		if err != nil || sc.PersonEmail != c.want {
+			t.Errorf("%s: %q %v", c.why, sc.PersonEmail, err)
+		}
+	}
+	// a stranger and a name instead of an address are refused as such, with the list of the batch
+	for _, c := range []struct{ email, want, why string }{
+		{"dave@x.org", "is not among the subordinates", "a person of another thread"},
+		{"carol", "needs personEmail", "a name, not an address"},
+		{"", "needs personEmail", "no person"},
+	} {
+		_, _, err := b.commitmentOf(commitmentInput{ThreadKey: "t1", DayKey: "2026-12-01", Text: text, Direction: Subordinate, PersonEmail: c.email})
+		if err == nil || !strings.Contains(err.Error(), c.want) || !strings.Contains(err.Error(), "carol@x.org") {
+			t.Errorf("%s: %v", c.why, err)
+		}
+	}
+	// «я должен» и «должны мне» name a participant: a chosen subordinate is not added as the other
+	// side of a promise outside their thread
+	if sc, _, err := b.commitmentOf(commitmentInput{ThreadKey: "t1", DayKey: "2026-12-01", Text: text, Direction: Mine, PersonEmail: "carol@x.org"}); err != nil || sc.PersonEmail != "" {
+		t.Errorf("a subordinate as the other side of «mine»: %q %v", sc.PersonEmail, err)
+	}
+	if sc, _, err := b.commitmentOf(commitmentInput{ThreadKey: "t1", DayKey: "2026-12-01", Text: text, Direction: Mine, PersonEmail: "bob@x.org"}); err != nil || sc.PersonEmail != "bob@x.org" {
+		t.Errorf("a participant as the other side of «mine»: %q %v", sc.PersonEmail, err)
+	}
+
+	// the basis message of the batch sets the basis; a key the batch does not have is named by it
+	sc, note, err := b.commitmentOf(commitmentInput{ThreadKey: "other", DayKey: "2026-12-01", Text: text, Direction: Mine, BasisMessageID: "m1"})
+	if err != nil || sc.ThreadKey != "t1" || sc.BasisMessageID != "m1" || !strings.Contains(note, `threadKey "t1"`) {
+		t.Fatalf("the basis message names the thread: %+v %q %v", sc, note, err)
+	}
+	// a day the batch does not have is its own refusal, as in comm_note_save
+	_, _, err = b.commitmentOf(commitmentInput{ThreadKey: "t1", DayKey: "2026-11-30", Text: text, Direction: Mine})
+	if err == nil || !strings.Contains(err.Error(), "batch_day_not_in_batch") {
+		t.Fatalf("a day outside the batch: %v", err)
+	}
+	// a due that is not a day and a sameAs that is not an id are refused before the save
+	if _, _, err := b.commitmentOf(commitmentInput{ThreadKey: "t1", DayKey: "2026-12-01", Text: text, Direction: Mine, Due: "friday"}); err == nil {
+		t.Fatal("a due that is not a day")
+	}
+	if _, _, err := b.commitmentOf(commitmentInput{ThreadKey: "t1", DayKey: "2026-12-01", Text: text, Direction: Mine, SameAs: "x"}); err == nil {
+		t.Fatal("a sameAs that is not an id")
+	}
+}
