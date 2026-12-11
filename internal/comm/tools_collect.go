@@ -349,9 +349,22 @@ func (s *Service) CollectTools(user func(ctx context.Context, uid uuid.UUID) Use
 				if err := json.Unmarshal(args, &in); err != nil {
 					return "", &mcp.ToolError{Msg: "invalid arguments"}
 				}
+				// the basis message the run read outside the batch names its thread: the run works for the day of
+				// the batch (FTR.NAB.CMN-0003 decision 66)
+				if in.BasisMessageID != "" && b.threadOf(in.BasisMessageID) == nil {
+					if key, ok := s.readMessageThread(ctx, g.UserID, b.ID, in.BasisMessageID); ok {
+						if t := b.threadByKey(key); t != nil {
+							in.ThreadKey, in.DayKey = t.Key, t.DayKey
+						}
+					}
+				}
 				sc, note, err := b.commitmentOf(in)
 				if err != nil {
 					return "", err
+				}
+				if sc.BasisMessageID == "" && in.BasisMessageID != "" {
+					// the basis is a message the run read: it is the basis of the commitment all the same
+					sc.BasisMessageID = in.BasisMessageID
 				}
 				id, err := s.SaveCommitment(ctx, g.UserID, sc)
 				if err != nil {
@@ -381,8 +394,8 @@ func (s *Service) CollectTools(user func(ctx context.Context, uid uuid.UUID) Use
 				// FTR.NAB.CMN-0003 R12: the basis is a message of this run — any
 				// thread of it, not only the one the collector named: a commitment
 				// is often closed by a letter of another thread.
-				if b.threadOf(in.BasisMessageID) == nil {
-					return "", denied("commitment_basis_not_in_batch: the message " + in.BasisMessageID + " is not in the batch of this run: pass basisMessageId of a message that shows the commitment is done, from any thread of the batch (" + b.threadHint() + ")")
+				if b.threadOf(in.BasisMessageID) == nil && !s.readMessage(ctx, g.UserID, b.ID, in.BasisMessageID) {
+					return "", denied("commitment_basis_not_in_batch: the message " + in.BasisMessageID + " is not in the batch of this run: pass basisMessageId of a message that shows the commitment is done, from any thread of the batch, or of a message you read in this run (" + b.threadHint() + ")")
 				}
 				basis := in.BasisMessageID
 				// FTR.NAB.MEM-0002 R2: any open commitment of the user may be closed; the basis is what comes from

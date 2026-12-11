@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -104,12 +105,76 @@ type Adapter interface {
 	// ThreadOf names the thread a call of a read tool is for: the proxy lets
 	// through only the threads of the batch (tech §6.4).
 	ThreadOf(tool string, args json.RawMessage) (string, bool)
+	// ReadIdentifiers reads the threads and the messages an answer of a read tool
+	// names, so the run may name them later (decision 66).
+	ReadIdentifiers(tool string, args, answer json.RawMessage) []Identifier
 	// Link opens a message in the source.
 	Link(source string, t Thread, messageID string) string
 	// TimePrecision is "minute", or "day" when the server gives only dates.
 	TimePrecision(source string) string
 	// CheckTools fails when the server lacks a tool the adapter needs.
 	CheckTools(tools []string) error
+}
+
+// Identifier is a thread or a message a read answer named: the run may name it later
+// (FTR.NAB.CMN-0003 decision 66). MessageID is "" for a thread named by the answer — a
+// discussion of a chat.
+type Identifier struct {
+	MessageID string
+	ThreadKey string
+}
+
+// identifiersOf reads the identifiers of an answer of a read tool: the messages and the
+// threads it names. A server names them differently (VK Teams a teams_id and a thread_id,
+// Gmail an id and a threadId, mail an id), so the parser is lenient — but a key it names
+// must look like one, or a hostile server widens the read scope of the run.
+func identifiersOf(answer json.RawMessage, thread string) []Identifier {
+	var out struct {
+		ThreadID string `json:"threadId"`
+		Messages []struct {
+			ID       string `json:"id"`
+			TeamsID  string `json:"teams_id"`
+			ThreadID string `json:"thread_id"`
+		} `json:"messages"`
+	}
+	if json.Unmarshal(answer, &out) != nil {
+		return nil
+	}
+	var ids []Identifier
+	seen := map[Identifier]bool{}
+	add := func(id Identifier) {
+		if !plausibleKey(id.ThreadKey) || (id.MessageID != "" && !plausibleKey(id.MessageID)) {
+			return
+		}
+		if !seen[id] && (id.MessageID != "" || id.ThreadKey != thread) {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	if out.ThreadID != "" && out.ThreadID != thread {
+		add(Identifier{ThreadKey: out.ThreadID})
+	}
+	for _, m := range out.Messages {
+		id, key := m.TeamsID, m.ThreadID
+		if id == "" {
+			id = m.ID
+		}
+		if key == "" {
+			key = thread
+		}
+		if id != "" {
+			add(Identifier{MessageID: id, ThreadKey: key})
+		}
+		if m.ThreadID != "" {
+			add(Identifier{ThreadKey: m.ThreadID})
+		}
+	}
+	return ids
+}
+
+// plausibleKey reports a key or a message id an answer may name: short and without spaces.
+func plausibleKey(v string) bool {
+	return v != "" && len(v) <= 200 && !strings.ContainsAny(v, " \t\n")
 }
 
 // PartReader is an adapter whose notes have parts: the calls that read them

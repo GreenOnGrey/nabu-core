@@ -434,7 +434,8 @@ func (s *Service) proxy(w http.ResponseWriter, r *http.Request, hold Hold) {
 	}
 	if isCall && run != uuid.Nil {
 		// the token of the run lives as long as the run plus a minute (tech §6.4): the run ends a minute earlier
-		s.memoryRunCall(w, r, it, headers, body, call.ID, call.Params.Name, uid, run, time.Unix(c.ExpiresAt, 0).Add(-time.Minute))
+		s.memoryRunCall(w, r, it, headers, body, call.ID, call.Params.Name, call.Params.Arguments, uid, run,
+			time.Unix(c.ExpiresAt, 0).Add(-time.Minute))
 		return
 	}
 	up, err := http.NewRequestWithContext(r.Context(), r.Method, it.Source.URL, bytes.NewReader(body))

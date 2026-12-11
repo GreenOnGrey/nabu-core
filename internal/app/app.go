@@ -178,6 +178,7 @@ func newCore(ctx context.Context, cfg *config.Config) (*core, error) {
 	c.comm.EnsureVectors(ctx)
 	c.catalog.SetUserEmail(c.userEmail)
 	c.catalog.MemoryRun = c.comm.ProxyGuard              // FTR.NAB.CMN-0003 tech §6.4
+	c.catalog.MemoryRead = c.comm.ProxyRead              // FTR.NAB.CMN-0003 decision 66: what the run has read
 	c.catalog.MemoryRateLimited = c.comm.MarkRateLimited // FTR.NAB.CMN-0003 decision 54
 	c.tasks = &tasks.Service{Pool: pool, Events: pub, Bus: producer, Rules: tasks.Rules{MinInterval: cfg.TaskMinInterval, MaxActive: cfg.TaskMaxActive},
 		Catchup: cfg.TaskCatchupWindow, Tick: cfg.TaskTick, MaxFailures: cfg.TaskMaxFailures, DefaultTimezone: cfg.DefaultTimezone, Models: c.models}
