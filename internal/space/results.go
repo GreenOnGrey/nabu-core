@@ -37,8 +37,9 @@ func (s *Snapshots) Exists(ctx context.Context, uid uuid.UUID, p string) (bool, 
 	if err != nil {
 		return false, catalog.ErrResultPath
 	}
-	if ok, err := s.existsInSandbox(ctx, uid, p); !errors.Is(err, errNoSandbox) {
-		return ok, err
+	// a sandbox that did not answer has no copy of the result either: the space decides
+	if ok, err := s.existsInSandbox(ctx, uid, p); err == nil {
+		return ok, nil
 	}
 	var n int
 	err = s.Space.Pool.QueryRow(ctx, `SELECT count(*) FROM space_files WHERE user_id = $1 AND path = $2`, uid, p).Scan(&n)
@@ -59,7 +60,9 @@ func (s *Snapshots) existsInSandbox(ctx context.Context, uid uuid.UUID, p string
 		Exists bool `json:"exists"`
 	}
 	if err := s.call(cctx, id, "fs/stat", p, 64<<10, &st); err != nil {
-		return false, errNoSandbox
+		// the workspace is connected but did not answer: a wait of a file keeps waiting,
+		// and a reader falls back to the space (FTR.NAB.CMN-0001 SPC-09)
+		return false, err
 	}
 	return st.Exists, nil
 }

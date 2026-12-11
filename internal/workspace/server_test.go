@@ -117,13 +117,25 @@ func TestWorkspaceAbsoluteRoot(t *testing.T) {
 // of its directory, so the model uses the stored name instead of guessing
 // again; /tmp of the shell is outside the space.
 func TestWorkspaceMissingFileHint(t *testing.T) {
-	_, srv, _ := wsServer(t)
+	ws, srv, _ := wsServer(t)
+	ws.SpaceWait = true // a conversation: the agent has space_wait (SPC-09)
 	if r, b := call(t, srv, "/v1/fs/write", "ws-token", map[string]string{"path": "attachments/Charla Мандат 16.11.26.txt", "content": b64("x")}); r.StatusCode != 204 {
 		t.Fatalf("write %d %s", r.StatusCode, b)
 	}
 	r, b := call(t, srv, "/v1/fs/read", "ws-token", map[string]string{"path": "attachments/Charla Манда 16.11.26.txt"})
-	if r.StatusCode != 404 || !strings.Contains(string(b), "Charla Мандат 16.11.26.txt") {
+	if r.StatusCode != 404 || !strings.Contains(string(b), "Charla Мандат 16.11.26.txt") || !strings.Contains(string(b), "space_wait(path)") {
 		t.Fatalf("missing file: %d %s", r.StatusCode, b)
+	}
+	// a run of a task has no space_wait: the advice names the working copy of the run instead
+	ws.SpaceWait = false
+	r, b = call(t, srv, "/v1/fs/read", "ws-token", map[string]string{"path": "attachments/Charla Манда 16.11.26.txt"})
+	if r.StatusCode != 404 || strings.Contains(string(b), "space_wait") || !strings.Contains(string(b), "run works on the files") {
+		t.Fatalf("a run of a task: %d %s", r.StatusCode, b)
+	}
+	// a directory that is not there either: the base name and the same advice
+	r, b = call(t, srv, "/v1/fs/read", "ws-token", map[string]string{"path": "nowhere/Charla.txt"})
+	if r.StatusCode != 404 || !strings.Contains(string(b), "run works on the files") {
+		t.Fatalf("a missing directory: %d %s", r.StatusCode, b)
 	}
 	// the shell wrote the file to /tmp of the sandbox: the answer names the place of temporary files, not
 	// <root>/tmp (FTR.NAB.CMN-0001 tech, decision 28)

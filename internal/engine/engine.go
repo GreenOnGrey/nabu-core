@@ -99,13 +99,17 @@ type Engine struct {
 	CollectCfg CollectConfig
 	Space      *space.Service
 	Sandboxes  *space.Sandboxes
-	Services   *services.Service
-	Ledger     *ledger.Ledger
-	Signer     *jwt.Signer
-	S3         storage.Storage
-	Events     events.Publisher
-	Bus        kafka.Publisher
-	Adapters   map[string]channels.Adapter
+	// Files waits for a file of the space in the working copy of the sandbox: a file
+	// of a message must be there before the turn starts (FTR.NAB.CMN-0001 SPC-09);
+	// nil — the turn does not wait.
+	Files    FileWaiter
+	Services *services.Service
+	Ledger   *ledger.Ledger
+	Signer   *jwt.Signer
+	S3       storage.Storage
+	Events   events.Publisher
+	Bus      kafka.Publisher
+	Adapters map[string]channels.Adapter
 	// FTR.NAB.CMN-0002: availability of channels, Telegram bindings, group
 	// agents and the mail channel.
 	Registry *channels.Registry
@@ -963,6 +967,80 @@ func (e *Engine) fail(ctx context.Context, u *users.User, msgID uuid.UUID, ch, c
 	}
 }
 
+// FileWaiter is the wait of a file of the space for the working copy of the sandbox.
+type FileWaiter interface {
+	WaitFor(ctx context.Context, uid uuid.UUID, p string, timeout time.Duration) (space.File, error)
+}
+
+// attachmentsWait bounds the wait of the files of a message for the working copy:
+// the sandbox pulls the space every 15 seconds, so the file of a message is there
+// within one pull — or the turn says how to wait for it (FTR.NAB.CMN-0001 SPC-09).
+const attachmentsWait = 10 * time.Second
+
+// attachmentPrompt is one attachment of a message: the file in the space and what
+// the prompt says about it.
+type attachmentPrompt struct {
+	name, mime string
+	size       int64
+	// path is the path in the space; "" — the file did not reach the space.
+	path string
+	// inline — the image went into the model itself, so the working copy is not
+	// waited for: an image the model does not take is read from the space instead,
+	// and `read` names the wait of the file (SPC-09).
+	inline bool
+	// text is the content of a small text file, already in the prompt.
+	text string
+}
+
+// line is the line of the prompt about the attachment: the content of a small text
+// file, or the path in the space with the advice when the working copy did not have
+// it in time.
+func (a attachmentPrompt) line(present bool) string {
+	switch {
+	case a.text != "":
+		return fmt.Sprintf("[Attached file %s]\n%s", a.name, a.text)
+	case a.path == "":
+		return fmt.Sprintf("[The user attached %s (%s, %d bytes).]", a.name, a.mime, a.size)
+	case present:
+		return fmt.Sprintf("[The user attached %s (%s, %d bytes); it is in your space at %s.]", a.name, a.mime, a.size, a.path)
+	default:
+		return fmt.Sprintf("[The user attached %s (%s, %d bytes); it is in your space at %s, and the working copy may not have it yet: if reading it fails, call space_wait(\"%s\").]",
+			a.name, a.mime, a.size, a.path, a.path)
+	}
+}
+
+// waitAttachments waits, within one budget for the message, until the working copy
+// has the files; it answers the paths that are there. A space without a running
+// sandbox is the only copy, so the wait returns at once (SPC-09).
+func (e *Engine) waitAttachments(ctx context.Context, uid uuid.UUID, paths []string, budget time.Duration) map[string]bool {
+	present := map[string]bool{}
+	if e.Files == nil || len(paths) == 0 {
+		return present
+	}
+	deadline := time.Now().Add(budget)
+	for i, p := range paths {
+		// an equal share each: one file that never comes does not take the budget of
+		// the others
+		left := time.Until(deadline) / time.Duration(len(paths)-i)
+		if left <= 0 {
+			metrics.AttachmentWaits.WithLabelValues("timeout").Inc()
+			continue
+		}
+		_, err := e.Files.WaitFor(ctx, uid, p, left)
+		switch {
+		case err == nil:
+			present[p] = true
+			metrics.AttachmentWaits.WithLabelValues("present").Inc()
+		case errors.Is(err, space.ErrWaitTimeout):
+			metrics.AttachmentWaits.WithLabelValues("timeout").Inc()
+		default:
+			// a cancelled turn or a path of the space: not a file that was late
+			metrics.AttachmentWaits.WithLabelValues("failed").Inc()
+		}
+	}
+	return present
+}
+
 // promptOf builds the prompt: the channel rules, the context of a client's
 // screen (into the instructions of the turn, not into the stored text: R22),
 // the text and the attachments (images inline; files copied to the space).
@@ -974,15 +1052,20 @@ func (e *Engine) promptOf(ctx context.Context, u *users.User, m *chat.Message, i
 	if len(in.Context) > 0 && mc.Email == nil && mc.Group == nil && mc.Confirmation == nil {
 		b.WriteString("[Context of the user's current screen in " + strings.TrimPrefix(in.Channel, "client:") + ": " + clip(string(in.Context), 8000) + "]\n")
 	}
+	// the lines of the attachments wait for the working copy: the pull of the sandbox
+	// reaches the file a moment after the message is stored (SPC-09)
+	var atts []attachmentPrompt
 	var images []agent.Image
 	for _, a := range m.Attachments {
 		var key string
 		if err := e.Pool.QueryRow(ctx, `SELECT s3_key FROM attachments WHERE id = $1`, a.ID).Scan(&key); err != nil {
 			continue
 		}
+		inline := false
 		if strings.HasPrefix(a.MimeType, "image/") && a.Size <= 5<<20 {
 			if data, err := storage.ReadAll(ctx, e.S3, key); err == nil {
 				images = append(images, agent.Image{MimeType: a.MimeType, Data: base64.StdEncoding.EncodeToString(data)})
+				inline = true
 			}
 		}
 		if e.Space.Enabled {
@@ -992,18 +1075,29 @@ func (e *Engine) promptOf(ctx context.Context, u *users.User, m *chat.Message, i
 				_, perr := e.Space.Put(ctx, u.ID, p, rc, a.Size, "user") // R10: attachments land in the space
 				rc.Close()
 				if perr == nil {
-					fmt.Fprintf(&b, "[The user attached %s (%s, %d bytes); it is in your space at %s.]\n", a.FileName, a.MimeType, a.Size, p)
+					atts = append(atts, attachmentPrompt{name: a.FileName, mime: a.MimeType, size: a.Size, path: p, inline: inline})
 					continue
 				}
 			}
 		}
 		if strings.HasPrefix(a.MimeType, "text/") && a.Size <= 200<<10 {
 			if data, err := storage.ReadAll(ctx, e.S3, key); err == nil {
-				fmt.Fprintf(&b, "[Attached file %s]\n%s\n", a.FileName, clip(string(data), 50000))
+				atts = append(atts, attachmentPrompt{name: a.FileName, mime: a.MimeType, size: a.Size, text: clip(string(data), 50000)})
 				continue
 			}
 		}
-		fmt.Fprintf(&b, "[The user attached %s (%s, %d bytes).]\n", a.FileName, a.MimeType, a.Size)
+		atts = append(atts, attachmentPrompt{name: a.FileName, mime: a.MimeType, size: a.Size})
+	}
+	var pending []string
+	for _, a := range atts {
+		if a.path != "" && !a.inline {
+			pending = append(pending, a.path)
+		}
+	}
+	present := e.waitAttachments(ctx, u.ID, pending, attachmentsWait)
+	for _, a := range atts {
+		b.WriteString(a.line(a.inline || present[a.path]))
+		b.WriteByte('\n')
 	}
 	if m.Voice { // FTR.NAB.CHAT-0001 R21
 		b.WriteString("[Voice message: the text below was recognized from speech and may contain recognition errors.]\n")

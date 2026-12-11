@@ -467,7 +467,7 @@ func Run(ctx context.Context, cfg Config) error {
 		}
 	}
 	ws := &workspace.Workspace{Root: cfg.Root, Token: cfg.WorkspaceToken, Env: workspace.SandboxEnv(cfg.Root),
-		OnMissing: s.reportMissing}
+		OnMissing: s.reportMissing, SpaceWait: !cfg.Ephemeral} // a run of a task has no space_wait (SPC-09)
 	if cfg.Ephemeral && cfg.Files {
 		m, err := s.fetchFiles(ctx)
 		if err != nil {
