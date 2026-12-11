@@ -314,7 +314,9 @@ func (s *Service) SaveCommitment(ctx context.Context, uid uuid.UUID, in SaveComm
 		err := tx.QueryRow(ctx, `SELECT id FROM comm_notes WHERE user_id = $1 AND item_id = $2 AND source = $3 AND thread_key = $4 AND day_key = $5`,
 			uid, in.ItemID, in.Source, in.ThreadKey, in.DayKey).Scan(&note)
 		if postgres.IsNoRows(err) {
-			return apperr.NotFound("note_missing", "save the note of the thread first")
+			// the tool that saves the note is named: the collector had no order of calls, and the step it took
+			// instead of the right one is a step of the run (FTR.NAB.CMN-0003 R12)
+			return apperr.NotFound("note_missing", fmt.Sprintf("save the note of the thread first: comm_note_save with threadKey %q and dayKey %q", in.ThreadKey, in.DayKey))
 		}
 		if err != nil {
 			return err
