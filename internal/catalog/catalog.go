@@ -450,7 +450,15 @@ func (s *Service) Save(ctx context.Context, id *uuid.UUID, in Input) (*Item, err
 		it.Exposure = *in.Exposure
 	}
 	if in.Context != nil {
+		prev := it.Context
 		it.Context = in.Context
+		if prev != nil {
+			// The form of the administration carries the paths and the
+			// exclusions; what the synchronization found stays until the next
+			// one (R8: the required connections, R11: the size and the files).
+			it.Context.Connections = prev.Connections
+			it.Context.SizeBytes, it.Context.Files = prev.SizeBytes, prev.Files
+		}
 	}
 	if in.Published != nil {
 		it.Published = *in.Published
@@ -1152,7 +1160,9 @@ func (s *Service) ForSession(ctx context.Context, uid uuid.UUID, ch, conv string
 				out.Skills = append(out.Skills, n)
 				if snap != nil {
 					out.SkillSnapshots[n] = *snap
-					out.SkillPrefixes[n] = meta.SkillsPath
+					// The prefix is the cleaned path: the merge of the
+					// session strips it from the snapshot (FTR.NAB.CMN-0011 A2).
+					out.SkillPrefixes[n] = skillsPrefix(meta)
 				}
 			}
 			continue

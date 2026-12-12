@@ -32,7 +32,7 @@ type Skill struct {
 // skills and the merged snapshots of sessions.
 type skillsCache struct {
 	mu     sync.Mutex
-	descr  map[string]map[string]string // snapshot hash → skill → description
+	descr  map[string]map[string]string // snapshot hash and prefix → skill → description
 	merged map[string]string            // the key of the parts → hash of the merged snapshot
 }
 
@@ -83,7 +83,7 @@ func (s *Service) skillsOf(ctx context.Context, uid uuid.UUID, connected bool, w
 			return nil, err
 		}
 		_ = json.Unmarshal(raw, &it.names)
-		it.prefix = skillsPrefix(ctxMeta)
+		it.prefix = skillsPrefix(contextMeta(ctxMeta))
 		items = append(items, it)
 	}
 	rows.Close()
@@ -113,20 +113,27 @@ func (s *Service) skillsOf(ctx context.Context, uid uuid.UUID, connected bool, w
 	return out, nil
 }
 
-// skillsPrefix is the directory of the skills of a context inside its
-// snapshot (FTR.NAB.CMN-0011 A2): empty for a skill item, whose SKILL.md lies
-// at the root of the snapshot.
-func skillsPrefix(ctxMeta []byte) string {
-	if len(ctxMeta) == 0 {
-		return ""
+// contextMeta reads the metadata of a context item; nil without one.
+func contextMeta(raw []byte) *ContextMeta {
+	if len(raw) == 0 {
+		return nil
 	}
 	meta := &ContextMeta{}
-	_ = json.Unmarshal(ctxMeta, meta)
-	p := normalizeContext(meta).SkillsPath
-	if p == "" {
+	if json.Unmarshal(raw, meta) != nil {
+		return nil
+	}
+	return normalizeContext(meta)
+}
+
+// skillsPrefix is the directory of the skills of a context inside its
+// snapshot (FTR.NAB.CMN-0011 A2): empty for a skill item, whose SKILL.md lies
+// at the root of the snapshot. The path is cleaned: the administration accepts
+// `skills/` and `./skills`, while the snapshot holds `skills`.
+func skillsPrefix(meta *ContextMeta) string {
+	if meta == nil || meta.SkillsPath == "" {
 		return ""
 	}
-	return strings.TrimPrefix(path.Clean("/"+p), "/")
+	return strings.TrimPrefix(path.Clean("/"+meta.SkillsPath), "/")
 }
 
 // skillDescriptions reads the description of every skill of a snapshot from

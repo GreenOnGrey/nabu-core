@@ -27,11 +27,13 @@ func TestSkillOfPath(t *testing.T) {
 	}
 }
 
-// skillsPrefix is the directory of the skills of a context inside its
-// snapshot, whatever form the administrator wrote the path in.
+// FTR.NAB.CMN-0011 qa CTX-33: skillsPrefix is the directory of the skills of a
+// context inside its snapshot, whatever form the administrator wrote the path
+// in — the same shape the merge of the session strips.
 func TestSkillsPrefix(t *testing.T) {
 	cases := map[string]string{
 		``:                              "",
+		`{`:                             "",
 		`{"skillsPath":""}`:             "",
 		`{"skillsPath":"skills"}`:       "skills",
 		`{"skillsPath":"skills/"}`:      "skills",
@@ -39,7 +41,7 @@ func TestSkillsPrefix(t *testing.T) {
 		`{"skillsPath":"tools/skills"}`: "tools/skills",
 	}
 	for meta, want := range cases {
-		if got := skillsPrefix([]byte(meta)); got != want {
+		if got := skillsPrefix(contextMeta([]byte(meta))); got != want {
 			t.Fatalf("%s: %q, want %q", meta, got, want)
 		}
 	}

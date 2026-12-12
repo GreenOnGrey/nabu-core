@@ -229,6 +229,8 @@ connections:
     required: false
     purpose: "своя витрина в DWH"
     tools: []
+    retries:
+      count: 2
 
 exclude:
   - evals/

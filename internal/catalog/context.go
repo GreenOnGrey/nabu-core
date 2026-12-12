@@ -392,12 +392,12 @@ func ParseContextYAML(b []byte) (ContextYAML, error) {
 			cur = &out.Connections[len(out.Connections)-1]
 			continue
 		}
-		if indent != 4 || cur == nil || strings.HasPrefix(body, "- ") {
-			continue // a nested list of a field, or content deeper than the fields
+		if cur == nil || strings.HasPrefix(body, "- ") {
+			continue // a list item of a field, or content outside a connection
 		}
 		key, val, ok := strings.Cut(body, ":")
 		if !ok {
-			return out, fmt.Errorf("context.yaml: line %d: expected `key: value`", n+1)
+			continue // a line of a block scalar or other content of a field
 		}
 		val = strings.Trim(strings.TrimSpace(val), `"'`)
 		switch strings.TrimSpace(key) {
