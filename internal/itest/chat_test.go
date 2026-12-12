@@ -6,7 +6,9 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -507,6 +509,83 @@ func packSkills(t *testing.T, skills map[string]string) []byte {
 		t.Fatal(err)
 	}
 	return b
+}
+
+// FTR.NAB.CMN-0011 qa CTX-33, CTX-34: the skills of a connected context are in
+// the personal list of the user — names and descriptions from SKILL.md under
+// the skills path of the item — and an explicit call finds them; a group agent
+// never gets them (FTR.NAB.CMN-0007 R10).
+func TestChatContextSkills(t *testing.T) {
+	ctx := context.Background()
+	r := newChatRig(t)
+	uid := newUser(t, "ctx-skl-"+uuid.NewString()[:6]+"@x.org")
+	yes := true
+	it, err := r.cat.Save(ctx, nil, catalog.Input{Type: "context", Name: "ctx-skl-" + uuid.NewString()[:6], Title: ptr("Аналитика CityDrive"),
+		Source:  &catalog.Source{Kind: "git", Repo: "https://git.example/team/analytics.git"},
+		Context: &catalog.ContextMeta{SkillsPath: "skills", InstructionsPath: "AGENTS.md"}, Published: &yes})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	for n, body := range map[string]string{
+		"AGENTS.md":               "# карточка\n",
+		"knowledge/README.md":     "kb\n",
+		"skills/ch-sql/SKILL.md":  "---\nname: ch-sql\ndescription: SQL к ClickHouse\n---\n# ch-sql\n",
+		"skills/gp-sql/SKILL.md":  "---\nname: gp-sql\ndescription: SQL к Greenplum\n---\n# gp-sql\n",
+		"skills/mart-ba/SKILL.md": "---\nname: mart-ba\ndescription: Витрины и метрики\n---\n# mart-ba\n",
+	} {
+		f := filepath.Join(dir, filepath.FromSlash(n))
+		if err := os.MkdirAll(filepath.Dir(f), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(f, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bundle, _, _, err := catalog.PackContext(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(bundle)
+	hexSum := hex.EncodeToString(sum[:])
+	r.s3.m["skills/"+hexSum+".tar.gz"] = bundle
+	if _, err := pool.Exec(ctx, `UPDATE catalog_items SET skills = $2, skills_snapshot = $3 WHERE id = $1`,
+		it.ID, `["ch-sql","gp-sql","mart-ba"]`, "sha256:"+hexSum); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.cat.Connect(ctx, uid, it.ID, "", false); err != nil {
+		t.Fatal(err)
+	}
+	// CTX-33
+	list, err := r.api.Skills(ctx, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 3 || list[0].Name != "ch-sql" || list[0].ItemID != it.ID ||
+		list[0].Description != "SQL к ClickHouse" || list[1].Description != "SQL к Greenplum" || list[2].Description != "Витрины и метрики" {
+		t.Fatalf("CTX-33: %+v", list)
+	}
+	// CTX-34: an explicit call finds the skill of the context, an unknown one does not.
+	if _, err := r.api.PostMessage(ctx, uid, nil, chat.PostInput{Text: "сколько заказов", Channel: domain.ChannelWeb, Skill: "ch-sql"}); err != nil {
+		t.Fatalf("CTX-34: %v", err)
+	}
+	if _, err := r.api.PostMessage(ctx, uid, nil, chat.PostInput{Text: "x", Channel: domain.ChannelWeb, Skill: "gp-sql-2"}); !isCodeErr(err, "skill_unavailable") {
+		t.Fatalf("CTX-34: an unknown skill: %v", err)
+	}
+	// The turn gets the skills of the context: the snapshot is merged with the
+	// prefix of the skills path stripped.
+	r.drain()
+	if p := r.op.last(); !strings.HasPrefix(p.Text, "/skill:ch-sql ") {
+		t.Fatalf("CTX-34: the prompt %q", p.Text)
+	}
+	req := r.op.opened[len(r.op.opened)-1]
+	if req.Skills == nil || strings.Join(req.Skills.Names, ",") != "ch-sql,gp-sql,mart-ba" {
+		t.Fatalf("CTX-34: the skills of the session: %+v", req.Skills)
+	}
+	// A group agent never gets the skills of a context (FTR.NAB.CMN-0007 R10).
+	if g, err := r.cat.GroupSkills(ctx, uid, []string{"ch-sql", "gp-sql", "mart-ba"}); err != nil || len(g) != 0 {
+		t.Fatalf("a group agent: %+v %v", g, err)
+	}
 }
 
 // SKL-03, SKL-04, SKL-06…SKL-09, VOC-04, VOC-05, VOC-08, VOC-09

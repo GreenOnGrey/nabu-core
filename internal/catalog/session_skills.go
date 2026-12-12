@@ -19,7 +19,8 @@ import (
 )
 
 // Skill is a skill a user may call explicitly (FTR.NAB.CHAT-0001 R4, R5,
-// tech §2.1): a skill of a published skill item the user connected.
+// tech §2.1): a skill of a published skill item the user connected, or of the
+// connected context (FTR.NAB.CMN-0011 R5).
 type Skill struct {
 	Name        string    `json:"name"`
 	Description string    `json:"description"`
@@ -55,30 +56,34 @@ func (s *Service) GroupSkills(ctx context.Context, owner uuid.UUID, chosen []str
 }
 
 // skillsOf lists the skills of the items granted to uid: the connected ones,
-// or all of them with only the names in want.
+// or all of them with only the names in want. A connected context is one of
+// the items of the personal list (FTR.NAB.CMN-0011 R5); a group agent never
+// gets the skills of a context (FTR.NAB.CMN-0007 R10).
 func (s *Service) skillsOf(ctx context.Context, uid uuid.UUID, connected bool, want map[string]bool) ([]Skill, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT c.id, COALESCE(NULLIF(c.title,''), c.name), c.skills, c.skills_snapshot
+	rows, err := s.Pool.Query(ctx, `SELECT c.id, COALESCE(NULLIF(c.title,''), c.name), c.skills, c.skills_snapshot, c.context_meta
 		FROM catalog_items c
-		WHERE c.type = 'skill' AND c.published AND c.skills_snapshot IS NOT NULL
+		WHERE (c.type = 'skill' OR ($2 AND c.type = 'context')) AND c.published AND c.skills_snapshot IS NOT NULL
 		  AND (NOT $2 OR EXISTS (SELECT 1 FROM user_connections u WHERE u.item_id = c.id AND u.user_id = $1)) ORDER BY c.name`, uid, connected)
 	if err != nil {
 		return nil, err
 	}
 	type item struct {
-		id    uuid.UUID
-		title string
-		names []string
-		snap  string
+		id     uuid.UUID
+		title  string
+		names  []string
+		snap   string
+		prefix string
 	}
 	var items []item
 	for rows.Next() {
 		var it item
-		var raw []byte
-		if err := rows.Scan(&it.id, &it.title, &raw, &it.snap); err != nil {
+		var raw, ctxMeta []byte
+		if err := rows.Scan(&it.id, &it.title, &raw, &it.snap, &ctxMeta); err != nil {
 			rows.Close()
 			return nil, err
 		}
 		_ = json.Unmarshal(raw, &it.names)
+		it.prefix = skillsPrefix(ctxMeta)
 		items = append(items, it)
 	}
 	rows.Close()
@@ -95,7 +100,7 @@ func (s *Service) skillsOf(ctx context.Context, uid uuid.UUID, connected bool, w
 		if g != nil && !g[it.id] { // FTR.NAB.CMN-0007 R11
 			continue
 		}
-		descr := s.skillDescriptions(ctx, it.snap)
+		descr := s.skillDescriptions(ctx, it.snap, it.prefix)
 		for _, n := range it.names {
 			if seen[n] || (want != nil && !want[n]) {
 				continue
@@ -108,11 +113,29 @@ func (s *Service) skillsOf(ctx context.Context, uid uuid.UUID, connected bool, w
 	return out, nil
 }
 
+// skillsPrefix is the directory of the skills of a context inside its
+// snapshot (FTR.NAB.CMN-0011 A2): empty for a skill item, whose SKILL.md lies
+// at the root of the snapshot.
+func skillsPrefix(ctxMeta []byte) string {
+	if len(ctxMeta) == 0 {
+		return ""
+	}
+	meta := &ContextMeta{}
+	_ = json.Unmarshal(ctxMeta, meta)
+	p := normalizeContext(meta).SkillsPath
+	if p == "" {
+		return ""
+	}
+	return strings.TrimPrefix(path.Clean("/"+p), "/")
+}
+
 // skillDescriptions reads the description of every skill of a snapshot from
-// the frontmatter of its SKILL.md; cached by the hash.
-func (s *Service) skillDescriptions(ctx context.Context, hash string) map[string]string {
+// the frontmatter of its SKILL.md; cached by the hash and the prefix, because
+// one snapshot may be read as a skill item and as a context.
+func (s *Service) skillDescriptions(ctx context.Context, hash, prefix string) map[string]string {
+	key := hash + "\x00" + prefix
 	cache.mu.Lock()
-	d, ok := cache.descr[hash]
+	d, ok := cache.descr[key]
 	cache.mu.Unlock()
 	if ok {
 		return d
@@ -123,15 +146,35 @@ func (s *Service) skillDescriptions(ctx context.Context, hash string) map[string
 		return d
 	}
 	_ = walkTar(b, func(name string, data []byte) {
-		dir, file := path.Split(name)
-		if file == "SKILL.md" && strings.Count(strings.Trim(dir, "/"), "/") == 0 {
-			d[strings.Trim(dir, "/")] = frontmatter(string(data), "description")
+		if n, ok := skillOfPath(name, prefix); ok {
+			d[n] = frontmatter(string(data), "description")
 		}
 	})
 	cache.mu.Lock()
-	cache.descr[hash] = d
+	cache.descr[key] = d
 	cache.mu.Unlock()
 	return d
+}
+
+// skillOfPath is the name of the skill whose SKILL.md lies at
+// <prefix>/<name>/SKILL.md (prefix empty — at the root of the snapshot).
+func skillOfPath(name, prefix string) (string, bool) {
+	dir, file := path.Split(name)
+	if file != "SKILL.md" {
+		return "", false
+	}
+	dir = strings.Trim(dir, "/")
+	if prefix != "" {
+		rest, ok := strings.CutPrefix(dir, prefix+"/")
+		if !ok {
+			return "", false
+		}
+		dir = rest
+	}
+	if dir == "" || strings.Contains(dir, "/") {
+		return "", false
+	}
+	return dir, true
 }
 
 // frontmatter returns a field of the YAML frontmatter of a Markdown file
