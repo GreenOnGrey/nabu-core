@@ -339,7 +339,9 @@ type ContextYAML struct {
 
 // ParseContextYAML reads context.yaml: `connections:` with a map of names and
 // `required`/`purpose` under them, `exclude:` as a list (or a list on one
-// line). Anything else is ignored.
+// line). Anything else is ignored, including the fields of a connection this
+// version does not know and their nested lists (`tools:` of a manifest that
+// names the tools of a server).
 func ParseContextYAML(b []byte) (ContextYAML, error) {
 	var out ContextYAML
 	var inConn, inExclude bool
@@ -390,12 +392,12 @@ func ParseContextYAML(b []byte) (ContextYAML, error) {
 			cur = &out.Connections[len(out.Connections)-1]
 			continue
 		}
-		if cur == nil {
-			continue
+		if cur == nil || strings.HasPrefix(body, "- ") {
+			continue // a list item of a field, or content outside a connection
 		}
 		key, val, ok := strings.Cut(body, ":")
 		if !ok {
-			return out, fmt.Errorf("context.yaml: line %d: expected `key: value`", n+1)
+			continue // a line of a block scalar or other content of a field
 		}
 		val = strings.Trim(strings.TrimSpace(val), `"'`)
 		switch strings.TrimSpace(key) {

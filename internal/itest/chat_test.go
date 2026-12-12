@@ -3,10 +3,13 @@
 package itest
 
 import (
+	"archive/tar"
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -507,6 +510,161 @@ func packSkills(t *testing.T, skills map[string]string) []byte {
 		t.Fatal(err)
 	}
 	return b
+}
+
+// FTR.NAB.CMN-0011 qa CTX-33, CTX-34: the skills of a connected context are in
+// the personal list of the user — names and descriptions from SKILL.md under
+// the skills path of the item — and an explicit call finds them; a group agent
+// never gets them (FTR.NAB.CMN-0007 R10).
+func TestChatContextSkills(t *testing.T) {
+	ctx := context.Background()
+	r := newChatRig(t)
+	uid := newUser(t, "ctx-skl-"+uuid.NewString()[:6]+"@x.org")
+	yes := true
+	it, err := r.cat.Save(ctx, nil, catalog.Input{Type: "context", Name: "ctx-skl-" + uuid.NewString()[:6], Title: ptr("Аналитика CityDrive"),
+		Source:  &catalog.Source{Kind: "git", Repo: "https://git.example/team/analytics.git"},
+		Context: &catalog.ContextMeta{SkillsPath: "skills", InstructionsPath: "AGENTS.md"}, Published: &yes})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	for n, body := range map[string]string{
+		"AGENTS.md":               "# карточка\n",
+		"knowledge/README.md":     "kb\n",
+		"skills/ch-sql/SKILL.md":  "---\nname: ch-sql\ndescription: SQL к ClickHouse\n---\n# ch-sql\n",
+		"skills/gp-sql/SKILL.md":  "---\nname: gp-sql\ndescription: SQL к Greenplum\n---\n# gp-sql\n",
+		"skills/mart-ba/SKILL.md": "---\nname: mart-ba\ndescription: Витрины и метрики\n---\n# mart-ba\n",
+	} {
+		f := filepath.Join(dir, filepath.FromSlash(n))
+		if err := os.MkdirAll(filepath.Dir(f), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(f, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bundle, _, _, err := catalog.PackContext(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(bundle)
+	hexSum := hex.EncodeToString(sum[:])
+	r.s3.m["skills/"+hexSum+".tar.gz"] = bundle
+	if _, err := pool.Exec(ctx, `UPDATE catalog_items SET skills = $2, skills_snapshot = $3 WHERE id = $1`,
+		it.ID, `["ch-sql","gp-sql","mart-ba"]`, "sha256:"+hexSum); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.cat.Connect(ctx, uid, it.ID, "", false); err != nil {
+		t.Fatal(err)
+	}
+	// CTX-33
+	list, err := r.api.Skills(ctx, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 3 || list[0].Name != "ch-sql" || list[0].ItemID != it.ID ||
+		list[0].Description != "SQL к ClickHouse" || list[1].Description != "SQL к Greenplum" || list[2].Description != "Витрины и метрики" {
+		t.Fatalf("CTX-33: %+v", list)
+	}
+	// CTX-34: an explicit call finds the skill of the context, an unknown one does not.
+	if _, err := r.api.PostMessage(ctx, uid, nil, chat.PostInput{Text: "сколько заказов", Channel: domain.ChannelWeb, Skill: "ch-sql"}); err != nil {
+		t.Fatalf("CTX-34: %v", err)
+	}
+	if _, err := r.api.PostMessage(ctx, uid, nil, chat.PostInput{Text: "x", Channel: domain.ChannelWeb, Skill: "gp-sql-2"}); !isCodeErr(err, "skill_unavailable") {
+		t.Fatalf("CTX-34: an unknown skill: %v", err)
+	}
+	// The turn gets the skills of the context: the snapshot is merged with the
+	// prefix of the skills path stripped.
+	r.drain()
+	if p := r.op.last(); !strings.HasPrefix(p.Text, "/skill:ch-sql ") {
+		t.Fatalf("CTX-34: the prompt %q", p.Text)
+	}
+	req := r.op.opened[len(r.op.opened)-1]
+	if req.Skills == nil || strings.Join(req.Skills.Names, ",") != "ch-sql,gp-sql,mart-ba" {
+		t.Fatalf("CTX-34: the skills of the session: %+v", req.Skills)
+	}
+	// The merged snapshot of the session keeps the skills at its root: the
+	// prefix of the skills path is stripped (FTR.NAB.CMN-0011 A2, tech §6.3).
+	sm, err := r.cat.ForSession(ctx, uid, "web", "conv-"+uuid.NewString()[:6], time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash, names, err := r.cat.SessionSkills(ctx, sm)
+	if err != nil || hash == "" {
+		t.Fatalf("the merged snapshot: %q %v", hash, err)
+	}
+	if strings.Join(names, ",") != "ch-sql,gp-sql,mart-ba" {
+		t.Fatalf("the names of the merged snapshot: %v", names)
+	}
+	b, err := r.cat.Bundle(ctx, hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gz, err := gzip.NewReader(bytes.NewReader(b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var paths []string
+	tr := tar.NewReader(gz)
+	for {
+		h, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		paths = append(paths, h.Name)
+	}
+	for _, want := range []string{"ch-sql/SKILL.md", "gp-sql/SKILL.md", "mart-ba/SKILL.md"} {
+		if !slices.Contains(paths, want) {
+			t.Fatalf("the merged snapshot has no %s: %v", want, paths)
+		}
+	}
+	if slices.Contains(paths, "skills/ch-sql/SKILL.md") {
+		t.Fatalf("the prefix is not stripped: %v", paths)
+	}
+	// A group agent never gets the skills of a context (FTR.NAB.CMN-0011 R10).
+	if g, err := r.cat.GroupSkills(ctx, uid, []string{"ch-sql", "gp-sql", "mart-ba"}); err != nil || len(g) != 0 {
+		t.Fatalf("a group agent: %+v %v", g, err)
+	}
+}
+
+// FTR.NAB.CMN-0011 qa CTX-36: an edit of the item keeps what the
+// synchronization found — the required connections of the card (R8) and the
+// size of the snapshot (R11) — because the form of the administration carries
+// the paths and the exclusions only.
+func TestContextSaveKeepsSyncFields(t *testing.T) {
+	ctx := context.Background()
+	box, _ := crypto.NewBox(key)
+	cat := &catalog.Service{Pool: pool, Box: box}
+	it := newContext(t, cat, "ctx-edit", &catalog.ContextMeta{SkillsPath: "skills", InstructionsPath: "AGENTS.md",
+		Connections: []catalog.ContextLink{{Name: "clickhouse", Required: true, Purpose: "SQL к ClickHouse"}},
+		SizeBytes:   7 << 20, Files: 116})
+	got, err := cat.Save(ctx, &it.ID, catalog.Input{Context: &catalog.ContextMeta{SkillsPath: "skills",
+		InstructionsPath: "AGENTS.md", Exclude: []string{"evals/"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Context.Connections) != 1 || got.Context.Connections[0].Name != "clickhouse" ||
+		got.Context.SizeBytes != 7<<20 || got.Context.Files != 116 {
+		t.Fatalf("the synchronization is lost: %+v", got.Context)
+	}
+	if strings.Join(got.Context.Exclude, ",") != "evals/" {
+		t.Fatalf("the exclusions of the edit: %v", got.Context.Exclude)
+	}
+	// What the synchronization writes itself is still replaced by the next one.
+	if _, err := pool.Exec(ctx, `UPDATE catalog_items SET context_meta = $2 WHERE id = $1`, it.ID,
+		`{"skillsPath":"skills","instructionsPath":"AGENTS.md","connections":[],"sizeBytes":1,"files":2}`); err != nil {
+		t.Fatal(err)
+	}
+	again, err := cat.Get(ctx, it.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(again.Context.Connections) != 0 || again.Context.SizeBytes != 1 || again.Context.Files != 2 {
+		t.Fatalf("the synchronization does not replace its own fields: %+v", again.Context)
+	}
 }
 
 // SKL-03, SKL-04, SKL-06…SKL-09, VOC-04, VOC-05, VOC-08, VOC-09

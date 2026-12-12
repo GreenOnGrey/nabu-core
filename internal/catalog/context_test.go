@@ -209,6 +209,55 @@ exclude:
 	}
 }
 
+// FTR.NAB.CMN-0011 R8, qa CTX-35: a manifest that also names the tools of a
+// server — a nested list under a connection — is read as a whole: the list did
+// not belong to the format and failed the whole file, so the card kept no
+// connections and the user saw no warning about the missing ones.
+func TestParseContextYAMLNestedTools(t *testing.T) {
+	doc := `# Манифест контекста. Читает Nabu после синхронизации.
+format: 1
+
+connections:
+  clickhouse:
+    required: true
+    purpose: SQL к ClickHouse — основной кластер platon
+    tools:
+      - run_query
+      - list_databases
+
+  gitlab:
+    required: false
+    purpose: "своя витрина в DWH"
+    tools: []
+    retries:
+      count: 2
+
+exclude:
+  - evals/
+  - tools/
+`
+	got, err := ParseContextYAML([]byte(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Connections) != 2 {
+		t.Fatalf("connections: %+v", got.Connections)
+	}
+	by := map[string]ContextLink{}
+	for _, c := range got.Connections {
+		by[c.Name] = c
+	}
+	if !by["clickhouse"].Required || by["clickhouse"].Purpose != "SQL к ClickHouse — основной кластер platon" {
+		t.Fatalf("clickhouse: %+v", by["clickhouse"])
+	}
+	if by["gitlab"].Required || by["gitlab"].Purpose != "своя витрина в DWH" {
+		t.Fatalf("gitlab: %+v", by["gitlab"])
+	}
+	if strings.Join(got.Exclude, ",") != "evals/,tools/" {
+		t.Fatalf("exclude: %v", got.Exclude)
+	}
+}
+
 // FTR.NAB.CMN-0011 R1, CTX-03, CTX-32: the paths of a context stay inside the
 // repository, and the address is kept in full whatever form it came in.
 func TestValidContext(t *testing.T) {
