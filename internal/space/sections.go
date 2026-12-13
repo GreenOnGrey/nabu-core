@@ -7,8 +7,6 @@ package space
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"fmt"
 	"net/http"
 	"path"
 	"sort"
@@ -127,7 +125,7 @@ func ReadOnly(p string) bool {
 		return true
 	}
 	if p == SkillsDir || strings.HasPrefix(p, SkillsDir+"/") {
-		return !(p == OwnDir || strings.HasPrefix(p, OwnDir+"/"))
+		return p != OwnDir && !strings.HasPrefix(p, OwnDir+"/")
 	}
 	return false
 }
@@ -385,29 +383,4 @@ func (s *Service) BundleRefs(ctx context.Context) ([]BundleRef, error) {
 		out = append(out, b)
 	}
 	return out, rows.Err()
-}
-
-// ErrNotDir is a path that is not a folder where one is expected.
-var ErrNotDir = errors.New("not a directory")
-
-// joinPath joins a section root and a relative path.
-func joinPath(root, p string) string {
-	if p == "" {
-		return root
-	}
-	if root == "" {
-		return p
-	}
-	if p == root || strings.HasPrefix(p, root+"/") {
-		return p
-	}
-	return path.Join(root, p)
-}
-
-// fmtErr keeps errors from being lost in a call that only logs.
-func fmtErr(what string, err error) error {
-	if err == nil {
-		return nil
-	}
-	return fmt.Errorf("%s: %w", what, err)
 }

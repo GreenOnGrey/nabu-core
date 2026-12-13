@@ -27,13 +27,6 @@ import (
 	"github.com/GreenOnGrey/nabu-core/internal/platform/postgres"
 )
 
-const contextMarker = ContextDir + "/.nabu-context.json"
-
-type contextMarkerFile struct {
-	Hash     string     `json:"hash"`
-	SyncedAt *time.Time `json:"syncedAt,omitempty"`
-}
-
 type sectionMeta struct {
 	Item     string     `json:"item,omitempty"`
 	Skills   []string   `json:"skills,omitempty"`

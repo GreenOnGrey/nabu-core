@@ -93,7 +93,7 @@ func systemPath(p string) bool {
 		return true
 	}
 	if p == ".skills" || strings.HasPrefix(p, ".skills/") {
-		return !(p == ".skills/own" || strings.HasPrefix(p, ".skills/own/"))
+		return p != ".skills/own" && !strings.HasPrefix(p, ".skills/own/")
 	}
 	return false
 }

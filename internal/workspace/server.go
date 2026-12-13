@@ -94,7 +94,7 @@ func (w *Workspace) inSystemDir(abs string) bool {
 		return true
 	}
 	if rel == ".skills" || strings.HasPrefix(rel, ".skills/") {
-		return !(rel == ".skills/own" || strings.HasPrefix(rel, ".skills/own/"))
+		return rel != ".skills/own" && !strings.HasPrefix(rel, ".skills/own/")
 	}
 	return false
 }

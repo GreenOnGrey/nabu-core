@@ -74,7 +74,7 @@ func (s *Service) cleanupFiles(ctx context.Context, days int, output, dryRun boo
 	if err != nil {
 		return CleanupItem{}, err
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 	rows, err := tx.Query(ctx, `DELETE FROM space_files
 		WHERE modified_at < now() - make_interval(days => $1) AND `+cond+`
 		RETURNING user_id, path, size`, days)
