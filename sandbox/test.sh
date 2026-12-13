@@ -26,6 +26,9 @@ echo "PRF-04: HTML assets"
 run "$documents" 'test -s /opt/nabu/assets/chart.js/chart.umd.min.js && test -s /opt/nabu/assets/echarts/echarts.min.js &&
   test -s /opt/nabu/assets/mermaid/mermaid.min.js && test -s /opt/nabu/assets/katex/katex.min.js && test -d /opt/nabu/assets/katex/fonts' ||
   fail PRF-04
+echo "PRF-04a: dataviz assets and D2"
+run "$documents" 'cd /opt/nabu/assets/dataviz && sha256sum -c ../dataviz.lock && test -s echarts-theme-linear.json && d2 --version' ||
+  fail PRF-04a
 
 echo "PRF-05: fonts with Cyrillic"
 for img in "$base" "$documents"; do

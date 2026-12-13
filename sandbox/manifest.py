@@ -31,6 +31,7 @@ TOOLS = [
     ("node-git", "node", ["node", "--version"], "base"),
     ("node-git", "git", ["git", "--version"], "base"),
     ("pdf", "typst", ["typst", "--version"], "documents"),
+    ("diagrams", "d2", ["d2", "--version"], "documents"),
     ("pdf", "pdftotext", ["pdftotext", "-v"], "documents"),
     ("pdf", "pdftoppm", ["pdftoppm", "-v"], "documents"),
     ("pdf", "qpdf", ["qpdf", "--version"], "documents"),

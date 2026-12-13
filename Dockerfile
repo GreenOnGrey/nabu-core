@@ -97,6 +97,9 @@ RUN --mount=from=uv,source=/uv,target=/usr/local/bin/uv \
  && rm -rf /tmp/sandbox /tmp/requirements.txt \
  && test ! -e /opt/py/bin/pip
 COPY --from=sandbox-assets /out/ /
+# Dataviz guides and the ECharts theme (FTR.NAB.SPC-0001, FTR.NAB.CMN-0008 R3).
+COPY sandbox/documents/dataviz /opt/nabu/assets/dataviz
+COPY sandbox/documents/dataviz.lock /opt/nabu/assets/dataviz.lock
 # The font cache of matplotlib, copied to MPLCONFIGDIR when a sandbox starts.
 RUN MPLCONFIGDIR=/opt/nabu/mpl-cache python3 -c "import matplotlib.font_manager as f; f._load_fontmanager(try_read_cache=False)" \
  && chmod -R a+rX /opt/nabu
