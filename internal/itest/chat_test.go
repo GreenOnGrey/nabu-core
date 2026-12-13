@@ -883,7 +883,9 @@ func TestChatSkillsAndVoice(t *testing.T) {
 
 	// SKL-09: in a group the commands act on the conversation of the group and list the skills of the group agent
 	gs := &groups.Service{Pool: pool, Users: repo()}
-	r.api.Skills = func(ctx context.Context, u uuid.UUID) ([]chat.Skill, error) { return app.ChatSkills(ctx, r.cat, gs, u) }
+	r.api.Skills = func(ctx context.Context, u uuid.UUID) ([]chat.Skill, error) {
+		return app.ChatSkills(ctx, r.cat, gs, nil, u)
+	}
 	var data uuid.UUID
 	if err := pool.QueryRow(ctx, `INSERT INTO users (email, created_via) VALUES ($1, 'group') RETURNING id`, "grp-"+uuid.NewString()[:6]+"@groups.nabu").Scan(&data); err != nil {
 		t.Fatal(err)

@@ -68,14 +68,19 @@ const (
 // ErrOutside is a path outside the working copy (RUN-04).
 var ErrOutside = errors.New("path_outside_workspace")
 
-// ErrContextReadOnly is a write into the tree of the connected context
-// (R6): the source of truth is the repository.
+// ErrContextReadOnly is a write into a system section (R6): the source of
+// truth is the repository or the catalog.
 var ErrContextReadOnly = errors.New("context_read_only")
 
-// inContextDir reports whether an absolute path of the workspace is inside
-// context/. The path is already resolved (Resolve), so «/work/context/x» and
-// «./context/x» cannot pass as something else (A5).
-func (w *Workspace) inContextDir(abs string) bool {
+// ErrSkillMDReserved is a direct write into SKILL.md of a personal skill:
+// it changes only through skill_save (FTR.NAB.SPC-0001 R6).
+var ErrSkillMDReserved = errors.New("skill_md_reserved")
+
+// inSystemDir reports whether an absolute path of the workspace is inside a
+// system section: .context/ or .skills/, except the personal .skills/own/.
+// The path is already resolved (Resolve), so «/work/.context/x» and
+// «./.context/x» cannot pass as something else (A5, FTR.NAB.SPC-0001 R3–R4).
+func (w *Workspace) inSystemDir(abs string) bool {
 	root, err := filepath.Abs(w.Root)
 	if err != nil {
 		return false
@@ -85,7 +90,24 @@ func (w *Workspace) inContextDir(abs string) bool {
 		return false
 	}
 	rel = filepath.ToSlash(rel)
-	return rel == "context" || strings.HasPrefix(rel, "context/")
+	if rel == ".context" || strings.HasPrefix(rel, ".context/") {
+		return true
+	}
+	if rel == ".skills" || strings.HasPrefix(rel, ".skills/") {
+		return rel != ".skills/own" && !strings.HasPrefix(rel, ".skills/own/")
+	}
+	return false
+}
+
+// inOwnSkillMD reports whether the path is SKILL.md of a personal skill: it
+// changes only through skill_save (FTR.NAB.SPC-0001 R6).
+func (w *Workspace) inOwnSkillMD(abs string) bool {
+	rel, err := filepath.Rel(filepath.Clean(w.Root), filepath.Clean(abs))
+	if err != nil {
+		return false
+	}
+	rel = filepath.ToSlash(rel)
+	return strings.HasPrefix(rel, ".skills/own/") && path.Base(rel) == "SKILL.md" && strings.Count(rel, "/") == 3
 }
 
 // Resolve maps a path relative to the checkout (or "/"-rooted inside it) to
@@ -150,6 +172,7 @@ func (w *Workspace) Handler() http.Handler {
 		"/v1/fs/readdir": w.readdir,
 		"/v1/fs/write":   w.write,
 		"/v1/fs/mkdir":   w.mkdir,
+		"/v1/fs/delete":  w.remove,
 		"/v1/fs/glob":    w.glob,
 		"/v1/grep":       w.grep,
 		"/v1/exec":       w.exec,
@@ -187,6 +210,8 @@ func (w *Workspace) Handler() http.Handler {
 				switch {
 				case errors.Is(err, ErrContextReadOnly):
 					wsErr(rw, http.StatusForbidden, "context_read_only", "the connected context is read-only: change it in its repository")
+				case errors.Is(err, ErrSkillMDReserved):
+					wsErr(rw, http.StatusForbidden, "skill_md_reserved", "SKILL.md changes only through skill_save")
 				case errors.Is(err, ErrOutside):
 					wsErr(rw, http.StatusForbidden, "path_outside_workspace", "the path is outside the working copy")
 				case errors.Is(err, fs.ErrNotExist):
@@ -384,8 +409,11 @@ func (w *Workspace) write(rw http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if w.inContextDir(p) {
+	if w.inSystemDir(p) {
 		return ErrContextReadOnly
+	}
+	if w.inOwnSkillMD(p) {
+		return ErrSkillMDReserved
 	}
 	b, err := base64.StdEncoding.DecodeString(req.Content)
 	if err != nil {
@@ -401,12 +429,34 @@ func (w *Workspace) write(rw http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
+func (w *Workspace) remove(rw http.ResponseWriter, r *http.Request) error {
+	_, p, err := w.resolveReq(r)
+	if err != nil {
+		return err
+	}
+	if w.inSystemDir(p) {
+		return ErrContextReadOnly
+	}
+	root, err := filepath.Abs(w.Root)
+	if err != nil {
+		return err
+	}
+	if filepath.Clean(p) == filepath.Clean(root) {
+		return errors.New("cannot remove the root")
+	}
+	if err := os.RemoveAll(p); err != nil {
+		return err
+	}
+	rw.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
 func (w *Workspace) mkdir(rw http.ResponseWriter, r *http.Request) error {
 	_, p, err := w.resolveReq(r)
 	if err != nil {
 		return err
 	}
-	if w.inContextDir(p) {
+	if w.inSystemDir(p) {
 		return ErrContextReadOnly
 	}
 	if err := os.MkdirAll(p, 0o755); err != nil {

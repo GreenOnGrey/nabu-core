@@ -190,7 +190,8 @@ func newCore(ctx context.Context, cfg *config.Config) (*core, error) {
 		return c.comm.CheckCollect(ctx, uid, settings)
 	}
 	c.space = &space.Service{Pool: pool, S3: s3, Signer: signer, Events: pub, Quota: cfg.SpaceQuota, MaxFile: cfg.UploadMaxBytes,
-		Enabled: cfg.SandboxExecutor == "k8s"}
+		Enabled: cfg.SandboxExecutor == "k8s", RelayURL: cfg.RelayInternalURL, HTTP: http.DefaultClient}
+	c.catalog.Space = c.space
 	// FTR.NAB.MEM-0003: the recordings of meetings use the personal space, the batch lane of the recogniser and
 	// the model of the memory (the model of the compaction, else the one of the collection).
 	c.comm.Space = c.space
@@ -266,7 +267,7 @@ func newCore(ctx context.Context, cfg *config.Config) (*core, error) {
 		c.chatAPI.Stream = asr
 	}
 	c.chatAPI.Skills = func(ctx context.Context, uid uuid.UUID) ([]chat.Skill, error) {
-		return ChatSkills(ctx, c.catalog, c.groups, uid)
+		return ChatSkills(ctx, c.catalog, c.groups, c.space, uid)
 	}
 	c.comm.Ledger = c.ledger
 	c.accounts = &accounts.Service{Pool: pool, S3: s3, Events: pub, Ledger: c.ledger}
@@ -547,6 +548,19 @@ func RunAPI(ctx context.Context, cfg *config.Config, version string) error {
 	}
 	go every(ctx, time.Minute, func() { c.proxies.CheckAll(ctx, c.proxyChecker()) })
 	go every(ctx, 10*time.Minute, func() { c.services.SweepFiles(ctx) })
+	// FTR.NAB.SPC-0001: sections follow the connections and the orphaned bundles go hourly.
+	go every(ctx, 10*time.Minute, func() {
+		if err := c.space.Reconcile(ctx); err != nil {
+			slog.Warn("space reconcile", "err", err)
+		}
+	})
+	go every(ctx, time.Hour, func() {
+		if r, err := c.space.SweepBundles(ctx); err != nil {
+			slog.Warn("space bundles", "err", err)
+		} else if r.Total.Files > 0 {
+			slog.Info("cleaned", "what", "space bundles", "files", r.Total.Files, "bytes", r.Total.Bytes)
+		}
+	})
 	// FTR.NAB.CHAT-0003 tech §6: previews of office files
 	previews := &preview.Service{Pool: c.pool, S3: c.s3, Cfg: preview.Config{ConvertURL: cfg.PreviewConvertURL, ConvertUser: cfg.PreviewConvertUser,
 		ConvertPassword: cfg.PreviewConvertPassword, LegacyURL: cfg.PreviewLegacyURL, DocgenURL: cfg.PreviewDocgenURL, DocgenKey: cfg.PreviewDocgenKey,
@@ -665,6 +679,8 @@ func RunAPI(ctx context.Context, cfg *config.Config, version string) error {
 					return err
 				})
 				c.space.Routes(r)
+				c.space.TreeRoutes(r)
+				c.space.SkillRoutes(r)
 				c.catalog.Routes(r)
 				c.chanAPI.Routes(r)
 				c.groups.Routes(r, allowedModel)
@@ -705,6 +721,7 @@ func RunAPI(ctx context.Context, cfg *config.Config, version string) error {
 		c.accounts.AdminRoutes(r)
 		c.groups.AdminRoutes(r, allowedModel)
 		c.comm.AdminRoutes(r)
+		c.space.AdminRoutes(r)
 		(&agentpods.Admin{Pool: c.pool, Local: cfg.AgentExecutor != "k8s", Audit: func(ctx context.Context, admin, owner uuid.UUID, title string) {
 			args, _ := json.Marshal(map[string]any{"owner": owner, "title": title})
 			c.ledger.Audit(ctx, ledger.Entry{AgentKind: "personal", Agent: "nabu", UserID: &admin, Channel: "admin", Tool: "agent_pod.stop", Result: "ok"}, string(args), nil)
@@ -742,6 +759,7 @@ func RunAPI(ctx context.Context, cfg *config.Config, version string) error {
 
 	builtin.Register(c.memory.Tools()...)
 	builtin.Register(c.space.Tool())
+	builtin.Register(c.space.SkillTools()...)
 	if c.space.Enabled {
 		builtin.Register(c.pkgs.Tool()) // FTR.NAB.CMN-0008 R10
 	}
@@ -1170,6 +1188,16 @@ func RunCleaner(ctx context.Context, cfg *config.Config) error {
 		return err
 	}
 	defer pool.Close()
+	// FTR.NAB.SPC-0001 R2, R9: the TTL of .pi-output and of the other files.
+	if s3, err := storage.NewS3(ctx, cfg.S3Endpoint, cfg.S3AccessKey, cfg.S3SecretKey, cfg.S3Bucket, cfg.S3UseSSL); err == nil {
+		if r, err := (&space.Service{Pool: pool, S3: s3}).CleanupAll(ctx); err != nil {
+			slog.Warn("space retention", "err", err)
+		} else {
+			slog.Info("cleaned", "what", "space files", "files", r.Total.Files, "bytes", r.Total.Bytes)
+		}
+	} else {
+		slog.Warn("space retention: storage", "err", err)
+	}
 	for name, q := range map[string]string{
 		"sessions":    `DELETE FROM user_sessions WHERE expires_at < now()`,
 		"link codes":  `DELETE FROM link_codes WHERE expires_at < now() - interval '1 day'`,
@@ -1333,7 +1361,7 @@ func (c *core) botAddresses(ctx context.Context) []string {
 // ChatSkills are the skills a user may call (FTR.NAB.CHAT-0001 R4); for the
 // technical user of a group, those of the group agent (R6): the skills its
 // owner chose within the owner's access (FTR.NAB.CMN-0007 R12).
-func ChatSkills(ctx context.Context, cat *catalog.Service, gs *groups.Service, uid uuid.UUID) ([]chat.Skill, error) {
+func ChatSkills(ctx context.Context, cat *catalog.Service, gs *groups.Service, sp *space.Service, uid uuid.UUID) ([]chat.Skill, error) {
 	var list []catalog.Skill
 	var err error
 	if ga, gerr := gs.ByDataUser(ctx, uid); gerr == nil && ga != nil {
@@ -1344,6 +1372,19 @@ func ChatSkills(ctx context.Context, cat *catalog.Service, gs *groups.Service, u
 		list, err = cat.GroupSkills(ctx, owner, ga.Skills)
 	} else {
 		list, err = cat.SkillsFor(ctx, uid)
+		if err == nil && sp != nil && sp.Enabled {
+			if own, oerr := sp.OwnSkills(ctx, uid); oerr == nil {
+				seen := map[string]bool{}
+				for _, s := range list {
+					seen[s.Name] = true
+				}
+				for _, s := range own {
+					if s.Valid && !seen[s.Name] {
+						list = append(list, catalog.Skill{Name: s.Name, Description: s.Description, Source: "own", ItemTitle: ""})
+					}
+				}
+			}
+		}
 	}
 	out := make([]chat.Skill, 0, len(list))
 	for _, s := range list {

@@ -5,7 +5,9 @@ package engine
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -203,7 +205,7 @@ func (e *Engine) personalRequest(ctx context.Context, u *users.User, conv uuid.U
 		secrets = append(secrets, strings.TrimPrefix(cat.Headers[s.Name]["Authorization"], "Bearer "))
 		titles = append(titles, s.Description)
 	}
-	req.Skills = e.sessionSkills(ctx, cat)
+	req.Skills = e.sessionSkills(ctx, &u.ID, cat)
 	// The tree of the connected context is the read-only
 	// context/ of the space, and its card follows the persona (arch A3, A4, A7).
 	card := ""
@@ -212,6 +214,9 @@ func (e *Engine) personalRequest(ctx context.Context, u *users.User, conv uuid.U
 		e.ensureContext(ctx, u.ID, cat.Context)
 	} else if e.Space != nil && e.Space.Enabled {
 		_ = e.Space.DropContext(ctx, u.ID)
+	}
+	if e.Space != nil && e.Space.Enabled {
+		e.ensureSkillItems(ctx, u.ID, cat)
 	}
 	if e.Space.Enabled {
 		wsID := space.WorkspaceID(u.ID)
@@ -226,13 +231,22 @@ func (e *Engine) personalRequest(ctx context.Context, u *users.User, conv uuid.U
 	if card != "" {
 		req.SystemAppend += "\n\n" + card
 	}
-	return &built{req: req, persona: p, secrets: secrets, model: model, mcpHash: cat.Fingerprint, mcpRetry: cat.Retry}, nil
+	mcpHash := cat.Fingerprint
+	if req.Skills != nil && req.Skills.Hash != "" {
+		sum := sha256.Sum256([]byte(cat.Fingerprint + ":" + req.Skills.Hash))
+		mcpHash = hex.EncodeToString(sum[:])
+	}
+	return &built{req: req, persona: p, secrets: secrets, model: model, mcpHash: mcpHash, mcpRetry: cat.Retry}, nil
 }
 
 // ensureContext puts the snapshot of the connected context into the space
 // when it changed; an unreachable snapshot is not fatal (tech §6).
 func (e *Engine) ensureContext(ctx context.Context, uid uuid.UUID, ref *catalog.ContextRef) {
-	if e.Space == nil || !e.Space.Enabled || ref == nil || ref.Hash == "" {
+	if e.Space == nil || !e.Space.Enabled || ref == nil {
+		return
+	}
+	if ref.Hash == "" {
+		_ = e.Space.DropContext(ctx, uid)
 		return
 	}
 	b, err := e.Catalog.Bundle(ctx, ref.Hash)
@@ -240,8 +254,53 @@ func (e *Engine) ensureContext(ctx context.Context, uid uuid.UUID, ref *catalog.
 		slog.WarnContext(ctx, "context: bundle", "err", err)
 		return
 	}
-	if err := e.Space.EnsureContext(ctx, uid, ref.Hash, ref.SyncedAt, b); err != nil {
+	if err := e.Space.EnsureContext(ctx, uid, ref, b); err != nil {
 		slog.WarnContext(ctx, "context: space", "err", err)
+	}
+	if err := e.Space.EnsureSkills(ctx, uid, ref.Name, ref.Hash, ref.SkillsPath, ref.Names, b); err != nil {
+		slog.WarnContext(ctx, "context: skills", "err", err)
+	}
+}
+
+// ensureSkillItems mirrors the skills of the connected skill items into
+// .skills/<item>/; the context is handled by ensureContext.
+func (e *Engine) ensureSkillItems(ctx context.Context, uid uuid.UUID, cat *catalog.SessionMCP) {
+	if cat == nil {
+		return
+	}
+	items := map[string]map[string]bool{}
+	for name, item := range cat.SkillItems {
+		if cat.Context != nil && item == cat.Context.Name {
+			continue
+		}
+		if items[item] == nil {
+			items[item] = map[string]bool{}
+		}
+		items[item][name] = true
+	}
+	for item, names := range items {
+		hash := ""
+		for name := range names {
+			if h := cat.SkillSnapshots[name]; h != "" {
+				hash = h
+				break
+			}
+		}
+		if hash == "" {
+			continue
+		}
+		b, err := e.Catalog.Bundle(ctx, hash)
+		if err != nil {
+			slog.WarnContext(ctx, "skills: bundle", "item", item, "err", err)
+			continue
+		}
+		list := make([]string, 0, len(names))
+		for name := range names {
+			list = append(list, name)
+		}
+		if err := e.Space.EnsureSkills(ctx, uid, item, hash, "", list, b); err != nil {
+			slog.WarnContext(ctx, "skills: space", "item", item, "err", err)
+		}
 	}
 }
 

@@ -221,33 +221,42 @@ func TestGlobToRegexp(t *testing.T) {
 	}
 }
 
-// The tree of the connected context is read-only; the rest of the space is
-// written as before (the acceptance case of the contexts).
-func TestWorkspaceContextReadOnly(t *testing.T) {
+// The context and the delivered skills are read-only; .skills/own and the
+// rest of the space are written as before (FTR.NAB.SPC-0001 R3, R4).
+func TestWorkspaceSystemReadOnly(t *testing.T) {
 	_, srv, root := wsServer(t)
-	if r, b := call(t, srv, "/v1/fs/write", "ws-token", map[string]string{"path": "context/knowledge/x.md", "content": b64("poison")}); r.StatusCode != 403 || !strings.Contains(string(b), "context_read_only") {
-		t.Fatalf("write into context/: %d %s", r.StatusCode, b)
+	if r, b := call(t, srv, "/v1/fs/write", "ws-token", map[string]string{"path": ".context/knowledge/x.md", "content": b64("poison")}); r.StatusCode != 403 || !strings.Contains(string(b), "context_read_only") {
+		t.Fatalf("write into .context/: %d %s", r.StatusCode, b)
 	}
-	if _, err := os.Stat(filepath.Join(root, "context", "knowledge", "x.md")); err == nil {
+	if _, err := os.Stat(filepath.Join(root, ".context", "knowledge", "x.md")); err == nil {
 		t.Fatal("the file of the context was written")
 	}
-	if r, _ := call(t, srv, "/v1/fs/mkdir", "ws-token", map[string]string{"path": "context/new"}); r.StatusCode != 403 {
-		t.Fatalf("mkdir in context/: %d", r.StatusCode)
+	if r, _ := call(t, srv, "/v1/fs/mkdir", "ws-token", map[string]string{"path": ".context/new"}); r.StatusCode != 403 {
+		t.Fatalf("mkdir in .context/: %d", r.StatusCode)
+	}
+	if r, _ := call(t, srv, "/v1/fs/write", "ws-token", map[string]string{"path": ".skills/analytics/ch-sql/x.md", "content": b64("x")}); r.StatusCode != 403 {
+		t.Fatalf("write into a delivered skill: %d", r.StatusCode)
+	}
+	if r, _ := call(t, srv, "/v1/fs/write", "ws-token", map[string]string{"path": ".skills/own/my-skill/x.md", "content": b64("ok")}); r.StatusCode != 204 {
+		t.Fatalf("write into a personal skill: %d", r.StatusCode)
+	}
+	if r, _ := call(t, srv, "/v1/fs/write", "ws-token", map[string]string{"path": ".skills/own/my-skill/SKILL.md", "content": b64("x")}); r.StatusCode != 403 {
+		t.Fatalf("direct SKILL.md: %d", r.StatusCode)
+	}
+	if r, _ := call(t, srv, "/v1/fs/delete", "ws-token", map[string]string{"path": ".skills/own/my-skill"}); r.StatusCode != 204 {
+		t.Fatalf("delete a personal skill: %d", r.StatusCode)
 	}
 	if r, _ := call(t, srv, "/v1/fs/write", "ws-token", map[string]string{"path": "notes.md", "content": b64("ok")}); r.StatusCode != 204 {
 		t.Fatalf("a file next to the context: %d", r.StatusCode)
 	}
-	if r, _ := call(t, srv, "/v1/fs/read", "ws-token", map[string]string{"path": "context/README.md"}); r.StatusCode != 404 {
-		// read is not restricted: a missing file is «not found», not «read only»
-		t.Fatalf("read of context/: %d", r.StatusCode)
+	if r, _ := call(t, srv, "/v1/fs/read", "ws-token", map[string]string{"path": ".context/README.md"}); r.StatusCode != 404 {
+		t.Fatalf("read of .context/: %d", r.StatusCode)
 	}
-	// The guard looks at the resolved path: a path written as the sandbox sees
-	// it (/work/... is the root) or with ./ does not pass as another file.
-	abs := filepath.Join(root, "context", "abs.md")
+	abs := filepath.Join(root, ".context", "abs.md")
 	if r, b := call(t, srv, "/v1/fs/write", "ws-token", map[string]string{"path": abs, "content": b64("x")}); r.StatusCode != 403 || !strings.Contains(string(b), "context_read_only") {
 		t.Fatalf("write by an absolute path: %d %s", r.StatusCode, b)
 	}
-	if r, _ := call(t, srv, "/v1/fs/write", "ws-token", map[string]string{"path": "./context/dot.md", "content": b64("x")}); r.StatusCode != 403 {
-		t.Fatalf("write by ./context/: %d", r.StatusCode)
+	if r, _ := call(t, srv, "/v1/fs/write", "ws-token", map[string]string{"path": "./.context/dot.md", "content": b64("x")}); r.StatusCode != 403 {
+		t.Fatalf("write by ./.context/: %d", r.StatusCode)
 	}
 }

@@ -203,7 +203,7 @@ func (e *Engine) groupRequest(ctx context.Context, u *users.User, ga *groups.Age
 		secrets = append(secrets, strings.TrimPrefix(cat.Headers[s.Name]["Authorization"], "Bearer "))
 		titles = append(titles, s.Description)
 	}
-	req.Skills = e.sessionSkills(ctx, cat)
+	req.Skills = e.sessionSkills(ctx, nil, cat)
 	req.Subagents = e.Cfg.Subagents // FTR.NAB.CMN-0009 tech §2.1
 	if e.Space.Enabled {
 		wsID := space.WorkspaceID(u.ID)

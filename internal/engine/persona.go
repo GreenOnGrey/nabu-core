@@ -182,7 +182,9 @@ const SandboxRule = "Your sandbox has a fixed set of tools (its profile): check 
 // SpaceNote is what a session with a space must know about its files (FTR.NAB.CMN-0001 tech, decision 28): the
 // names are exact and may differ from the conversation, and a temporary file belongs to the space.
 const SpaceNote = "File names are exact: when a name comes from the conversation, memory or instructions, list the directory first " +
-	"and use the stored name. Keep temporary files under /work/tmp: /tmp is outside the space and is not visible to the file tools."
+	"and use the stored name. Keep temporary files under /work/tmp: /tmp is outside the space and is not visible to the file tools. " +
+	"The connected context is in .context/ (read-only); catalog skills are in .skills/<catalog item>/<skill>/ (read-only); " +
+	"personal skills are in .skills/own/<skill>/ and you may read and edit them with skill_get and skill_save."
 
 // DocumentsRule is how an agent makes documents (FTR.NAB.CHAT-0003 R17).
 const DocumentsRule = "For documents use the tools of the service of documents first: render_document (Markdown → DOCX, PDF, PPTX; a Markdown file of the space goes in source, " +

@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"path"
 	"sort"
@@ -26,6 +27,7 @@ type Skill struct {
 	Description string    `json:"description"`
 	ItemID      uuid.UUID `json:"itemId"`
 	ItemTitle   string    `json:"itemTitle"`
+	Source      string    `json:"source,omitempty"`
 }
 
 // skillsCache keeps what is read from snapshots: the descriptions of their
@@ -106,7 +108,7 @@ func (s *Service) skillsOf(ctx context.Context, uid uuid.UUID, connected bool, w
 				continue
 			}
 			seen[n] = true
-			out = append(out, Skill{Name: n, Description: descr[n], ItemID: it.id, ItemTitle: it.title})
+			out = append(out, Skill{Name: n, Description: descr[n], ItemID: it.id, ItemTitle: it.title, Source: "catalog"})
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
@@ -346,3 +348,89 @@ func (s *Service) SessionSkills(ctx context.Context, m *SessionMCP) (string, []s
 	cache.mu.Unlock()
 	return hash, names, nil
 }
+
+// StoreBundle puts a session bundle under its sha256 and returns the hash.
+// The engine uses it for the merge of the catalog and personal skills
+// (FTR.NAB.SPC-0001 R5).
+func (s *Service) StoreBundle(ctx context.Context, bundle []byte) (string, error) {
+	sum := sha256.Sum256(bundle)
+	hash := "sha256:" + hex.EncodeToString(sum[:])
+	if err := s.S3.Put(ctx, "skills/"+hex.EncodeToString(sum[:])+".tar.gz", bytes.NewReader(bundle), int64(len(bundle)), "application/gzip"); err != nil {
+		return "", err
+	}
+	return hash, nil
+}
+
+// MergeBundles combines two tar.gz snapshots; a name met twice is taken from
+// the first bundle. The result is deterministic (sorted names, zero mtime).
+func MergeBundles(first, second []byte) ([]byte, error) {
+	files := map[string][]byte{}
+	read := func(b []byte) error {
+		if len(b) == 0 {
+			return nil
+		}
+		gz, err := gzip.NewReader(bytes.NewReader(b))
+		if err != nil {
+			return err
+		}
+		defer gz.Close()
+		tr := tar.NewReader(gz)
+		for {
+			h, err := tr.Next()
+			if err == io.EOF {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if h.Typeflag != tar.TypeReg {
+				continue
+			}
+			name := path.Clean(strings.TrimPrefix(h.Name, "./"))
+			if name == "." || name == ".." || strings.HasPrefix(name, "../") {
+				return errInvalidBundle
+			}
+			if _, ok := files[name]; ok {
+				continue
+			}
+			data, err := io.ReadAll(io.LimitReader(tr, h.Size))
+			if err != nil {
+				return err
+			}
+			files[name] = data
+		}
+	}
+	if err := read(first); err != nil {
+		return nil, err
+	}
+	if err := read(second); err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(files))
+	for n := range files {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	gz.ModTime = time.Unix(0, 0)
+	tw := tar.NewWriter(gz)
+	for _, n := range names {
+		data := files[n]
+		if err := tw.WriteHeader(&tar.Header{Name: n, Mode: 0o644, Size: int64(len(data)), ModTime: time.Unix(0, 0), Typeflag: tar.TypeReg}); err != nil {
+			return nil, err
+		}
+		if _, err := tw.Write(data); err != nil {
+			return nil, err
+		}
+	}
+	if err := tw.Close(); err != nil {
+		return nil, err
+	}
+	if err := gz.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+var errInvalidBundle = errors.New("invalid skills bundle")

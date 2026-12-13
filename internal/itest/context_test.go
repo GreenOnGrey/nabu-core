@@ -144,7 +144,8 @@ func TestSpaceContextTree(t *testing.T) {
 	sp := &space.Service{Pool: pool, S3: &mem{m: map[string][]byte{}}, Signer: jwt.NewSigner("https://n", key), Quota: 1 << 20, MaxFile: 1 << 20}
 	uid := newUser(t, "ctx-space-"+uuid.NewString()[:8]+"@x.org")
 	bundle := tarGz(t, map[string]string{"AGENTS.md": "card", "knowledge/README.md": "kb"})
-	if err := sp.EnsureContext(ctx, uid, "sha256:"+strings.Repeat("a", 64), nil, bundle); err != nil {
+	ref := &catalog.ContextRef{Name: "analytics", Hash: "sha256:" + strings.Repeat("a", 64), SkillsPath: "skills"}
+	if err := sp.EnsureContext(ctx, uid, ref, bundle); err != nil {
 		t.Fatalf("ensure: %v", err)
 	}
 	files, _ := sp.Manifest(ctx, uid)
@@ -152,29 +153,30 @@ func TestSpaceContextTree(t *testing.T) {
 	for _, f := range files {
 		paths[f.Path] = true
 	}
-	for _, want := range []string{"context/AGENTS.md", "context/knowledge/README.md", "context/.nabu-context.json"} {
+	for _, want := range []string{".context/AGENTS.md", ".context/knowledge/README.md"} {
 		if !paths[want] {
 			t.Fatalf("%s is not in the space: %v", want, paths)
 		}
 	}
 	// The same snapshot is not written twice.
-	if err := sp.EnsureContext(ctx, uid, "sha256:"+strings.Repeat("a", 64), nil, bundle); err != nil {
+	if err := sp.EnsureContext(ctx, uid, ref, bundle); err != nil {
 		t.Fatal(err)
 	}
-	if files, _ := sp.Manifest(ctx, uid); len(files) != 3 {
+	if files, _ := sp.Manifest(ctx, uid); len(files) != 2 {
 		t.Fatalf("the tree was written again: %d files", len(files))
 	}
 	// Another snapshot replaces the whole tree: the removed file is gone.
 	next := tarGz(t, map[string]string{"AGENTS.md": "card v2"})
-	if err := sp.EnsureContext(ctx, uid, "sha256:"+strings.Repeat("b", 64), nil, next); err != nil {
+	ref2 := &catalog.ContextRef{Name: "analytics", Hash: "sha256:" + strings.Repeat("b", 64), SkillsPath: "skills"}
+	if err := sp.EnsureContext(ctx, uid, ref2, next); err != nil {
 		t.Fatal(err)
 	}
 	files, _ = sp.Manifest(ctx, uid)
-	if len(files) != 2 {
+	if len(files) != 1 {
 		t.Fatalf("the old tree stays: %+v", files)
 	}
 	for _, f := range files {
-		if f.Path == "context/knowledge/README.md" {
+		if f.Path == ".context/knowledge/README.md" {
 			t.Fatal("a file of the previous snapshot is still there")
 		}
 	}

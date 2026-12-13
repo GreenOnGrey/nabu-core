@@ -66,6 +66,7 @@ type Skill struct {
 	Description string    `json:"description"`
 	ItemID      uuid.UUID `json:"itemId"`
 	ItemTitle   string    `json:"itemTitle"`
+	Source      string    `json:"source,omitempty"`
 }
 
 // API serves the site's (and the delegated clients') conversation endpoints.
