@@ -82,6 +82,9 @@ type Service struct {
 	Enabled bool
 	// Profiles tells space_info the profile of the sandbox (FTR.NAB.CMN-0008 R5).
 	Profiles *sandboxprofile.Service
+	// RelayURL and HTTP reach a running sandbox for folder deletion (FTR.NAB.SPC-0001).
+	RelayURL string
+	HTTP     *http.Client
 }
 
 // Key is the S3 key of a file.
@@ -279,8 +282,12 @@ func (s *Service) Routes(r chi.Router) {
 		if err != nil {
 			return err
 		}
+		sections, err := s.SectionTotals(r.Context(), p.UserID)
+		if err != nil {
+			return err
+		}
 		httpx.JSON(w, 200, map[string]any{"state": i.State, "usedBytes": i.UsedBytes, "quotaBytes": i.QuotaBytes, "files": i.Files,
-			"lastActivityAt": i.LastActive, "enabled": s.Enabled})
+			"lastActivityAt": i.LastActive, "enabled": s.Enabled, "sections": sections, "retention": s.Retention(r.Context())})
 		return nil
 	}))
 	r.Get("/space/files", httpx.Handler(func(w http.ResponseWriter, r *http.Request) error {
@@ -339,7 +346,7 @@ func (s *Service) Routes(r chi.Router) {
 		if err != nil {
 			return err
 		}
-		if err := s.Delete(r.Context(), p.UserID, r.URL.Query().Get("path")); err != nil {
+		if _, err := s.DeleteTree(r.Context(), p.UserID, r.URL.Query().Get("path"), r.URL.Query().Get("recursive") == "1", false); err != nil {
 			return err
 		}
 		httpx.NoContent(w)

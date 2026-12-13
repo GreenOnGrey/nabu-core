@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"sort"
 	"time"
 
 	"github.com/google/uuid"
@@ -240,16 +241,61 @@ func (e *Engine) publishContext(ctx context.Context, uid, conv uuid.UUID, tokens
 
 // sessionSkills is the skills snapshot of a session: the snapshots of several
 // items merged into one (FTR.NAB.CHAT-0001 R5); nil without skills.
-func (e *Engine) sessionSkills(ctx context.Context, cat *catalog.SessionMCP) *agent.Skills {
-	if cat == nil || len(cat.Skills) == 0 {
+func (e *Engine) sessionSkills(ctx context.Context, uid *uuid.UUID, cat *catalog.SessionMCP) *agent.Skills {
+	if cat == nil {
 		return nil
 	}
 	hash, names, err := e.Catalog.SessionSkills(ctx, cat)
-	if err != nil || hash == "" {
+	if err != nil {
 		slog.WarnContext(ctx, "skills of a session", "err", err)
 		return nil
 	}
-	return &agent.Skills{Hash: hash, Names: names}
+	var ownHash string
+	var ownNames []string
+	var ownBundle []byte
+	if uid != nil && e.Space != nil && e.Space.Enabled {
+		ownHash, ownNames, ownBundle, err = e.Space.OwnSkillsBundle(ctx, *uid)
+		if err != nil {
+			slog.WarnContext(ctx, "personal skills", "err", err)
+		}
+	}
+	if ownHash == "" {
+		if hash == "" {
+			return nil
+		}
+		return &agent.Skills{Hash: hash, Names: names}
+	}
+	if hash == "" {
+		return &agent.Skills{Hash: ownHash, Names: ownNames}
+	}
+	// The catalog wins a name met twice; the personal skill stays in the
+	// space but is not delivered to Pi (FTR.NAB.SPC-0001 R8).
+	seen := map[string]bool{}
+	for _, n := range names {
+		seen[n] = true
+	}
+	for _, n := range ownNames {
+		if !seen[n] {
+			names = append(names, n)
+		}
+	}
+	b, err := e.Catalog.Bundle(ctx, hash)
+	if err != nil {
+		slog.WarnContext(ctx, "skills bundle", "err", err)
+		return &agent.Skills{Hash: hash, Names: names}
+	}
+	merged, err := catalog.MergeBundles(b, ownBundle)
+	if err != nil {
+		slog.WarnContext(ctx, "merge skills", "err", err)
+		return &agent.Skills{Hash: hash, Names: names}
+	}
+	mh, err := e.Catalog.StoreBundle(ctx, merged)
+	if err != nil {
+		slog.WarnContext(ctx, "store merged skills", "err", err)
+		return &agent.Skills{Hash: hash, Names: names}
+	}
+	sort.Strings(names)
+	return &agent.Skills{Hash: mh, Names: names}
 }
 
 // imagesFor keeps the images of a prompt only for a model that sees them

@@ -85,6 +85,19 @@ func New(cfg Config) *Sandbox {
 
 // Excluded reports whether a path is not synced (SPC-06): directory patterns
 // end with "/", others match the base name.
+// systemPath reports whether the server owns the path: the context and the
+// delivered skills are replaced regardless of a local edit (FTR.NAB.SPC-0001 R11).
+func systemPath(p string) bool {
+	p = strings.TrimPrefix(filepath.ToSlash(p), "./")
+	if p == ".context" || strings.HasPrefix(p, ".context/") {
+		return true
+	}
+	if p == ".skills" || strings.HasPrefix(p, ".skills/") {
+		return !(p == ".skills/own" || strings.HasPrefix(p, ".skills/own/"))
+	}
+	return false
+}
+
 func Excluded(rel string, patterns []string) bool {
 	rel = filepath.ToSlash(rel)
 	for _, p := range patterns {
@@ -374,7 +387,7 @@ func (s *Sandbox) pull(ctx context.Context, local map[string]entry) error {
 		if ok && k.sha == f.SHA256 {
 			continue
 		}
-		if hasLocal && ok && (l.size != k.size || !l.mtime.Equal(k.mtime)) {
+		if !systemPath(f.Path) && hasLocal && ok && (l.size != k.size || !l.mtime.Equal(k.mtime)) {
 			continue // changed on both sides: the agent's copy wins and is uploaded
 		}
 		if err := s.download(ctx, f); err != nil {
@@ -385,6 +398,10 @@ func (s *Sandbox) pull(ctx context.Context, local map[string]entry) error {
 	var gone []string
 	for p, k := range s.known {
 		if _, ok := remote[p]; !ok {
+			if systemPath(p) {
+				gone = append(gone, p)
+				continue
+			}
 			if l, ok := local[p]; ok && l.size == k.size && l.mtime.Equal(k.mtime) {
 				gone = append(gone, p)
 			}

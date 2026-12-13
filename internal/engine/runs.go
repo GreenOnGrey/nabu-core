@@ -356,7 +356,7 @@ func (e *Engine) serviceTurn(ctx context.Context, runID uuid.UUID, ag *services.
 		req.MCP = append(req.MCP, agent.MCPServer{Name: c.Name, URL: c.URL, HeaderNames: names, Exposure: "direct", Description: clientName + " tools of this run"})
 		req.Secrets.MCPHeaders[c.Name] = c.Headers
 	}
-	req.Skills = e.sessionSkills(ctx, cat)
+	req.Skills = e.sessionSkills(ctx, nil, cat)
 	wsID, hasCopy := "", false // FTR.HMR.CMN-0008 R6, R7: the check runs in the sandbox of the run
 	switch ag.Workspace {
 	case services.WorkspaceNabu:

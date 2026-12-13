@@ -153,6 +153,9 @@ type Service struct {
 	Files FileSnapshot
 	// Results moves result files of tools to the space (FTR.NAB.CHAT-0003 R10).
 	Results ResultStore
+	// Space removes the files of a disconnected context or skill item
+	// (FTR.NAB.SPC-0001 R3–R4); nil — the next session or worker cleans them.
+	Space SpaceCleaner
 	// MemoryRead records what a run of the collector has read (FTR.NAB.CMN-0003
 	// decision 66): the threads and the messages it may name later; nil — nothing is
 	// recorded, and the run may name only the batch.
@@ -955,6 +958,12 @@ func (s *Service) putConnection(ctx context.Context, ex execer, uid, id uuid.UUI
 	return err
 }
 
+// SpaceCleaner removes the files of a catalog item from a user's space.
+type SpaceCleaner interface {
+	DropContext(ctx context.Context, uid uuid.UUID) error
+	DropSkills(ctx context.Context, uid uuid.UUID, item string) error
+}
+
 // replaceContext swaps the context of a user in one transaction (R7).
 func (s *Service) replaceContext(ctx context.Context, uid, id uuid.UUID) error {
 	if err := postgres.InTx(ctx, s.Pool, func(tx pgx.Tx) error {
@@ -965,6 +974,9 @@ func (s *Service) replaceContext(ctx context.Context, uid, id uuid.UUID) error {
 		return err
 	}); err != nil {
 		return err
+	}
+	if s.Space != nil {
+		_ = s.Space.DropContext(ctx, uid)
 	}
 	if s.Events != nil {
 		s.Events.Publish(ctx, events.Event{Type: events.ConnectionsChanged, UserID: &uid, Data: map[string]any{"itemId": id}})
@@ -982,8 +994,18 @@ func (s *Service) observeContextUsers(ctx context.Context) {
 
 // Disconnect revokes a personal access or disables an item (CAT-03).
 func (s *Service) Disconnect(ctx context.Context, uid, id uuid.UUID) error {
+	var typ, name string
+	_ = s.Pool.QueryRow(ctx, `SELECT c.type, c.name FROM catalog_items c WHERE c.id = $1`, id).Scan(&typ, &name)
 	if _, err := s.Pool.Exec(ctx, `DELETE FROM user_connections WHERE user_id = $1 AND item_id = $2`, uid, id); err != nil {
 		return err
+	}
+	if s.Space != nil {
+		switch typ {
+		case "context":
+			_ = s.Space.DropContext(ctx, uid)
+		case "skill":
+			_ = s.Space.DropSkills(ctx, uid, name)
+		}
 	}
 	if s.Events != nil {
 		s.Events.Publish(ctx, events.Event{Type: events.ConnectionsChanged, UserID: &uid, Data: map[string]any{"itemId": id}})
@@ -1006,6 +1028,9 @@ type SessionMCP struct {
 	// lives in: empty for a skill item, the skills path for a context
 	// (A2 of the contexts).
 	SkillPrefixes map[string]string
+	// SkillItems maps a skill to the name of its catalog item: the directory
+	// of its files in .skills/<item>/<skill> (FTR.NAB.SPC-0001 R4).
+	SkillItems map[string]string
 	// Context is the connected context of the session (R4–R6 of the contexts).
 	Context *ContextRef
 	// Fingerprint changes when an MCP item of the session, its tools, the tools
@@ -1024,6 +1049,7 @@ type SessionMCP struct {
 // ContextRef is the context of a personal session: the snapshot, the paths
 // inside it and the skills of the context.
 type ContextRef struct {
+	Name             string
 	Hash             string
 	SkillsPath       string
 	InstructionsPath string
@@ -1119,7 +1145,7 @@ func (s *Service) ForSession(ctx context.Context, uid uuid.UUID, ch, conv string
 		return nil, err
 	}
 	defer rows.Close()
-	out := &SessionMCP{Headers: map[string]map[string]string{}, SkillSnapshots: map[string]string{}, SkillPrefixes: map[string]string{}}
+	out := &SessionMCP{Headers: map[string]map[string]string{}, SkillSnapshots: map[string]string{}, SkillPrefixes: map[string]string{}, SkillItems: map[string]string{}}
 	g, err := s.granted(ctx, uid)
 	if err != nil {
 		return nil, err
@@ -1147,7 +1173,7 @@ func (s *Service) ForSession(ctx context.Context, uid uuid.UUID, ch, conv string
 			meta := &ContextMeta{}
 			_ = json.Unmarshal(ctxMeta, meta)
 			meta = normalizeContext(meta)
-			ref := &ContextRef{SkillsPath: meta.SkillsPath, InstructionsPath: meta.InstructionsPath, SyncedAt: syncedAt}
+			ref := &ContextRef{Name: name, SkillsPath: meta.SkillsPath, InstructionsPath: meta.InstructionsPath, SyncedAt: syncedAt}
 			if snap != nil {
 				ref.Hash = *snap
 			}
@@ -1160,6 +1186,7 @@ func (s *Service) ForSession(ctx context.Context, uid uuid.UUID, ch, conv string
 				out.Skills = append(out.Skills, n)
 				if snap != nil {
 					out.SkillSnapshots[n] = *snap
+					out.SkillItems[n] = name
 					// The prefix is the cleaned path: the merge of the
 					// session strips it from the snapshot (FTR.NAB.CMN-0011 A2).
 					out.SkillPrefixes[n] = skillsPrefix(meta)
@@ -1185,10 +1212,14 @@ func (s *Service) ForSession(ctx context.Context, uid uuid.UUID, ch, conv string
 		}
 		var names []string
 		_ = json.Unmarshal(skills, &names)
+		if snap != nil {
+			fp.Write([]byte(name + ":skill:" + *snap + ";"))
+		}
 		for _, n := range names {
 			out.Skills = append(out.Skills, n)
 			if snap != nil {
 				out.SkillSnapshots[n] = *snap
+				out.SkillItems[n] = name
 			}
 		}
 	}
