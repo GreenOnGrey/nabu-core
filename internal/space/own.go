@@ -36,10 +36,10 @@ type OwnSkill struct {
 
 // OwnSkillFile is SKILL.md of a personal skill.
 type OwnSkillFile struct {
-	Name         string
-	Description  string
-	Instructions string
-	Files        []string
+	Name         string   `json:"name"`
+	Description  string   `json:"description"`
+	Instructions string   `json:"instructions"`
+	Files        []string `json:"files,omitempty"`
 }
 
 // OwnSkills lists the personal skills, including drafts without SKILL.md.

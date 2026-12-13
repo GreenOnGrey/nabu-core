@@ -70,6 +70,18 @@ func (s *Service) SkillRoutes(r chi.Router) {
 		httpx.JSON(w, 200, map[string]any{"path": OwnDir + "/" + name + "/SKILL.md"})
 		return nil
 	}))
+	r.Get("/space/skills/{name}", httpx.Handler(func(w http.ResponseWriter, r *http.Request) error {
+		p, err := httpx.MustPrincipal(r)
+		if err != nil {
+			return err
+		}
+		f, err := s.OwnSkill(r.Context(), p.UserID, chi.URLParam(r, "name"))
+		if err != nil {
+			return err
+		}
+		httpx.JSON(w, 200, f)
+		return nil
+	}))
 }
 
 func (s *Service) checkOwnName(r *http.Request, name string) error {
