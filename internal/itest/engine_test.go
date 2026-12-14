@@ -95,6 +95,15 @@ func TestEngineWithPi(t *testing.T) {
 		if strings.Contains(last, "keep searching") {
 			return &fakellm.Reply{ToolCalls: []fakellm.ToolCall{{Name: toolNamed(r, "memory_search"), Args: map[string]any{"query": "no-such-words"}}}}
 		}
+		if strings.Contains(last, "run of the scheduled task") {
+			if r.ToolResults() == 0 {
+				if n := toolNamed(r, "task_result"); n != "" {
+					return &fakellm.Reply{ToolCalls: []fakellm.ToolCall{{Name: n, Args: map[string]any{"notify": true, "text": "say tea"}}}}
+				}
+				return &fakellm.Reply{Text: "no task_result tool: " + strings.Join(r.ToolNames(), ",")}
+			}
+			return &fakellm.Reply{Text: "done"}
+		}
 		if strings.Contains(last, "remember") && r.ToolResults() == 0 {
 			if n := toolNamed(r, "memory_save"); n != "" {
 				return &fakellm.Reply{ToolCalls: []fakellm.ToolCall{{Name: n, Args: map[string]any{"text": "Prefers green tea"}}}}

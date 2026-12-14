@@ -234,3 +234,189 @@ func callTaskTool(t *testing.T, s *tasks.Service, name string, g mcp.Grant, args
 	t.Fatalf("no tool %s", name)
 	return "", nil
 }
+
+// TSK-45–TSK-48: a manual run does not change the schedule or the failure
+// counter; task_result records the result and can suppress the notification.
+func TestTaskRunNowAndResult(t *testing.T) {
+	ctx := context.Background()
+	uid := newUser(t, "tsk-run-now@x.org")
+	s := taskService()
+	s.Bus = &bus{}
+	tk := newCronTask(t, s, uid)
+	if _, err := pool.Exec(ctx, `UPDATE scheduled_tasks SET failures = 2 WHERE id = $1`, tk.ID); err != nil {
+		t.Fatal(err)
+	}
+	before, err := s.Get(ctx, uid, tk.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := s.RunNow(ctx, uid, tk.ID)
+	if err != nil || !run.Manual || run.Status != "running" || !run.Notify {
+		t.Fatalf("run now: %+v %v", run, err)
+	}
+	after, err := s.Get(ctx, uid, tk.ID)
+	if err != nil || after.Status != "active" || after.Failures != 2 || after.NextRunAt == nil || !after.NextRunAt.Equal(*before.NextRunAt) {
+		t.Fatalf("manual run changed the task: %+v %v", after, err)
+	}
+	if _, err := s.RunNow(ctx, uid, tk.ID); errCode(err) != "task_run_in_progress" {
+		t.Fatalf("second manual run: %v", err)
+	}
+	var resultTool *mcp.Tool
+	for _, tl := range s.Tools() {
+		if tl.Name == "task_result" {
+			tl := tl
+			resultTool = &tl
+		}
+	}
+	if resultTool == nil {
+		t.Fatal("task_result is not registered")
+	}
+	g := mcp.Grant{UserID: uid, TaskID: tk.ID, RunID: run.ID}
+	if resultTool.Available != nil && (!resultTool.Available(ctx, g) || resultTool.Available(ctx, mcp.Grant{UserID: uid})) {
+		t.Fatal("task_result is offered outside a task run")
+	}
+	if _, err := resultTool.Handler(ctx, g, json.RawMessage(`{"notify":false,"text":"No anomalies"}`)); err != nil {
+		t.Fatalf("task_result: %v", err)
+	}
+	if _, err := resultTool.Handler(ctx, g, json.RawMessage(`{"notify":false,"text":"again"}`)); err == nil {
+		t.Fatal("a second task_result is accepted")
+	}
+	reported, notify, text, err := s.RunResult(ctx, run.ID)
+	if err != nil || !reported || notify || text != "No anomalies" {
+		t.Fatalf("run result: %v %v %q %v", reported, notify, text, err)
+	}
+	if err := s.Finish(ctx, run.ID, true, text, "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Get(ctx, uid, tk.ID)
+	if err != nil || got.Failures != 2 || got.Status != "active" {
+		t.Fatalf("manual run touched the failure counter: %+v %v", got, err)
+	}
+	runs, err := s.Runs(ctx, uid, tk.ID, httpx.Page{Limit: 10})
+	if err != nil || len(runs.Items) != 1 || !runs.Items[0].Manual || runs.Items[0].Notify || runs.Items[0].Result == nil || *runs.Items[0].Result != "No anomalies" {
+		t.Fatalf("runs: %+v %v", runs, err)
+	}
+	if _, err := s.Cancel(ctx, uid, tk.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RunNow(ctx, uid, tk.ID); errCode(err) != "task_not_active" {
+		t.Fatalf("cancelled task run: %v", err)
+	}
+}
+
+// TSK-49–TSK-52: task_result controls the notification; a missing result gets
+// one corrective prompt and then fails the run instead of losing it silently.
+func TestTaskResultNotification(t *testing.T) {
+	ctx := context.Background()
+	r := newChatRig(t)
+	uid := newUser(t, "tsk-result-"+uuid.NewString()[:6]+"@x.org")
+	ts := &tasks.Service{Pool: pool, Events: r.ev, Bus: r.bus, Rules: tasks.Rules{MinInterval: 15 * time.Minute, MaxActive: 20},
+		Catchup: time.Hour, Tick: time.Second, MaxFailures: 3, DefaultTimezone: "UTC"}
+	r.eng.Tasks = ts
+	r.eng.Cfg.TaskRunTimeout = time.Minute
+	var resultTool *mcp.Tool
+	for _, tl := range ts.Tools() {
+		if tl.Name == "task_result" {
+			tl := tl
+			resultTool = &tl
+		}
+	}
+	if resultTool == nil {
+		t.Fatal("task_result is not registered")
+	}
+	main, err := r.api.Store.Main(ctx, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newRun := func(title string) (*tasks.Task, uuid.UUID, mcp.Grant) {
+		in := tasks.CreateInput{Title: title, Instruction: "Check metrics. Notify only if there are anomalies."}
+		in.Schedule.Once = time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+		tk, err := ts.Create(ctx, uid, in, "web", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = pool.Exec(ctx, `UPDATE scheduled_tasks SET next_run_at = now() - interval '1 minute' WHERE id = $1`, tk.ID)
+		if n, err := ts.Due(ctx); err != nil || n != 1 {
+			t.Fatalf("due %d %v", n, err)
+		}
+		var runID uuid.UUID
+		if err := pool.QueryRow(ctx, `SELECT id FROM task_runs WHERE task_id = $1 ORDER BY started_at DESC LIMIT 1`, tk.ID).Scan(&runID); err != nil {
+			t.Fatal(err)
+		}
+		return tk, runID, mcp.Grant{UserID: uid, TaskID: tk.ID, RunID: runID}
+	}
+	handle := func(tk *tasks.Task, runID uuid.UUID) {
+		t.Helper()
+		payload, _ := json.Marshal(tasks.RunMessage{RunID: runID, TaskID: tk.ID, UserID: uid})
+		if err := r.eng.HandleTaskRun(ctx, nil, payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// TSK-49: notify=false sends no message, the run is successful and the result stays in history.
+	tk, runID, g := newRun("Metrics")
+	beforeHistory, err := r.api.Store.History(ctx, main.ID, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	r.op.during = func() {
+		calls++
+		if calls == 1 {
+			return // the first answer misses task_result; the corrective prompt asks for it
+		}
+		if _, err := resultTool.Handler(ctx, g, json.RawMessage(`{"notify":false,"text":"No anomalies"}`)); err != nil {
+			t.Error(err)
+		}
+	}
+	handle(tk, runID)
+	r.op.during = nil
+	if calls != 2 {
+		t.Fatalf("corrective prompt calls: %d", calls)
+	}
+	if prompts := r.op.prompts; len(prompts) < 2 || !strings.Contains(r.op.last().Text, "You have not called task_result") {
+		t.Fatalf("the corrective prompt is missing: %+v", r.op.last())
+	}
+	afterHistory, err := r.api.Store.History(ctx, main.ID, 50)
+	if err != nil || len(afterHistory) != len(beforeHistory) {
+		t.Fatalf("a suppressed run posted a message: %d -> %d (%v)", len(beforeHistory), len(afterHistory), err)
+	}
+	var status string
+	var notify bool
+	var summary, result *string
+	var messageID *uuid.UUID
+	if err := pool.QueryRow(ctx, `SELECT status, notify, summary, result, message_id FROM task_runs WHERE id = $1`, runID).
+		Scan(&status, &notify, &summary, &result, &messageID); err != nil {
+		t.Fatal(err)
+	}
+	if status != "succeeded" || notify || messageID != nil || summary == nil || *summary != "No anomalies" || result == nil || *result != "No anomalies" {
+		t.Fatalf("suppressed run: %s notify=%v summary=%v result=%v message=%v", status, notify, summary, result, messageID)
+	}
+	// TSK-50: a run without task_result fails after the corrective prompt.
+	tk2, run2, _ := newRun("No result")
+	// notify=true delivers the text to the main conversation.
+	r.op.during = func() {
+		if _, err := resultTool.Handler(ctx, mcp.Grant{UserID: uid, TaskID: tk2.ID, RunID: run2},
+			json.RawMessage(`{"notify":true,"text":"Anomaly found"}`)); err != nil {
+			t.Error(err)
+		}
+	}
+	handle(tk2, run2)
+	r.op.during = nil
+	hist, err := r.api.Store.History(ctx, main.ID, 5)
+	if err != nil || len(hist) == 0 || !strings.Contains(hist[0].Text, "Anomaly found") {
+		t.Fatalf("notified run: %+v %v", hist, err)
+	}
+	status = ""
+	if err := pool.QueryRow(ctx, `SELECT status FROM task_runs WHERE id = $1`, run2).Scan(&status); err != nil || status != "succeeded" {
+		t.Fatalf("notified run status: %s %v", status, err)
+	}
+	tk3, run3, _ := newRun("Missing result")
+	handle(tk3, run3)
+	var class, errText *string
+	if err := pool.QueryRow(ctx, `SELECT status, error_class, error_text FROM task_runs WHERE id = $1`, run3).Scan(&status, &class, &errText); err != nil {
+		t.Fatal(err)
+	}
+	if status != "failed" || errText == nil || !strings.Contains(*errText, "task_result") {
+		t.Fatalf("missing result: %s %v %v", status, class, errText)
+	}
+}

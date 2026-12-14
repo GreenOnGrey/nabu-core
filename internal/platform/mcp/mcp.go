@@ -125,9 +125,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	g.UserID, _ = uuid.Parse(c.User)
 	g.Conversation, _ = uuid.Parse(c.Conversation)
 	g.TaskID, _ = uuid.Parse(c.Task)
+	g.RunID, _ = uuid.Parse(c.Run)
 	if c.HasScope(ScopeMemoryRun) {
 		g.Scope = ScopeMemoryRun
-		g.RunID, _ = uuid.Parse(c.Run)
 	}
 	if g.Channel == "" && g.Conversation != uuid.Nil && s.ChannelOf != nil {
 		g.Channel = s.ChannelOf(r.Context(), g.Conversation)

@@ -163,7 +163,7 @@ func (s *segmenter) rest() string {
 // and the skills chosen by the owner; no personal access of members.
 // override is the model of a task (FTR.NAB.TSK-0001 R1); nil — the model of
 // the group agent.
-func (e *Engine) groupRequest(ctx context.Context, u *users.User, ga *groups.Agent, conv uuid.UUID, label string, override *models.Choice) (*built, error) {
+func (e *Engine) groupRequest(ctx context.Context, u *users.User, ga *groups.Agent, conv uuid.UUID, taskID, runID *uuid.UUID, label string, override *models.Choice) (*built, error) {
 	// FTR.NAB.CMN-0007 R12: a group agent has the access of its owner
 	// (without an owner: that of "All users")
 	owner := uuid.Nil
@@ -190,7 +190,14 @@ func (e *Engine) groupRequest(ctx context.Context, u *users.User, ga *groups.Age
 	if cat, err = e.Catalog.ForGroup(ctx, ga.ID, ga.Skills, convStr, tokenTTL, owner); err != nil {
 		return nil, err
 	}
-	builtinTok := e.Signer.Issue(jwt.Claims{Audience: jwt.AudMCP, Subject: "builtin", User: u.ID.String(), Conversation: convStr}, tokenTTL)
+	claims := jwt.Claims{Audience: jwt.AudMCP, Subject: "builtin", User: u.ID.String(), Conversation: convStr}
+	if taskID != nil {
+		claims.Task = taskID.String()
+	}
+	if runID != nil {
+		claims.Run = runID.String()
+	}
+	builtinTok := e.Signer.Issue(claims, tokenTTL)
 	req := agent.SessionRequest{Kind: agent.KindChat, Model: model, Label: label,
 		Secrets: agent.Secrets{LLMKey: key, MCPHeaders: map[string]map[string]string{"nabu": {"Authorization": "Bearer " + builtinTok}}},
 		MCP: []agent.MCPServer{{Name: "nabu", URL: e.Cfg.InternalURL + "/internal/v1/mcp", HeaderNames: []string{"Authorization"}, Exposure: "direct",

@@ -106,6 +106,17 @@ func (e *Engine) HandleTaskRun(ctx context.Context, key, value []byte) error {
 		}
 		return nil
 	}
+	reported, notify, _, err := e.Tasks.RunResult(ctx, ri.RunID)
+	if err != nil {
+		return e.Tasks.Finish(ctx, ri.RunID, false, "", "unavailable", "the task result could not be read: "+err.Error(), nil)
+	}
+	if !reported {
+		return e.Tasks.Finish(ctx, ri.RunID, false, "", "unavailable", "the run did not record a result with task_result", nil)
+	}
+	if !notify { // FTR.NAB.CMN-0001 R37: the run completed without notifying the user
+		e.dropRunFiles(ctx, u.ID, ri.RunID)
+		return e.Tasks.Finish(ctx, ri.RunID, true, firstLine(text), "", "", nil)
+	}
 	files, err := e.Chat.TakeRunFiles(ctx, ri.RunID)
 	if err != nil {
 		slog.WarnContext(ctx, "files of a run", "run", ri.RunID, "err", err)
@@ -197,7 +208,7 @@ func (e *Engine) taskTurn(ctx context.Context, lease *agentpods.Lease, ri *tasks
 	if ri.ModelConn != nil && ri.Model != nil {
 		override = &models.Choice{ConnectionID: *ri.ModelConn, Model: *ri.Model}
 	}
-	b, err := e.personalRequest(ctx, user, uuid.Nil, &ri.TaskID, "task "+ri.TaskID.String()[:8], override)
+	b, err := e.personalRequest(ctx, user, uuid.Nil, &ri.TaskID, &ri.RunID, "task "+ri.TaskID.String()[:8], override)
 	if err != nil {
 		return "", "agent_not_configured", err.Error(), false
 	}
@@ -223,7 +234,11 @@ func (e *Engine) taskTurn(ctx context.Context, lease *agentpods.Lease, ri *tasks
 	col.abort = func() { _ = op.Abort(context.WithoutCancel(ctx), resp.SessionID) }
 	prompt := channelRules(ri.Channel, time.Now(), user.Timezone) + "\n" +
 		"[This is a run of the scheduled task «" + ri.Title + "», not a live chat: the user is not here to answer questions. " +
-		"Do the work with your tools and reply with the final result for the user only — it will be delivered to the main conversation" +
+		"Do the work with your tools. Before you finish, you MUST call task_result exactly once: " +
+		"use notify=true and put the message for the user in text when this run should notify the user; " +
+		"use notify=false and put a short internal report in text when this run should not notify the user " +
+		"(for example, the task instruction says to notify only when a condition is met and it was not met). " +
+		"Do not write a separate final answer; when notify=true the user receives the text you pass to task_result in the main conversation" +
 		deliveryNote(ri.Channel) + ".]\n\nTask instruction: " + ri.Instruction
 	err = op.Prompt(ctx, resp.SessionID, agent.PromptRequest{Text: prompt, Deadline: deadline(ctx)}, col.handle)
 	if col.stalled != "" && err == nil && col.failure == nil { // FTR.NAB.CMN-0010 R4, R5
@@ -240,11 +255,28 @@ func (e *Engine) taskTurn(ctx context.Context, lease *agentpods.Lease, ri *tasks
 		}
 		return "", operatorClass(err), operatorText(err), col.text.Len() == 0 && len(col.steps) == 0 && e.podLost(lease, err)
 	}
-	text := strings.TrimSpace(col.text.String())
-	if text == "" {
-		text = "(the run finished without a message)"
+	reported, _, result, rerr := e.Tasks.RunResult(ctx, ri.RunID)
+	if rerr != nil {
+		return "", string(agent.ErrUnavailable), "the task result could not be read: " + rerr.Error(), false
 	}
-	return text, "", "", false
+	if !reported {
+		err = op.Prompt(ctx, resp.SessionID, agent.PromptRequest{Text: taskResultRetryPrompt, Deadline: deadline(ctx)}, col.handle)
+		if col.failure != nil {
+			return "", string(col.failure.ErrorClass), col.failure.Message, false
+		}
+		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				_ = op.Abort(context.WithoutCancel(ctx), resp.SessionID)
+				return "", string(agent.ErrUnavailable), "the run did not finish within the time limit", false
+			}
+			return "", operatorClass(err), operatorText(err), false
+		}
+		reported, _, result, rerr = e.Tasks.RunResult(ctx, ri.RunID)
+		if rerr != nil || !reported {
+			return "", string(agent.ErrUnavailable), "the run did not record a result with task_result", false
+		}
+	}
+	return strings.TrimSpace(result), "", "", false
 }
 
 // runModelName is the name of the model a task run went on
@@ -257,6 +289,10 @@ func (e *Engine) runModelName(ctx context.Context, spec agent.ModelSpec) string 
 	}
 	return spec.ModelID
 }
+
+// taskResultRetryPrompt is the corrective prompt of a task run that finished
+// without calling task_result (FTR.NAB.CMN-0001 R37).
+const taskResultRetryPrompt = "You have not called task_result. Call task_result now with notify and text describing the outcome of this run; the run cannot finish without it."
 
 func deliveryNote(ch string) string {
 	switch ch {

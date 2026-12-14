@@ -92,6 +92,25 @@ type Run struct {
 	// stopped being available, and the run went on the default one.
 	Model     *string `json:"model"`
 	ModelNote *string `json:"modelNote,omitempty"`
+	// Manual is a run started by «Run now» (FTR.NAB.CMN-0001 R36): it does not
+	// change the schedule or the failure counter.
+	Manual bool `json:"manual"`
+	// Notify is false when the run called task_result with notify=false and
+	// the user receives no message (FTR.NAB.CMN-0001 R37).
+	Notify bool `json:"notify"`
+	// Result is the full result recorded by task_result.
+	Result *string `json:"result,omitempty"`
+}
+
+const runCols = `id, started_at, finished_at, status, summary, message_id, error_class, error_text, scheduled_for, delivery_note, model, model_note, manual, notify, result`
+
+func scanRun(row pgx.Row) (*Run, error) {
+	var r Run
+	if err := row.Scan(&r.ID, &r.StartedAt, &r.FinishedAt, &r.Status, &r.Summary, &r.MessageID, &r.ErrorClass, &r.ErrorText,
+		&r.ScheduledFor, &r.DeliveryNote, &r.Model, &r.ModelNote, &r.Manual, &r.Notify, &r.Result); err != nil {
+		return nil, err
+	}
+	return &r, nil
 }
 
 // RunMessage is the payload of nabu.task.run.
@@ -274,7 +293,7 @@ func (s *Service) Runs(ctx context.Context, uid, id uuid.UUID, page httpx.Page) 
 		cond = ` AND (started_at, id) < ($3, $4)`
 		args = append(args, page.Cursor.T, page.Cursor.ID)
 	}
-	rows, err := s.Pool.Query(ctx, `SELECT id, started_at, finished_at, status, summary, message_id, error_class, error_text, scheduled_for, delivery_note, model, model_note
+	rows, err := s.Pool.Query(ctx, `SELECT `+runCols+`
 		FROM task_runs WHERE task_id = $1`+cond+` ORDER BY started_at DESC, id DESC LIMIT $2`, args...)
 	if err != nil {
 		return httpx.List[Run]{}, err
@@ -282,11 +301,11 @@ func (s *Service) Runs(ctx context.Context, uid, id uuid.UUID, page httpx.Page) 
 	defer rows.Close()
 	var out []Run
 	for rows.Next() {
-		var r Run
-		if err := rows.Scan(&r.ID, &r.StartedAt, &r.FinishedAt, &r.Status, &r.Summary, &r.MessageID, &r.ErrorClass, &r.ErrorText, &r.ScheduledFor, &r.DeliveryNote, &r.Model, &r.ModelNote); err != nil {
+		r, err := scanRun(rows)
+		if err != nil {
 			return httpx.List[Run]{}, err
 		}
-		out = append(out, r)
+		out = append(out, *r)
 	}
 	return httpx.NewList(out, page.Limit, func(r Run) (time.Time, string) { return r.StartedAt, r.ID.String() }), rows.Err()
 }
@@ -734,6 +753,74 @@ func nullTime(t time.Time) *time.Time {
 	return &t
 }
 
+// RunNow starts a run of a task immediately (FTR.NAB.CMN-0001 R36): the
+// schedule, the status and the failure counter stay as they are; it is allowed
+// for active and paused agent tasks and refused for prepared memory tasks.
+func (s *Service) RunNow(ctx context.Context, uid, id uuid.UUID) (*Run, error) {
+	t, err := s.Get(ctx, uid, id)
+	if err != nil {
+		return nil, err
+	}
+	if t.Kind != KindAgent {
+		return nil, apperr.Conflict("memory_task_locked", "this is a prepared memory task: it is configured in the Memory section")
+	}
+	if t.Status != "active" && t.Status != "paused" {
+		return nil, apperr.Conflict("task_not_active", "the task is not active")
+	}
+	var runID uuid.UUID
+	err = postgres.InTx(ctx, s.Pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM scheduled_tasks WHERE id = $1 AND user_id = $2 FOR UPDATE`, id, uid); err != nil {
+			return err
+		}
+		var running int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM task_runs WHERE task_id = $1 AND status = 'running'`, id).Scan(&running); err != nil {
+			return err
+		}
+		if running > 0 {
+			return apperr.Conflict("task_run_in_progress", "a run of the task is already in progress")
+		}
+		return tx.QueryRow(ctx, `INSERT INTO task_runs (task_id, scheduled_for, status, manual) VALUES ($1, NULL, 'running', true) RETURNING id`, id).Scan(&runID)
+	})
+	if err != nil {
+		return nil, err
+	}
+	msg := RunMessage{RunID: runID, TaskID: id, UserID: uid}
+	b, _ := json.Marshal(msg)
+	if err := s.Bus.Publish(ctx, kafka.TopicTaskRun, uid.String(), b); err != nil {
+		slog.ErrorContext(ctx, "publish task run", "run", runID, "err", err)
+		_ = s.Finish(ctx, runID, false, "", "unavailable", "the run could not be queued: "+err.Error(), nil)
+		return nil, err
+	}
+	return scanRun(s.Pool.QueryRow(ctx, `SELECT `+runCols+` FROM task_runs WHERE id = $1`, runID))
+}
+
+// RunResult returns what task_result recorded for a run (FTR.NAB.CMN-0001 R37).
+func (s *Service) RunResult(ctx context.Context, runID uuid.UUID) (reported, notify bool, text string, err error) {
+	var result *string
+	err = s.Pool.QueryRow(ctx, `SELECT result IS NOT NULL, notify, result FROM task_runs WHERE id = $1`, runID).Scan(&reported, &notify, &result)
+	if postgres.IsNoRows(err) {
+		return false, true, "", nil
+	}
+	if result != nil {
+		text = *result
+	}
+	return reported, notify, text, err
+}
+
+// SetRunResult records the result of task_result for a running run of the user.
+func (s *Service) SetRunResult(ctx context.Context, uid, runID uuid.UUID, notify bool, text string) error {
+	tag, err := s.Pool.Exec(ctx, `UPDATE task_runs r SET notify = $3, result = $4
+		FROM scheduled_tasks t WHERE r.id = $1 AND t.id = r.task_id AND t.user_id = $2 AND r.status = 'running' AND r.result IS NULL`,
+		runID, uid, notify, text)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return apperr.Conflict("task_result_exists", "the run already has a result or is not running")
+	}
+	return nil
+}
+
 // Run runs the scheduler until ctx ends.
 func (s *Service) Run(ctx context.Context) {
 	t := time.NewTicker(s.Tick)
@@ -802,17 +889,24 @@ func (s *Service) Finish(ctx context.Context, runID uuid.UUID, ok bool, summary,
 	}
 	var taskID, uid uuid.UUID
 	var failures int
-	var paused bool
+	var paused, manual bool
 	err := postgres.InTx(ctx, s.Pool, func(tx pgx.Tx) error {
 		if err := tx.QueryRow(ctx, `UPDATE task_runs SET status = $2, summary = NULLIF($3,''), error_class = NULLIF($4,''), error_text = NULLIF($5,''),
-			message_id = $6, finished_at = now() WHERE id = $1 AND status = 'running' RETURNING task_id`,
-			runID, status, clip(summary, 300), errClass, clip(errText, 500), messageID).Scan(&taskID); err != nil {
+			notify = CASE WHEN $2 = 'succeeded' THEN notify ELSE true END,
+			message_id = $6, finished_at = now() WHERE id = $1 AND status = 'running' RETURNING task_id, manual`,
+			runID, status, clip(summary, 300), errClass, clip(errText, 500), messageID).Scan(&taskID, &manual); err != nil {
 			return err
 		}
-		if ok {
-			return tx.QueryRow(ctx, `UPDATE scheduled_tasks SET failures = 0 WHERE id = $1 RETURNING user_id, failures`, taskID).Scan(&uid, &failures)
+		if err := tx.QueryRow(ctx, `SELECT user_id FROM scheduled_tasks WHERE id = $1`, taskID).Scan(&uid); err != nil {
+			return err
 		}
-		if err := tx.QueryRow(ctx, `UPDATE scheduled_tasks SET failures = failures + 1 WHERE id = $1 RETURNING user_id, failures`, taskID).Scan(&uid, &failures); err != nil {
+		if manual {
+			return nil // a manual run never changes the failure counter or pauses the task
+		}
+		if ok {
+			return tx.QueryRow(ctx, `UPDATE scheduled_tasks SET failures = 0 WHERE id = $1 RETURNING failures`, taskID).Scan(&failures)
+		}
+		if err := tx.QueryRow(ctx, `UPDATE scheduled_tasks SET failures = failures + 1 WHERE id = $1 RETURNING failures`, taskID).Scan(&failures); err != nil {
 			return err
 		}
 		if failures >= s.MaxFailures {
@@ -976,6 +1070,22 @@ func (s *Service) Routes(r chi.Router) {
 	r.Post("/tasks/{id}/cancel", action(s.Cancel))
 	r.Post("/tasks/{id}/pause", action(s.Pause))
 	r.Post("/tasks/{id}/resume", action(s.Resume))
+	r.Post("/tasks/{id}/run", httpx.Handler(func(w http.ResponseWriter, r *http.Request) error {
+		p, err := httpx.MustPrincipal(r)
+		if err != nil {
+			return err
+		}
+		id, err := httpx.ParamUUID(r, "id")
+		if err != nil {
+			return err
+		}
+		run, err := s.RunNow(r.Context(), p.UserID, id)
+		if err != nil {
+			return err
+		}
+		httpx.JSON(w, http.StatusAccepted, run)
+		return nil
+	}))
 }
 
 func describe(t *Task) string {
@@ -1027,7 +1137,7 @@ func describeFull(t *Task) string {
 }
 
 // Tools are task_create, task_list, task_get, task_update, task_pause,
-// task_resume and task_cancel of the built-in MCP.
+// task_resume, task_cancel, task_run and task_result of the built-in MCP.
 func (s *Service) Tools() []mcp.Tool {
 	return []mcp.Tool{
 		{Name: "task_create", Description: "Create a scheduled task: a one-off reminder or a regular job the platform runs with your memory and connections, even when the chat is closed. " +
@@ -1139,6 +1249,68 @@ func (s *Service) Tools() []mcp.Tool {
 			InputSchema: mcp.Schema(map[string]any{"id": map[string]any{"type": "string"}}, "id"),
 			Handler: func(ctx context.Context, g mcp.Grant, args json.RawMessage) (string, error) {
 				return s.taskPause(ctx, g, args, s.Resume)
+			}},
+		{Name: "task_run", Description: "Run a scheduled task right now as a test without changing its schedule, status or failure counter. " +
+			"The result goes to the task channel and to the run history. Refused for prepared memory tasks and for a task that is done or cancelled; refused from a run of a task.",
+			InputSchema: mcp.Schema(map[string]any{"id": map[string]any{"type": "string"}}, "id"),
+			Handler: func(ctx context.Context, g mcp.Grant, args json.RawMessage) (string, error) {
+				var in struct {
+					ID string `json:"id"`
+				}
+				_ = json.Unmarshal(args, &in)
+				id, err := uuid.Parse(in.ID)
+				if err != nil {
+					return "", &mcp.ToolError{Msg: "invalid id"}
+				}
+				if g.TaskID != uuid.Nil {
+					return "", &mcp.ToolError{Msg: "a task cannot be started from its own run"}
+				}
+				if _, err := s.RunNow(ctx, g.UserID, id); err != nil {
+					if apperr.CodeOf(err) == "memory_task_locked" {
+						return "", memoryLocked()
+					}
+					return "", &mcp.ToolError{Msg: "The task was not started: " + err.Error()}
+				}
+				t, err := s.Get(ctx, g.UserID, id)
+				if err != nil {
+					return "", &mcp.ToolError{Msg: err.Error()}
+				}
+				return "Started. " + describe(t), nil
+			}},
+		{Name: "task_result",
+			Description: "Record the final result of the current scheduled task run. You must call this tool exactly once before finishing the run. " +
+				"Use notify=true and put the message for the user in text when this run should notify the user; use notify=false and put a short internal report in text when this run should not notify the user (for example, the instruction says to notify only when a condition is met and it was not met). " +
+				"Without this call the run cannot finish.",
+			Available: func(_ context.Context, g mcp.Grant) bool { return g.TaskID != uuid.Nil && g.RunID != uuid.Nil },
+			InputSchema: mcp.Schema(map[string]any{
+				"notify": map[string]any{"type": "boolean", "description": "true — deliver text to the user in the main conversation and the task channel; false — keep it only in the run history and send no message"},
+				"text":   map[string]any{"type": "string", "description": "The message for the user when notify=true, or a short internal report when notify=false"},
+			}, "notify", "text"),
+			Handler: func(ctx context.Context, g mcp.Grant, args json.RawMessage) (string, error) {
+				var in struct {
+					Notify *bool  `json:"notify"`
+					Text   string `json:"text"`
+				}
+				if err := json.Unmarshal(args, &in); err != nil {
+					return "", &mcp.ToolError{Msg: "invalid arguments: " + err.Error()}
+				}
+				if in.Notify == nil {
+					return "", &mcp.ToolError{Msg: "notify is required: true to notify the user or false not to notify"}
+				}
+				text := strings.TrimSpace(in.Text)
+				if text == "" {
+					return "", &mcp.ToolError{Msg: "text is required: the message for the user or the internal report"}
+				}
+				if g.TaskID == uuid.Nil || g.RunID == uuid.Nil {
+					return "", &mcp.ToolError{Msg: "task_result is available only during a run of a scheduled task"}
+				}
+				if err := s.SetRunResult(ctx, g.UserID, g.RunID, *in.Notify, text); err != nil {
+					return "", &mcp.ToolError{Msg: "The result was not recorded: " + err.Error()}
+				}
+				if *in.Notify {
+					return "Result recorded: it will be delivered to the user in the main conversation and the task channel.", nil
+				}
+				return "Result recorded without notifying the user: it stays in the run history.", nil
 			}},
 		{Name: "task_cancel", Description: "Cancel a scheduled task by id.",
 			InputSchema: mcp.Schema(map[string]any{"id": map[string]any{"type": "string"}}, "id"),

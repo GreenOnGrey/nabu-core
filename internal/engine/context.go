@@ -100,7 +100,7 @@ func (e *Engine) compactCommand(ctx context.Context, key, value []byte, in chat.
 	defer lease.Release(ctx)
 	ctx, cancel := context.WithTimeout(ctx, e.Cfg.TurnTimeout)
 	defer cancel()
-	b, err := e.personalRequest(ctx, u, in.ConversationID, nil, "compact "+in.ConversationID.String()[:8], nil)
+	b, err := e.personalRequest(ctx, u, in.ConversationID, nil, nil, "compact "+in.ConversationID.String()[:8], nil)
 	if err != nil {
 		e.compactFailed(ctx, u, in, requestClass(ctx, err), err.Error())
 		return nil
