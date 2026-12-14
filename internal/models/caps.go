@@ -25,9 +25,16 @@ const (
 	FContextWindow = "contextWindow"
 	FMaxTokens     = "maxTokens"
 	FCost          = "cost"
+	// FCodemode is the administrator's optional codemode mode of the model:
+	// only manual, the provider and the catalog never set it.
+	FCodemode = "codemode"
 )
 
-var fields = []string{FImage, FTools, FReasoning, FContextWindow, FMaxTokens, FCost}
+// derivedFields are the capabilities the provider, the catalog and the probe
+// fill; FCodemode is only manual.
+var derivedFields = []string{FImage, FTools, FReasoning, FContextWindow, FMaxTokens, FCost}
+
+var fields = []string{FImage, FTools, FReasoning, FContextWindow, FMaxTokens, FCost, FCodemode}
 
 // providerInfo is what a provider says of a model (LiteLLM /model/info,
 // GigaChat's type); nil fields are unknown.
@@ -51,6 +58,7 @@ type CapsPatch struct {
 	ContextWindow *int64      `json:"contextWindow,omitempty"`
 	MaxTokens     *int64      `json:"maxTokens,omitempty"`
 	Cost          *agent.Cost `json:"cost,omitempty"`
+	Codemode      *bool       `json:"codemode,omitempty"`
 	Reset         []string    `json:"reset,omitempty"`
 }
 
@@ -92,6 +100,8 @@ func set(d *agent.ModelDef, f string, v any) {
 		d.MaxTokens = v.(int64)
 	case FCost:
 		d.Cost = v.(agent.Cost)
+	case FCodemode:
+		d.Codemode = v.(bool)
 	}
 }
 
@@ -107,6 +117,8 @@ func get(d agent.ModelDef, f string) any {
 		return d.ContextWindow
 	case FMaxTokens:
 		return d.MaxTokens
+	case FCodemode:
+		return d.Codemode
 	}
 	return d.Cost
 }
@@ -123,7 +135,7 @@ func build(typ, id string, info *providerInfo, old *agent.ModelDef) agent.ModelD
 	}
 	if old != nil {
 		d.Name = old.Name
-		for _, f := range fields {
+		for _, f := range derivedFields {
 			if old.Sources[f] == SrcProbe {
 				set(&d, f, get(*old, f))
 				d.Sources[f] = SrcProbe
@@ -134,7 +146,7 @@ func build(typ, id string, info *providerInfo, old *agent.ModelDef) agent.ModelD
 	if inCatalog {
 		c := k.def
 		d.Name, d.Aliases, d.Embeddings = c.Name, c.Aliases, c.Embeddings
-		for _, f := range fields {
+		for _, f := range derivedFields {
 			if f == FCost && !k.priceKnown {
 				continue
 			}
@@ -180,7 +192,7 @@ func build(typ, id string, info *providerInfo, old *agent.ModelDef) agent.ModelD
 			apply(FCost, *info.Cost, true)
 		}
 	case old != nil:
-		for _, f := range fields {
+		for _, f := range derivedFields {
 			if old.Sources[f] == SrcProvider {
 				set(&d, f, get(*old, f))
 				d.Sources[f] = SrcProvider
@@ -262,6 +274,9 @@ func edit(typ string, d agent.ModelDef, p *CapsPatch) agent.ModelDef {
 	}
 	if p.Cost != nil {
 		mark(FCost, *p.Cost)
+	}
+	if p.Codemode != nil {
+		mark(FCodemode, *p.Codemode)
 	}
 	finish(typ, &d)
 	return d

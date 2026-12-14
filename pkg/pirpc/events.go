@@ -88,11 +88,14 @@ type AgentEnd struct {
 
 // ToolExecution is a tool_execution_start, _update or _end event.
 type ToolExecution struct {
-	ToolCallID string          `json:"toolCallId"`
-	ToolName   string          `json:"toolName"`
-	Args       json.RawMessage `json:"args,omitempty"`
-	Result     json.RawMessage `json:"result,omitempty"`
-	IsError    bool            `json:"isError,omitempty"`
+	ToolCallID string `json:"toolCallId"`
+	ToolName   string `json:"toolName"`
+	// ParentToolCallID is the call that made this one, for a tool called from
+	// a codemode script (the caller's id).
+	ParentToolCallID string          `json:"parentToolCallId,omitempty"`
+	Args             json.RawMessage `json:"args,omitempty"`
+	Result           json.RawMessage `json:"result,omitempty"`
+	IsError          bool            `json:"isError,omitempty"`
 }
 
 // AutoRetry is an auto_retry_start or auto_retry_end event.

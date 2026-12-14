@@ -54,6 +54,7 @@ type fakeAgent struct {
 	mu        sync.Mutex
 	opened    []agent.SessionRequest
 	prompts   []agent.PromptRequest
+	patches   []agent.PatchRequest
 	compacts  []string
 	closed    []string
 	tokens    int64 // the fill reported after a prompt
@@ -110,8 +111,13 @@ func (f *fakeAgent) Compact(_ context.Context, _ string, instructions string) (a
 		Usage: agent.Usage{TokensIn: 100, TokensOut: 20}}, nil
 }
 
-func (f *fakeAgent) Abort(context.Context, string) error                     { return nil }
-func (f *fakeAgent) Patch(context.Context, string, agent.PatchRequest) error { return nil }
+func (f *fakeAgent) Abort(context.Context, string) error { return nil }
+func (f *fakeAgent) Patch(_ context.Context, _ string, p agent.PatchRequest) error {
+	f.mu.Lock()
+	f.patches = append(f.patches, p)
+	f.mu.Unlock()
+	return nil
+}
 func (f *fakeAgent) Snapshot(context.Context, string) ([]byte, error) {
 	return []byte(`{"pi":"session"}`), nil
 }
@@ -1370,5 +1376,117 @@ func TestChatProgress(t *testing.T) {
 	}
 	if m.Text != "Готово" || m.Status != "done" {
 		t.Fatalf("the finished answer changed: %+v", m)
+	}
+}
+
+// CONV-17, MDL-18 (FTR.NAB.CMN-0001 tech §9): a switch of the model
+// across the codemode flag opens the session anew from the snapshot, a switch
+// within the same flag patches it, and an administrator's toggle of the flag
+// reopens the session on the next turn.
+func TestChatCodemodeSwitch(t *testing.T) {
+	ctx := context.Background()
+	r := newChatRig(t)
+	uid := newUser(t, "codemode-"+uuid.NewString()[:6]+"@x.org")
+	main, _ := r.api.Store.Main(ctx, uid)
+	yes := true
+	conn, err := r.ms.Update(ctx, r.text.ID, models.Patch{Models: &[]models.ModelRef{
+		{ID: "text-1"},
+		{ID: "code-1", Overrides: &models.CapsPatch{Codemode: &yes}},
+		{ID: "code-2", Overrides: &models.CapsPatch{Codemode: &yes}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.text = conn
+	if _, err := r.ms.PutPersonal(ctx, models.PersonalModels{Default: &models.Choice{ConnectionID: conn.ID, Model: "text-1"},
+		Available: []models.Choice{{ConnectionID: conn.ID, Model: "code-1"}, {ConnectionID: conn.ID, Model: "code-2"}}}); err != nil {
+		t.Fatal(err)
+	}
+	turn := func(text string) {
+		t.Helper()
+		if _, err := r.api.Post(ctx, uid, nil, text, domain.ChannelWeb, nil, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		r.drain()
+	}
+	choose := func(model string) {
+		t.Helper()
+		if _, err := r.api.PatchAgent(ctx, uid, nil, nil, &models.Choice{ConnectionID: conn.ID, Model: model}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lastOpen := func() agent.SessionRequest {
+		t.Helper()
+		r.op.mu.Lock()
+		defer r.op.mu.Unlock()
+		if len(r.op.opened) == 0 {
+			t.Fatal("no session opened")
+		}
+		return r.op.opened[len(r.op.opened)-1]
+	}
+	counts := func() (opened, patches int) {
+		r.op.mu.Lock()
+		defer r.op.mu.Unlock()
+		return len(r.op.opened), len(r.op.patches)
+	}
+
+	turn("one")
+	if o, p := counts(); o != 1 || p != 0 || lastOpen().Model.Codemode() {
+		t.Fatalf("first turn: opened %d patches %d codemode %v", o, p, lastOpen().Model.Codemode())
+	}
+	// text-1 (no codemode) → code-1 (codemode): the session reopens with the new files
+	choose("code-1")
+	turn("two")
+	if o, p := counts(); o != 2 || p != 0 || !lastOpen().Model.Codemode() {
+		t.Fatalf("switch to codemode: opened %d patches %d codemode %v", o, p, lastOpen().Model.Codemode())
+	}
+	// code-1 → code-2: same connection and codemode bit — a patch, not a reopen
+	choose("code-2")
+	turn("three")
+	if o, p := counts(); o != 2 || p != 1 {
+		t.Fatalf("switch within codemode: opened %d patches %d", o, p)
+	}
+	// code-2 → text-1: another codemode bit — reopen
+	choose("text-1")
+	turn("four")
+	if o, p := counts(); o != 3 || p != 1 || lastOpen().Model.Codemode() {
+		t.Fatalf("back without codemode: opened %d patches %d codemode %v", o, p, lastOpen().Model.Codemode())
+	}
+	// an administrator enables codemode on the model in use: next turn reopens
+	if _, err := r.ms.Update(ctx, conn.ID, models.Patch{Models: &[]models.ModelRef{
+		{ID: "text-1", Overrides: &models.CapsPatch{Codemode: &yes}},
+		{ID: "code-1", Overrides: &models.CapsPatch{Codemode: &yes}},
+		{ID: "code-2", Overrides: &models.CapsPatch{Codemode: &yes}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	turn("five")
+	if o, p := counts(); o != 4 || p != 1 || !lastOpen().Model.Codemode() {
+		t.Fatalf("admin toggle: opened %d patches %d codemode %v", o, p, lastOpen().Model.Codemode())
+	}
+	if h, err := r.api.Store.History(ctx, main.ID, 20); err != nil || len(h) < 5 {
+		t.Fatalf("history after switches: %d %v", len(h), err)
+	}
+}
+
+// MDL-18 (FTR.NAB.CHAT-0001 R8): a non-boolean codemode is refused by the
+// admin API.
+func TestCodemodeRejectsNonBoolean(t *testing.T) {
+	r := newChatRig(t)
+	router := chi.NewRouter()
+	r.ms.AdminRoutes(router)
+	srv := httptest.NewServer(router)
+	defer srv.Close()
+	req, _ := http.NewRequest(http.MethodPatch, srv.URL+"/model-connections/"+r.text.ID.String(),
+		strings.NewReader(`{"models":[{"id":"text-1","overrides":{"codemode":"yes"}}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(b), "invalid_json") {
+		t.Fatalf("MDL-18: %d %s", resp.StatusCode, b)
 	}
 }

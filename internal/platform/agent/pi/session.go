@@ -228,6 +228,8 @@ func (s *Session) run(ctx context.Context, p pirpc.PromptParams, emit func(agent
 					delete(notFound, me.Message.ToolCallID)
 					if toolLoaded(me.Message.Details) {
 						ev.IsError, ev.Summary = false, ToolLoaded
+					} else if toolCodemode(me.Message.Details) {
+						ev.IsError, ev.Summary = false, ToolCodemode
 					}
 					emit(ev)
 				}
@@ -247,13 +249,13 @@ func (s *Session) run(ctx context.Context, p pirpc.PromptParams, emit func(agent
 		case pirpc.EventToolExecutionStart:
 			var te pirpc.ToolExecution
 			if e.Decode(&te) == nil {
-				emit(agent.Event{Type: agent.EventToolCall, ID: te.ToolCallID, Name: te.ToolName, Args: clipJSON(te.Args)})
+				emit(agent.Event{Type: agent.EventToolCall, ID: te.ToolCallID, Name: te.ToolName, Parent: te.ParentToolCallID, Args: clipJSON(te.Args)})
 			}
 		case pirpc.EventToolExecutionEnd:
 			var te pirpc.ToolExecution
 			if e.Decode(&te) == nil {
 				text := resultText(te.Result)
-				ev := agent.Event{Type: agent.EventToolResult, ID: te.ToolCallID, Name: te.ToolName, IsError: te.IsError,
+				ev := agent.Event{Type: agent.EventToolResult, ID: te.ToolCallID, Name: te.ToolName, Parent: te.ParentToolCallID, IsError: te.IsError,
 					Summary: clip(text, maxFieldBytes)}
 				if te.IsError && text == "Tool "+te.ToolName+" not found" {
 					notFound[te.ToolCallID] = ev
@@ -452,6 +454,19 @@ func toolLoaded(details json.RawMessage) bool {
 		NabuToolLoaded bool `json:"nabuToolLoaded"`
 	}
 	return json.Unmarshal(details, &d) == nil && d.NabuToolLoaded
+}
+
+// ToolCodemode is the result of a direct call of a tool exposed as codemode:
+// the extension tells the model to call it in a codemode script.
+const ToolCodemode = "The tool is called from a codemode script."
+
+// toolCodemode reports the mark of the nabu-workspace extension in the details
+// of a tool result: the model called a codemode-exposure tool directly.
+func toolCodemode(details json.RawMessage) bool {
+	var d struct {
+		NabuToolCodemode bool `json:"nabuToolCodemode"`
+	}
+	return json.Unmarshal(details, &d) == nil && d.NabuToolCodemode
 }
 
 func resultText(raw json.RawMessage) string {

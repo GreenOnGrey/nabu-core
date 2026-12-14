@@ -350,6 +350,34 @@ type convSession struct {
 
 func snapshotKey(conv uuid.UUID) string { return "sessions/" + conv.String() + ".jsonl" }
 
+// sessionModelKey is the fingerprint of the model of an open session:
+// connection/model/thinking/codemode bit. A change of the connection or the
+// codemode mode opens the session anew from its snapshot (the settings and
+// MCP files of Pi are written at start), a change of thinking only patches it.
+func sessionModelKey(m agent.ModelSpec) string {
+	bit := "c0"
+	if m.Codemode() {
+		bit = "c1"
+	}
+	return m.ConnectionID + "/" + m.ModelID + "/" + m.Thinking + "/" + bit
+}
+
+// sessionCodemodeBit is the codemode bit of a session fingerprint; "" for a
+// fingerprint of a session opened before the bit existed.
+func sessionCodemodeBit(key string) string {
+	if i := strings.LastIndex(key, "/"); i >= 0 {
+		return key[i+1:]
+	}
+	return ""
+}
+
+// canPatchSession reports whether a model change of an open session is a live
+// patch (same connection and codemode bit) rather than a reopen from snapshot.
+func canPatchSession(sessModel string, m agent.ModelSpec) bool {
+	return strings.SplitN(sessModel, "/", 2)[0] == m.ConnectionID &&
+		sessionCodemodeBit(sessModel) == sessionCodemodeBit(sessionModelKey(m))
+}
+
 func (e *Engine) loadSession(ctx context.Context, conv uuid.UUID) (*convSession, error) {
 	var s convSession
 	var model *string
@@ -419,7 +447,7 @@ func (e *Engine) ensureSession(ctx context.Context, lease *agentpods.Lease, conv
 		return nil, err
 	}
 	now := time.Now()
-	s := &convSession{OpSession: resp.SessionID, PersonaHash: b.persona.Hash(), Model: b.model.ConnectionID + "/" + b.model.ModelID + "/" + b.model.Thinking,
+	s := &convSession{OpSession: resp.SessionID, PersonaHash: b.persona.Hash(), Model: sessionModelKey(b.model),
 		OpenedAt: now, Generation: lease.Generation(), Fresh: true, MCPHash: b.mcpHash}
 	if b.mcpRetry {
 		s.MCPRetryAt = &now
@@ -471,6 +499,7 @@ type collector struct {
 	lastPush time.Time
 	lastSave time.Time
 	steps    []chat.ToolStep
+	parents  map[string]string // child call id → parent call id (codemode scripts)
 	args     map[string]string
 	failure  *agent.Event
 	total    agent.Usage
@@ -548,6 +577,12 @@ func (c *collector) handle(ev agent.Event) {
 		if c.toolInFlight.Add(-1) < 0 {
 			c.toolInFlight.Store(0)
 		}
+	}
+	if (ev.Type == agent.EventToolCall || ev.Type == agent.EventToolResult) && ev.Parent != "" {
+		if c.parents == nil {
+			c.parents = map[string]string{}
+		}
+		c.parents[ev.ID] = ev.Parent
 	}
 	if ev.Type == agent.EventUsage && c.costUnknown { // FTR.HMR.DEV-0004 R6: zero is not free
 		f := false
@@ -651,6 +686,26 @@ func (c *collector) auditModelError(class, text string) {
 		a.Error = &t
 	}
 	c.e.Ledger.Audit(c.ctx, a, class, c.secrets)
+}
+
+// answerSteps is the steps of the answer: a codemode call whose script called
+// other tools is not shown beside them, a script without tool calls stays.
+func (c *collector) answerSteps() []chat.ToolStep {
+	if len(c.parents) == 0 {
+		return c.steps
+	}
+	parent := make(map[string]bool, len(c.parents))
+	for _, p := range c.parents {
+		parent[p] = true
+	}
+	out := make([]chat.ToolStep, 0, len(c.steps))
+	for _, st := range c.steps {
+		if st.Server == "" && st.Tool == "codemode" && parent[st.ID] {
+			continue
+		}
+		out = append(out, st)
+	}
+	return out
 }
 
 // subagentTool audits a tool call of a subagent like one of the agent
@@ -1317,13 +1372,13 @@ func (e *Engine) personalTurn(ctx context.Context, lease *agentpods.Lease, asked
 			prompt = b.persona.Update() + "\n\n" + prompt
 			_, _ = e.Pool.Exec(ctx, `UPDATE harness_sessions SET persona_hash = $2 WHERE id = $1`, sess.ID, b.persona.Hash())
 		}
-		if want := b.model.ConnectionID + "/" + b.model.ModelID + "/" + b.model.Thinking; sess.Model != want {
-			if strings.SplitN(sess.Model, "/", 2)[0] == b.model.ConnectionID {
+		if want := sessionModelKey(b.model); sess.Model != want {
+			if canPatchSession(sess.Model, b.model) {
 				if err := op.Patch(ctx, sess.OpSession, agent.PatchRequest{ModelID: b.model.ModelID, Thinking: b.model.Thinking}); err == nil {
 					_, _ = e.Pool.Exec(ctx, `UPDATE harness_sessions SET model = $2 WHERE id = $1`, sess.ID, want)
 				}
 			} else if attempt == 0 {
-				continue // another connection: a new session (from the snapshot)
+				continue // another connection or codemode mode: a new session (from the snapshot)
 			}
 		}
 		// R17, CTX-11: a context too large for the model of the turn is compacted first
@@ -1394,11 +1449,11 @@ func (e *Engine) personalTurn(ctx context.Context, lease *agentpods.Lease, asked
 		}
 		return ""
 	}())
-	res = turnResult{text: col.text.String(), steps: col.steps, stopped: stop.stopped.Load(), stalled: col.stalled}
+	res = turnResult{text: col.text.String(), steps: col.answerSteps(), stopped: stop.stopped.Load(), stalled: col.stalled}
 	if res.stopped {
 		return res
 	}
-	res.podLost = col.failure == nil && col.stalled == "" && col.text.Len() == 0 && len(col.steps) == 0 && e.podLost(lease, err)
+	res.podLost = col.failure == nil && col.stalled == "" && col.text.Len() == 0 && len(res.steps) == 0 && e.podLost(lease, err)
 	switch {
 	case col.failure != nil:
 		res.errClass, res.errText = string(col.failure.ErrorClass), col.failure.Message
