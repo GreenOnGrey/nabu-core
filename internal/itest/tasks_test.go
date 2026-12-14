@@ -17,6 +17,7 @@ import (
 	"github.com/GreenOnGrey/nabu-core/internal/access"
 	"github.com/GreenOnGrey/nabu-core/internal/apperr"
 	"github.com/GreenOnGrey/nabu-core/internal/models"
+	"github.com/GreenOnGrey/nabu-core/internal/platform/agent"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/httpx"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/mcp"
 	"github.com/GreenOnGrey/nabu-core/internal/tasks"
@@ -418,5 +419,37 @@ func TestTaskResultNotification(t *testing.T) {
 	}
 	if status != "failed" || errText == nil || !strings.Contains(*errText, "task_result") {
 		t.Fatalf("missing result: %s %v %v", status, class, errText)
+	}
+	// TSK-53: the result text of task_result is masked in the audit;
+	// the row keeps the fact of the call and notify.
+	tk4, run4, g4 := newRun("Audit mask")
+	secretResult := "TOP-SECRET-RESULT-MARKER " + strings.Repeat("x", 600)
+	r.op.during = func() {
+		if _, err := resultTool.Handler(ctx, g4, json.RawMessage(`{"notify":true,"text":"`+secretResult+`"}`)); err != nil {
+			t.Error(err)
+		}
+	}
+	r.op.script = []agent.Event{
+		{Type: agent.EventToolCall, ID: "tc-task-result", Name: "mcp__nabu__task_result", Args: json.RawMessage(`{"notify":true,"text":"` + secretResult + `"}`)},
+		{Type: agent.EventToolResult, ID: "tc-task-result", Name: "mcp__nabu__task_result", Summary: "Result recorded"},
+	}
+	handle(tk4, run4)
+	r.op.during = nil
+	r.op.script = nil
+	var auditArgs, auditResult string
+	if err := pool.QueryRow(ctx, `SELECT COALESCE(args_summary,''), result FROM audit
+		WHERE user_id = $1 AND tool = 'task_result' AND channel = $2 ORDER BY at DESC, id DESC LIMIT 1`, uid, "task:"+tk4.ID.String()).
+		Scan(&auditArgs, &auditResult); err != nil {
+		t.Fatal(err)
+	}
+	if auditArgs != `{"notify":true,"text":"***"}` || auditResult != "ok" {
+		t.Fatalf("audit of task_result: args=%q result=%q", auditArgs, auditResult)
+	}
+	var leaked int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit WHERE user_id = $1 AND tool = 'task_result' AND COALESCE(args_summary,'') LIKE '%TOP-SECRET-RESULT-MARKER%'`, uid).Scan(&leaked); err != nil {
+		t.Fatal(err)
+	}
+	if leaked != 0 {
+		t.Fatalf("task_result text leaked into %d audit row(s)", leaked)
 	}
 }
