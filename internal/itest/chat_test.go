@@ -1221,7 +1221,7 @@ func TestChatAgentFiles(t *testing.T) {
 	}
 	var runID uuid.UUID
 	_ = pool.QueryRow(ctx, `SELECT id FROM task_runs WHERE task_id = $1`, tk.ID).Scan(&runID)
-	tg := mcp.Grant{UserID: uid, TaskID: tk.ID}
+	tg := mcp.Grant{UserID: uid, TaskID: tk.ID, RunID: runID}
 	if !tool.Available(ctx, tg) {
 		t.Fatal("ATT-13: chat_attach is not offered to a run of a task")
 	}
@@ -1235,8 +1235,21 @@ func TestChatAgentFiles(t *testing.T) {
 	var sb []byte
 	_ = pool.QueryRow(ctx, `SELECT attachments FROM task_runs WHERE id = $1`, runID).Scan(&sb)
 	_ = json.Unmarshal(sb, &stale)
+	var taskResult *mcp.Tool
+	for _, tl := range ts.Tools() {
+		if tl.Name == "task_result" {
+			tl := tl
+			taskResult = &tl
+		}
+	}
+	if taskResult == nil {
+		t.Fatal("ATT-13: task_result is not registered")
+	}
 	r.op.during = func() {
 		if _, err := call(tg, "reports/summary.md"); err != nil {
+			t.Error(err)
+		}
+		if _, err := taskResult.Handler(ctx, tg, json.RawMessage(`{"notify":true,"text":"Отчёт готов"}`)); err != nil {
 			t.Error(err)
 		}
 	}

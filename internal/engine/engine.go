@@ -160,9 +160,9 @@ type built struct {
 // built-in MCP, the connected catalog items, skills and the personal space.
 // override is the model of a task (FTR.NAB.TSK-0001 R1); nil — the model of
 // the agent.
-func (e *Engine) personalRequest(ctx context.Context, u *users.User, conv uuid.UUID, taskID *uuid.UUID, label string, override *models.Choice) (*built, error) {
+func (e *Engine) personalRequest(ctx context.Context, u *users.User, conv uuid.UUID, taskID, runID *uuid.UUID, label string, override *models.Choice) (*built, error) {
 	if ga := e.group(ctx, u); ga != nil {
-		return e.groupRequest(ctx, u, ga, conv, label, override)
+		return e.groupRequest(ctx, u, ga, conv, taskID, runID, label, override)
 	}
 	ag, err := e.Users.GetAgent(ctx, u.ID)
 	if err != nil {
@@ -191,6 +191,9 @@ func (e *Engine) personalRequest(ctx context.Context, u *users.User, conv uuid.U
 	claims := jwt.Claims{Audience: jwt.AudMCP, Subject: "builtin", User: u.ID.String(), Conversation: convStr}
 	if taskID != nil {
 		claims.Task = taskID.String()
+	}
+	if runID != nil {
+		claims.Run = runID.String()
 	}
 	builtinTok := e.Signer.Issue(claims, tokenTTL)
 	req := agent.SessionRequest{Kind: agent.KindChat, Model: model, Label: label,
@@ -1249,7 +1252,7 @@ func requestClass(ctx context.Context, err error) string {
 
 func (e *Engine) personalTurn(ctx context.Context, lease *agentpods.Lease, asked time.Time, u *users.User, conv, msgID uuid.UUID, ch string, clientID *uuid.UUID, text string, images []agent.Image,
 	author *uuid.UUID, seg *segmenter, skill string) (res turnResult) {
-	b, err := e.personalRequest(ctx, u, conv, nil, "conv "+conv.String()[:8], nil)
+	b, err := e.personalRequest(ctx, u, conv, nil, nil, "conv "+conv.String()[:8], nil)
 	if err != nil {
 		return turnResult{errClass: requestClass(ctx, err), errText: err.Error()}
 	}
