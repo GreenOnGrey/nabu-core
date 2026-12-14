@@ -8,6 +8,7 @@ package ledger
 import (
 	"context"
 	"encoding/csv"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -88,11 +89,36 @@ func SplitTool(name string) (server, tool string) {
 	return "", name
 }
 
+// auditArgs returns the arguments to store in an audit row. The text of
+// task_result is the result of a scheduled task run: the audit keeps the fact
+// of the call and notify, and masks the text before clipping so no piece of
+// the result reaches the journal (FTR.NAB.CMN-0001 R28). Secrets are masked
+// after that, as for every other tool.
+func auditArgs(e Entry, args string, secrets []string, max int) string {
+	if e.Tool == "task_result" && e.Server != nil && *e.Server == "nabu" {
+		var in map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(args), &in); err != nil || in == nil {
+			args = `{"text":"***"}`
+		} else {
+			if _, ok := in["text"]; ok {
+				in["text"] = json.RawMessage(`"***"`)
+			}
+			b, merr := json.Marshal(in)
+			if merr != nil {
+				args = `{"text":"***"}`
+			} else {
+				args = string(b)
+			}
+		}
+	}
+	return Mask(args, secrets, max)
+}
+
 // Audit records a tool call.
 func (l *Ledger) Audit(ctx context.Context, e Entry, args string, secrets []string) {
 	var a *string
 	if args != "" {
-		m := Mask(args, secrets, ArgsMax)
+		m := auditArgs(e, args, secrets, ArgsMax)
 		a = &m
 	}
 	if e.Error != nil {
