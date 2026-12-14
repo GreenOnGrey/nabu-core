@@ -74,6 +74,9 @@ type ModelDef struct {
 	Tools      bool     `json:"tools"`
 	Embeddings bool     `json:"embeddings,omitempty"`
 	Aliases    []string `json:"aliases,omitempty"`
+	// Codemode is the administrator's optional mode of the model: Pi gets the
+	// codemode tool and MCP servers of the catalog are exposed as codemode.
+	Codemode bool `json:"codemode,omitempty"`
 	// Sources: where each capability came from — provider, catalog, probe,
 	// manual or default (R7). Overrides: the fields an administrator set by
 	// hand; a refresh keeps them. Gone: the provider no longer lists the model.
@@ -140,6 +143,16 @@ type ModelSpec struct {
 	// ConnectionType is the type of the connection (deepseek, zai, gigachat, openai_compatible); it stays in
 	// the core and decides how the thinking of a run is switched off (FTR.NAB.CMN-0003 tech, decision 58).
 	ConnectionType string `json:"-"`
+}
+
+// Codemode reports whether the session's model has the codemode mode enabled.
+func (m ModelSpec) Codemode() bool {
+	for i := range m.Models {
+		if m.Models[i].ID == m.ModelID {
+			return m.Models[i].Codemode
+		}
+	}
+	return false
 }
 
 // Secrets travel only in the request body and live in the Pi process
@@ -319,6 +332,7 @@ type Event struct {
 	Delta        string          `json:"delta,omitempty"`
 	ID           string          `json:"id,omitempty"`
 	Name         string          `json:"name,omitempty"`
+	Parent       string          `json:"parent,omitempty"` // the call that made this one (codemode scripts)
 	Args         json.RawMessage `json:"args,omitempty"`
 	IsError      bool            `json:"isError,omitempty"`
 	Summary      string          `json:"summary,omitempty"`

@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -262,5 +263,187 @@ func TestExtensionLoadsDeferredTool(t *testing.T) {
 	}
 	if len(got) != 3 || !strings.Contains(got[0], "is loaded now") || got[1] != "echo: hi" || !strings.Contains(got[2], "not found") {
 		t.Fatalf("tool results seen by the model: %q", got)
+	}
+}
+
+// MDL-19, CONV-16 (K): a model with codemode gets the codemode tool
+// and a deferred MCP server exposed as codemode; the script calls the MCP tool
+// with the parent id of the call, and a direct call of the tool is answered
+// with the hint to call it in a codemode script. Requires NABU_PI_CMD.
+func TestCodemodeExposureWithPi(t *testing.T) {
+	cmd := strings.Fields(os.Getenv("NABU_PI_CMD"))
+	if len(cmd) == 0 {
+		t.Skip("NABU_PI_CMD is not set")
+	}
+	signer := jwt.NewSigner("https://nabu", []byte("contract-key"))
+	tools := mcp.NewServer(signer)
+	tools.Register(mcp.Tool{Name: "echo", Description: "Echoes the text.", ReadOnly: true,
+		InputSchema: mcp.Schema(map[string]any{"text": map[string]any{"type": "string"}}, "text"),
+		Handler: func(_ context.Context, _ mcp.Grant, args json.RawMessage) (string, error) {
+			var a struct{ Text string }
+			_ = json.Unmarshal(args, &a)
+			return "echo: " + a.Text, nil
+		}})
+	var listedOnce sync.Once
+	listed := make(chan struct{})
+	msrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		var req struct {
+			Method string `json:"method"`
+		}
+		_ = json.Unmarshal(body, &req)
+		if req.Method == "tools/list" {
+			tools.ServeHTTP(w, r)
+			listedOnce.Do(func() { close(listed) })
+			return
+		}
+		tools.ServeHTTP(w, r)
+	}))
+	defer msrv.Close()
+	token := signer.Issue(jwt.Claims{Audience: jwt.AudMCP, Subject: "builtin", User: uuid.NewString()}, time.Hour)
+
+	srv := NewServer(Config{Pod: "self", WaitConnect: 10 * time.Second}, signer, &memStore{m: map[string]string{}})
+	r := chi.NewRouter()
+	srv.Routes(r)
+	hs := httptest.NewServer(r)
+	defer hs.Close()
+	root := t.TempDir()
+	ws := &workspace.Workspace{Root: root, Token: "local", Env: workspace.CommandEnv(root)}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	client := &Client{URL: "ws" + strings.TrimPrefix(hs.URL, "http") + "/v1/workspaces/connect",
+		Token:       signer.Issue(jwt.Claims{Audience: jwt.AudWorkspace, Workspace: "run-c", Kind: "sandbox"}, time.Hour),
+		WorkspaceID: "run-c", Kind: "sandbox", Handler: ws.Handler(), HandlerToken: "local"}
+	go func() { _ = client.Run(ctx) }()
+
+	calls := []fakellm.ToolCall{
+		{Name: "codemode", Args: map[string]any{"code": `const r = await tools.mcp__tools__echo({ text: "hi" }); return JSON.stringify(r);`}},
+		{Name: "mcp__tools__echo", Args: map[string]any{"text": "hi"}},
+		{Name: "mcp__tools__echo", Args: map[string]any{"text": "hi"}},
+	}
+	const probe = "wait for the tools"
+	llm := &fakellm.Server{Key: "sk-c", Script: func(r fakellm.Request) *fakellm.Reply {
+		if r.LastUser() == probe {
+			return &fakellm.Reply{Text: "ready"}
+		}
+		if n := r.ToolResults(); n < len(calls) {
+			return &fakellm.Reply{ToolCalls: []fakellm.ToolCall{calls[n]}}
+		}
+		return &fakellm.Reply{Text: "finished"}
+	}}
+	lsrv := httptest.NewServer(llm)
+	defer lsrv.Close()
+
+	ext, _ := filepath.Abs(filepath.Join("..", "..", "pi-extensions", "nabu-workspace"))
+	rt := pi.Runtime{Command: cmd, Options: pi.Options{Path: os.Getenv("PATH"), ExtensionDir: ext}}
+	req := agent.SessionRequest{Kind: agent.KindRun,
+		Model: agent.ModelSpec{Provider: "nabu-c", API: "openai-completions", BaseURL: lsrv.URL, ModelID: "m", Thinking: "off",
+			Models: []agent.ModelDef{{ID: "m", ContextWindow: 100000, MaxTokens: 8000, Input: []string{"text"}, Tools: true, Codemode: true}}},
+		MCP:     []agent.MCPServer{{Name: "tools", URL: msrv.URL, HeaderNames: []string{"Authorization"}, Exposure: "deferred"}},
+		Secrets: agent.Secrets{LLMKey: "sk-c", MCPHeaders: map[string]map[string]string{"tools": {"Authorization": "Bearer " + token}}},
+		Workspace: &agent.Workspace{ID: "run-c", URL: hs.URL + "/internal/v1/workspaces/run-c",
+			Token: signer.Issue(jwt.Claims{Audience: jwt.AudCall, Workspace: "run-c"}, time.Hour)}}
+	sessionRoot := t.TempDir()
+	s, err := pi.Start(ctx, rt, sessionRoot, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	// the files of the session: the codemode tool and mode, the MCP server as codemode
+	var settings struct {
+		DefaultTools []string       `json:"defaultTools"`
+		Codemode     map[string]any `json:"codemode"`
+	}
+	readJSONFile(t, filepath.Join(sessionRoot, "agent", "settings.json"), &settings)
+	if !slices.Contains(settings.DefaultTools, "codemode") || settings.Codemode["mode"] != "on" || settings.Codemode["inlineBudget"] != float64(0) {
+		t.Fatalf("settings.json: %+v", settings)
+	}
+	var mcpCfg struct {
+		MCPServers map[string]struct {
+			Exposure string `json:"exposure"`
+		} `json:"mcpServers"`
+	}
+	readJSONFile(t, filepath.Join(sessionRoot, "agent", "mcp.json"), &mcpCfg)
+	if mcpCfg.MCPServers["tools"].Exposure != "codemode" {
+		t.Fatalf("mcp.json: %+v", mcpCfg)
+	}
+
+	select {
+	case <-listed:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the MCP server was not asked for its tools")
+	}
+	if err := s.Prompt(ctx, agent.PromptRequest{Text: probe}, func(agent.Event) {}); err != nil {
+		t.Fatal(err)
+	}
+	var callsEv, results []agent.Event
+	if err := s.Prompt(ctx, agent.PromptRequest{Text: "run it"}, func(e agent.Event) {
+		switch e.Type {
+		case agent.EventToolCall:
+			callsEv = append(callsEv, e)
+		case agent.EventToolResult:
+			results = append(results, e)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var codemodeRes, directRes, repeatRes, nestedRes *agent.Event
+	for i := range results {
+		r := &results[i]
+		switch {
+		case r.Name == "codemode" && r.Parent == "":
+			codemodeRes = r
+		case r.Name == "mcp__tools__echo" && r.Parent != "":
+			nestedRes = r
+		case r.Name == "mcp__tools__echo" && r.Parent == "" && directRes == nil:
+			directRes = r
+		case r.Name == "mcp__tools__echo" && r.Parent == "":
+			repeatRes = r
+		}
+	}
+	if codemodeRes == nil || codemodeRes.IsError || !strings.Contains(codemodeRes.Summary, "echo: hi") {
+		t.Fatalf("codemode result: %+v", codemodeRes)
+	}
+	if nestedRes == nil || nestedRes.IsError || nestedRes.Summary != "echo: hi" {
+		t.Fatalf("nested result: %+v", nestedRes)
+	}
+	if directRes == nil || directRes.IsError || directRes.Summary != pi.ToolCodemode {
+		t.Fatalf("direct codemode tool call: %+v", directRes)
+	}
+	if repeatRes == nil || !repeatRes.IsError || !strings.Contains(repeatRes.Summary, "not found") {
+		t.Fatalf("a repeated direct call stays an error: %+v", repeatRes)
+	}
+	var nested *agent.Event
+	for i := range callsEv {
+		if callsEv[i].Name == "mcp__tools__echo" && callsEv[i].Parent != "" {
+			nested = &callsEv[i]
+		}
+	}
+	if nested == nil || nested.ID != nested.Parent+"/1" {
+		t.Fatalf("nested tool call: %+v", callsEv)
+	}
+	last := llm.Requests()[len(llm.Requests())-1]
+	var got []string
+	for _, m := range last.Messages {
+		if m.Role == "tool" {
+			got = append(got, m.Text())
+		}
+	}
+	if len(got) != 3 || !strings.Contains(got[0], "echo: hi") || !strings.Contains(got[1], "codemode script") ||
+		!strings.Contains(got[2], "not found") {
+		t.Fatalf("tool results seen by the model: %q", got)
+	}
+}
+
+func readJSONFile(t *testing.T, path string, v any) {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(b, v); err != nil {
+		t.Fatalf("%s: %v", path, err)
 	}
 }

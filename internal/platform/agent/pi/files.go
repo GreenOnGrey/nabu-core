@@ -147,7 +147,7 @@ func MCPJSON(req agent.SessionRequest) map[string]any {
 		if s.Timeout > 0 {
 			timeout = s.Timeout
 		}
-		e := map[string]any{"url": s.URL, "exposure": exposure(s.Exposure), "timeout": timeout}
+		e := map[string]any{"url": s.URL, "exposure": exposure(s.Exposure, req.Model.Codemode()), "timeout": timeout}
 		if len(h) > 0 {
 			e["headers"] = h
 		}
@@ -159,9 +159,12 @@ func MCPJSON(req agent.SessionRequest) map[string]any {
 	return map[string]any{"mcpServers": servers}
 }
 
-func exposure(e string) string {
+func exposure(e string, codemode bool) string {
 	if e == "direct" {
 		return "direct"
+	}
+	if codemode {
+		return "codemode"
 	}
 	return "deferred"
 }
@@ -198,12 +201,23 @@ func SettingsJSON(req agent.SessionRequest, extensionDir string) map[string]any 
 	if extensionDir != "" && (req.Workspace != nil || req.Subagents != nil) {
 		s["extensions"] = []string{extensionDir}
 	}
+	codemode := req.Model.Codemode()
+	probe := req.ProbeTools()
+	tools := []string{}
 	if req.Workspace != nil {
-		s["defaultTools"] = CodeTools
-	} else if req.ProbeTools() {
-		s["defaultTools"] = []string{"ls"} // the tool probe of a check: the empty working directory
-	} else {
-		s["defaultTools"] = []string{} // no read, bash, edit, write, grep, find, ls (SVC-05)
+		tools = append(tools, CodeTools...)
+		if codemode {
+			tools = append(tools, "codemode")
+		}
+	} else if probe {
+		tools = []string{"ls"} // the tool probe of a check: the empty working directory
+	} else if codemode {
+		tools = []string{"codemode"} // no read, bash, edit, write, grep, find, ls (SVC-05)
+	}
+	s["defaultTools"] = tools
+	if codemode && !probe {
+		// Pi 1.10 defaults are "on" and 0; set both to keep the mode when Pi changes
+		s["codemode"] = map[string]any{"mode": "on", "inlineBudget": 0}
 	}
 	return s
 }

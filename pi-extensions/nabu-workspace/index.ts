@@ -120,11 +120,18 @@ async function moveOutputFile(local: string): Promise<string | undefined> {
 
 /**
  * «Tool mcp__docgen__convert not found»: the model called a deferred tool before tool_search loaded
- * it (FTR.NAB.CMN-0001 tech, decision 20). The mark in details tells the agent operator the call was
- * a load, not a failure.
+ * it (FTR.NAB.CMN-0001 tech, decision 20), or a codemode-exposure tool directly while the session
+ * runs with codemode (tech, decision 37). The marks in details tell the agent operator the call
+ * was not a failure.
  */
 const NOT_LOADED = /^Tool (\S+) not found$/;
 const LOADED_MARK = { nabuToolLoaded: true };
+const CODEMODE_MARK = { nabuToolCodemode: true };
+
+/** The name a tool has as a method of `tools` in a codemode script. */
+function codemodeToolName(name: string): string {
+	return name.replace(/[^A-Za-z0-9_$]/g, "_");
+}
 
 async function call<T>(op: string, body: unknown, signal?: AbortSignal): Promise<T> {
 	const res = await fetch(`${URL_BASE}/v1/${op}`, {
@@ -411,23 +418,30 @@ export default function (pi: ExtensionAPI) {
 
 	// A deferred tool called before tool_search loaded it is loaded at once, one time per tool: the
 	// model is told to repeat the call instead of searching for a tool it already knows the name of.
+	// A tool with codemode exposure is not declared to the model: it is called in a codemode script.
 	const autoLoaded = new Set<string>();
+	const codemodeHinted = new Set<string>();
 	pi.on("message_end", async (event) => {
 		const msg = event.message as { role?: string; isError?: boolean; content?: { type: string; text?: string }[] };
 		if (msg.role !== "toolResult" || !msg.isError || msg.content?.length !== 1) return undefined;
 		const name = NOT_LOADED.exec(msg.content[0].text ?? "")?.[1];
 		const tool = name ? pi.getAllTools().find((t) => t.name === name) : undefined;
-		if (!name || tool?.exposure !== "deferred" || autoLoaded.has(name)) return undefined;
-		autoLoaded.add(name);
+		if (!name || !tool || tool.exposure !== "deferred") return undefined;
 		const active = pi.getActiveTools();
+		const rewrite = (text: string, details: Record<string, boolean>) => ({
+			message: { ...event.message, content: [{ type: "text", text }], details } as typeof event.message,
+		});
+		// Pi exposes MCP tools configured as codemode as deferred too: the active discovery tool says
+		// which way the session reaches them (FTR.NAB.CMN-0001 tech, decision 37).
+		if (active.includes("codemode")) {
+			if (codemodeHinted.has(name)) return undefined;
+			codemodeHinted.add(name);
+			return rewrite(`The tool ${name} is called from a codemode script: use the codemode tool with tools.${codemodeToolName(name)}(...) inside it.`, CODEMODE_MARK);
+		}
+		if (autoLoaded.has(name)) return undefined;
+		autoLoaded.add(name);
 		if (!active.includes(name)) pi.setActiveTools([...active, name]);
-		return {
-			message: {
-				...event.message,
-				content: [{ type: "text", text: `The tool ${name} is loaded now. Call it again with the same arguments.` }],
-				details: LOADED_MARK,
-			} as typeof event.message,
-		};
+		return rewrite(`The tool ${name} is loaded now. Call it again with the same arguments.`, LOADED_MARK);
 	});
 
 	// The model must not believe the files are on its machine.

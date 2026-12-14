@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -218,6 +219,37 @@ func TestEmbeddingsByName(t *testing.T) {
 	embeddingsByName(&kept)
 	if kept.Embeddings || !kept.Tools {
 		t.Fatalf("an administrator's choice is kept: %+v", kept)
+	}
+}
+
+// MDL-18 (FTR.NAB.CHAT-0001 R8): codemode is manual only — off by default,
+// kept by a refresh, reset to off and never taken from the provider or the directory.
+func TestCodemodeCapability(t *testing.T) {
+	yes := true
+	d := build(TypeDeepSeek, "deepseek-v4.1-flash", nil, nil)
+	if d.Codemode || d.Sources[FCodemode] != SrcDefault {
+		t.Fatalf("default: %+v", d)
+	}
+	d = edit(TypeDeepSeek, d, &CapsPatch{Codemode: &yes})
+	if !d.Codemode || d.Sources[FCodemode] != SrcManual || !slices.Contains(d.Overrides, FCodemode) {
+		t.Fatalf("manual: %+v", d)
+	}
+	// the provider and the directory do not clear or set it
+	no := false
+	info := &providerInfo{Image: &no}
+	r := build(TypeDeepSeek, d.ID, info, &d)
+	if !r.Codemode || r.Sources[FCodemode] != SrcManual {
+		t.Fatalf("refresh keeps manual: %+v", r)
+	}
+	back := edit(TypeDeepSeek, r, &CapsPatch{Reset: []string{FCodemode}})
+	if back.Codemode || back.Sources[FCodemode] != SrcDefault || slices.Contains(back.Overrides, FCodemode) {
+		t.Fatalf("reset: %+v", back)
+	}
+	// a stored model without the source field is not a manual codemode
+	old := agent.ModelDef{ID: "acme-7b", Tools: true, Sources: map[string]string{}}
+	b := build(TypeOpenAICompatible, "acme-7b", nil, &old)
+	if b.Codemode || b.Sources[FCodemode] != SrcDefault {
+		t.Fatalf("stored: %+v", b)
 	}
 }
 
