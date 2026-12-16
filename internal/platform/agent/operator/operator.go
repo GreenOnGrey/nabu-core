@@ -72,6 +72,7 @@ type Operator struct {
 	mu       sync.Mutex
 	sessions map[string]*entry
 	counts   map[agent.SessionKind]int
+	closing  bool
 }
 
 type entry struct {
@@ -315,6 +316,12 @@ func (o *Operator) open(w http.ResponseWriter, r *http.Request) {
 		skillsDir = dir
 	}
 	o.mu.Lock()
+	if o.closing {
+		o.mu.Unlock()
+		w.Header().Set("Retry-After", "10")
+		writeErr(w, http.StatusServiceUnavailable, "agent_shutting_down", "the agent is shutting down, retry later")
+		return
+	}
 	if o.counts[req.Kind] >= o.limit(req.Kind) {
 		o.mu.Unlock()
 		w.Header().Set("Retry-After", "10")
@@ -543,6 +550,7 @@ func (o *Operator) Run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			o.mu.Lock()
+			o.closing = true
 			ids := make([]string, 0, len(o.sessions))
 			for id := range o.sessions {
 				ids = append(ids, id)
