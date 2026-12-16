@@ -37,6 +37,7 @@ type Session struct {
 	client   *pirpc.Client
 	model    string
 	thinking string
+	closed   bool               // Close ran: never restart Pi or remove the session directory again
 	base     pirpc.SessionStats // totals already reported
 	history  string             // seeds the first prompt when there is no snapshot
 	file     string             // Pi session file, for snapshots and crash recovery
@@ -65,6 +66,9 @@ func Start(ctx context.Context, rt Runtime, root string, req agent.SessionReques
 // start launches Pi, optionally switching to an existing session file, and
 // applies the model and level.
 func (s *Session) start(ctx context.Context, sessionFile string) error {
+	if s.isClosed() {
+		return ErrClosed
+	}
 	args := append(append([]string{}, s.rt.Command[1:]...), "--mode", "rpc", "--no-approve",
 		"--session-dir", s.layout.SessionsDir, "--provider", s.req.Model.Provider, "--model", s.model)
 	stderr := io.Discard
@@ -75,6 +79,10 @@ func (s *Session) start(ctx context.Context, sessionFile string) error {
 		Env: Env(s.layout, s.req, s.rt.Options), Dir: s.layout.CWD, Stderr: stderr})
 	if err != nil {
 		return err
+	}
+	if s.isClosed() {
+		_ = c.Close()
+		return ErrClosed
 	}
 	setup := func() error {
 		if err := c.SetAutoRetry(ctx, true); err != nil {
@@ -111,11 +119,20 @@ func (s *Session) start(ctx context.Context, sessionFile string) error {
 		_ = c.Close()
 		var ee *pirpc.ExitError
 		if errors.As(err, &ee) {
-			return fmt.Errorf("pi exited during start (code %d): %s", ee.Code, lastLine(ee.StderrTail))
+			return fmt.Errorf("pi exited during start (code %d): %s", ee.Code, stderrSummary(ee.StderrTail))
 		}
 		return err
 	}
 	return nil
+}
+
+// ErrClosed means the session was closed and cannot start or restart Pi.
+var ErrClosed = errors.New("the agent session is closed")
+
+func (s *Session) isClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
 }
 
 func (s *Session) cl() *pirpc.Client {
@@ -152,9 +169,13 @@ func (s *Session) Prompt(ctx context.Context, p agent.PromptRequest, emit func(a
 		var ee *pirpc.ExitError
 		switch {
 		case errors.As(err, &ee) || errors.Is(err, pirpc.ErrClosed):
+			if s.isClosed() {
+				emit(agent.Event{Type: agent.EventError, ErrorClass: agent.ErrAgentCrashed, Message: ErrClosed.Error()})
+				return nil
+			}
 			if restarted || ctx.Err() != nil {
 				emit(agent.Event{Type: agent.EventError, ErrorClass: agent.ErrAgentCrashed,
-					Message: "the agent process stopped: " + lastLine(s.stderrTail(err))})
+					Message: "the agent process stopped: " + stderrSummary(s.stderrTail(err))})
 				return nil
 			}
 			restarted = true
@@ -358,6 +379,9 @@ func (s *Session) Compact(ctx context.Context, instructions string) (agent.Compa
 
 // restart replaces a crashed process, resuming the session file Pi wrote.
 func (s *Session) restart(ctx context.Context) error {
+	if s.isClosed() {
+		return ErrClosed
+	}
 	if c := s.cl(); c != nil {
 		_ = c.Close()
 	}
@@ -420,7 +444,11 @@ func (s *Session) Snapshot(ctx context.Context) ([]byte, error) {
 
 // Close stops Pi and removes the session directory.
 func (s *Session) Close() error {
-	if c := s.cl(); c != nil {
+	s.mu.Lock()
+	s.closed = true
+	c := s.client
+	s.mu.Unlock()
+	if c != nil {
 		_ = c.Close()
 	}
 	return os.RemoveAll(s.layout.Root)
@@ -515,6 +543,25 @@ func lastLine(s string) string {
 		s = s[i+1:]
 	}
 	return clip(s, 300)
+}
+
+// stderrSummary is the line of Pi's stderr that names the error; Pi appends
+// links to its docs on separate lines, and the last one says nothing.
+func stderrSummary(s string) string {
+	lines := strings.Split(s, "\n")
+	for _, l := range lines {
+		l = strings.TrimSpace(l)
+		if strings.HasPrefix(l, "Error:") || strings.HasPrefix(l, "error:") {
+			return clip(l, 300)
+		}
+	}
+	for _, l := range lines {
+		l = strings.TrimSpace(l)
+		if l != "" && !strings.HasPrefix(l, "/") && !strings.HasPrefix(l, "Warning:") {
+			return clip(l, 300)
+		}
+	}
+	return lastLine(s)
 }
 
 // maskWriter replaces secret values before diagnostics reach the logs.

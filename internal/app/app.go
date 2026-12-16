@@ -954,6 +954,18 @@ func RunWorker(ctx context.Context, cfg *config.Config) error {
 			}
 		}
 	})
+	g.Go(func() error { // a service run whose worker stopped renewing its lease
+		t := time.NewTicker(30 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-gctx.Done():
+				return nil
+			case <-t.C:
+				eng.SweepRuns(gctx)
+			}
+		}
+	})
 	g.Go(func() error { // FTR.NAB.CMN-0001 tech §3.2, decision 27: the journal of the user stream
 		t := time.NewTicker(10 * time.Minute)
 		defer t.Stop()

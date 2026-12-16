@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"os"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -308,26 +309,43 @@ func deliveryNote(ch string) string {
 
 // ─── service agent runs (arch §4.3, tech §5) ────────────────────────
 
+// Lease of a service run in the worker: a worker that disappears without
+// finishing lets another worker (or the sweeper) pick the run up again.
+const (
+	runLease     = 2 * time.Minute
+	runLeaseBeat = 30 * time.Second
+)
+
+var runWorkerID = func() string {
+	host, _ := os.Hostname()
+	return host + "-" + uuid.NewString()[:8]
+}()
+
 // HandleRun performs a run of a service agent for a client.
 func (e *Engine) HandleRun(ctx context.Context, _, value []byte) error {
 	var m services.RunMessage
 	if err := json.Unmarshal(value, &m); err != nil {
 		return nil
 	}
-	var agentName, status string
+	var agentName string
 	var clientID uuid.UUID
 	var clientName string
 	var initiator *string
 	var input []byte
-	err := e.Pool.QueryRow(ctx, `SELECT r.agent, r.status, r.client_id, c.name, r.initiator_email, r.input FROM runs r
-		JOIN service_clients c ON c.id = r.client_id WHERE r.id = $1`, m.RunID).Scan(&agentName, &status, &clientID, &clientName, &initiator, &input)
-	if err != nil || status != "queued" {
+	err := e.Pool.QueryRow(ctx, `SELECT r.agent, r.client_id, c.name, r.initiator_email, r.input FROM runs r
+		JOIN service_clients c ON c.id = r.client_id WHERE r.id = $1`, m.RunID).Scan(&agentName, &clientID, &clientName, &initiator, &input)
+	if err != nil {
 		return nil
 	}
-	tag, err := e.Pool.Exec(ctx, `UPDATE runs SET status = 'running' WHERE id = $1 AND status = 'queued'`, m.RunID)
+	// Claim a queued run or a running one whose worker stopped renewing its
+	// lease. The claim is atomic: two deliveries or two workers run it once.
+	tag, err := e.Pool.Exec(ctx, `UPDATE runs SET status = 'running', worker_id = $2, lease_until = now() + make_interval(secs => $3)
+		WHERE id = $1 AND (status = 'queued' OR (status = 'running' AND (lease_until IS NULL OR lease_until < now())))`,
+		m.RunID, runWorkerID, runLease.Seconds())
 	if err != nil || tag.RowsAffected() == 0 {
 		return err
 	}
+	slog.InfoContext(ctx, "service run started", "run", m.RunID, "agent", agentName, "worker", runWorkerID)
 	var in services.RunInput
 	_ = json.Unmarshal(input, &in)
 	ag, err := e.Services.Get(ctx, agentName)
@@ -337,25 +355,97 @@ func (e *Engine) HandleRun(ctx context.Context, _, value []byte) error {
 	}
 	e.Services.AppendEvent(ctx, m.RunID, "started", map[string]any{"runId": m.RunID, "agent": agentName})
 	timeout := time.Duration(ag.Limits.TimeoutSec) * time.Second
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	turnCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	summary, class, errText, usage, cancelled := e.serviceTurn(ctx, m.RunID, ag, clientID, clientName, initiator, in)
+	hbCtx, hbCancel := context.WithCancel(turnCtx)
+	defer hbCancel()
+	go e.heartbeatRun(hbCtx, m.RunID)
+	summary, class, errText, usage, cancelled := e.serviceTurn(turnCtx, m.RunID, ag, clientID, clientName, initiator, in)
+	hbCancel()
+	if ctx.Err() != nil { // the worker itself is shutting down: hand the run back, do not fail it
+		e.requeueRun(m.RunID)
+		return ctx.Err()
+	}
 	switch {
 	case cancelled:
-		e.finishRun(ctx, m.RunID, agentName, "cancelled", summary, "", "", usage)
+		e.finishRun(turnCtx, m.RunID, agentName, "cancelled", summary, "", "", usage)
 	case class != "":
-		e.finishRun(ctx, m.RunID, agentName, "failed", summary, class, errText, usage)
+		e.finishRun(turnCtx, m.RunID, agentName, "failed", summary, class, errText, usage)
 	default:
-		e.finishRun(ctx, m.RunID, agentName, "succeeded", summary, "", "", usage)
+		e.finishRun(turnCtx, m.RunID, agentName, "succeeded", summary, "", "", usage)
 	}
 	return nil
+}
+
+// heartbeatRun renews the lease of a run while this worker executes it.
+func (e *Engine) heartbeatRun(ctx context.Context, id uuid.UUID) {
+	t := time.NewTicker(runLeaseBeat)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			if _, err := e.Pool.Exec(cctx, `UPDATE runs SET lease_until = now() + make_interval(secs => $3)
+				WHERE id = $1 AND worker_id = $2 AND status = 'running'`, id, runWorkerID, runLease.Seconds()); err != nil {
+				slog.WarnContext(ctx, "service run lease", "run", id, "err", err)
+			}
+			cancel()
+		}
+	}
+}
+
+// requeueRun puts a run back for another worker after this one was stopped.
+func (e *Engine) requeueRun(id uuid.UUID) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := e.Pool.Exec(ctx, `UPDATE runs SET status = 'queued', worker_id = NULL, lease_until = NULL
+		WHERE id = $1 AND worker_id = $2 AND status = 'running'`, id, runWorkerID)
+	if err != nil {
+		slog.Warn("requeue a service run", "run", id, "err", err)
+		return
+	}
+	slog.Info("service run queued again", "run", id, "worker", runWorkerID)
+}
+
+// SweepRuns puts back to the queue the runs whose worker stopped renewing the
+// lease, and wakes the workers with a new message.
+func (e *Engine) SweepRuns(ctx context.Context) {
+	rows, err := e.Pool.Query(ctx, `UPDATE runs SET status = 'queued', worker_id = NULL, lease_until = NULL
+		WHERE client_id IS NOT NULL AND status = 'running' AND (lease_until IS NULL OR lease_until < now()) RETURNING id`)
+	if err != nil {
+		slog.WarnContext(ctx, "sweep service runs", "err", err)
+		return
+	}
+	var ids []uuid.UUID
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err == nil {
+			ids = append(ids, id)
+		}
+	}
+	rows.Close()
+	for _, id := range ids {
+		if e.Bus == nil {
+			continue
+		}
+		b, _ := json.Marshal(services.RunMessage{RunID: id})
+		if err := e.Bus.Publish(ctx, kafka.TopicRuns, id.String(), b); err != nil {
+			slog.WarnContext(ctx, "wake a requeued service run", "run", id, "err", err)
+		}
+	}
+	if len(ids) > 0 {
+		slog.InfoContext(ctx, "service runs whose lease expired are queued again", "runs", len(ids))
+	}
 }
 
 func (e *Engine) finishRun(ctx context.Context, id uuid.UUID, agentName, status, summary, class, errText string, u agent.Usage) {
 	ub, _ := json.Marshal(u)
 	ctx = context.WithoutCancel(ctx)
 	_, _ = e.Pool.Exec(ctx, `UPDATE runs SET status = CASE WHEN status = 'cancelled' THEN status ELSE $2 END, summary = NULLIF($3,''),
-		error_class = NULLIF($4,''), error_text = NULLIF($5,''), usage = $6, finished_at = now() WHERE id = $1`, id, status, summary, class, errText, ub)
+		error_class = NULLIF($4,''), error_text = NULLIF($5,''), usage = $6, finished_at = now(), worker_id = NULL, lease_until = NULL
+		WHERE id = $1`, id, status, summary, class, errText, ub)
 	if class != "" {
 		e.Services.AppendEvent(ctx, id, "error", map[string]any{"errorClass": class, "message": errText, "retryable": agent.ErrorClass(class).Retryable()})
 	}
