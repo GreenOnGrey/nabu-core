@@ -5,4 +5,3 @@ chart.js	4.6.1	9345dacdf4bb4c5d40321f4b9aafab6fe676d37a534fc0bc2d17c4c4e29c4f00	
 echarts	6.1.0	681aff88cc1038c3fa941a3a53d1b177a52250b05335efc607d6105ae13be481	https://registry.npmjs.org/echarts/-/echarts-6.1.0.tgz	package/dist/echarts.min.js	/opt/nabu/assets/echarts
 mermaid	12.2.0	071914164d0f6d53e5c26a10a220230d4ae8d37ed0f2263fbf072266f0af3a0a	https://registry.npmjs.org/mermaid/-/mermaid-12.2.0.tgz	package/dist/mermaid.min.js	/opt/nabu/assets/mermaid
 katex	0.19.0	d8e49f2fea6eeed7cdae2cf4fd48e2f1d348758aa9e5740715e4533c2c96d1ee	https://registry.npmjs.org/katex/-/katex-0.19.0.tgz	package/dist/katex.min.js,package/dist/katex.min.css,package/dist/fonts	/opt/nabu/assets/katex
-d2	0.11.0	ea30b3d25ff70632f54f57d53970c8e782d50ae5448f3328897feea1fc280460	https://github.com/d2lang/d2/releases/download/v0.11.0/d2-v0.11.0-linux-amd64.tar.gz	d2-v0.11.0/bin/d2	/usr/local/bin
