@@ -106,6 +106,9 @@ func (s *Service) ImpactUnpublish(ctx context.Context, id uuid.UUID) (Impact, er
 func (s *Service) ImpactGrant(ctx context.Context, id, group uuid.UUID) (Impact, error) {
 	var out Impact
 	err := postgres.InTx(ctx, s.Pool, func(tx pgx.Tx) error {
+		if _, err := s.item(ctx, tx, id); err != nil {
+			return err
+		}
 		var has bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM access_grants WHERE kind = 'catalog_item' AND item_id = $1 AND group_id = $2)`,
 			id, group).Scan(&has); err != nil {
@@ -120,7 +123,7 @@ func (s *Service) ImpactGrant(ctx context.Context, id, group uuid.UUID) (Impact,
 		}
 		return errDryRun
 	})
-	if err != nil {
+	if err != nil && err != errDryRun {
 		return Impact{}, err
 	}
 	return out, nil
@@ -164,7 +167,7 @@ func (s *Service) impactOf(ctx context.Context, tx pgx.Tx, id uuid.UUID, only *u
 		return Impact{}, err
 	}
 	tasks, err := tx.Query(ctx, `SELECT t.id, u.email, t.title FROM scheduled_tasks t JOIN users u ON u.id = t.user_id
-		WHERE t.status = 'active' AND t.kind <> 'agent' AND t.user_id = ANY($1::uuid[]) ORDER BY t.created_at`, uuidArray(users))
+		WHERE t.status = 'active' AND t.user_id = ANY($1::uuid[]) ORDER BY t.created_at`, uuidArray(users))
 	if err != nil {
 		return Impact{}, err
 	}
@@ -238,10 +241,11 @@ func (s *Service) affectedUsers(ctx context.Context, q interface {
 }, id uuid.UUID, only *uuid.UUID) ([]uuid.UUID, error) {
 	rows, err := q.Query(ctx, `SELECT DISTINCT u.id FROM users u
 		WHERE u.status <> 'blocked' AND (
-			u.is_admin OR EXISTS (
+			($2::uuid IS NULL AND u.is_admin) OR EXISTS (
 				SELECT 1 FROM access_grants ag JOIN user_groups g ON g.id = ag.group_id
 				WHERE ag.kind = 'catalog_item' AND ag.item_id = $1 AND ($2::uuid IS NULL OR g.id = $2)
-				  AND (g.builtin = 'all' OR EXISTS (SELECT 1 FROM user_group_members m WHERE m.group_id = g.id AND m.user_id = u.id))))`,
+				  AND (g.builtin = 'all' OR (g.builtin = 'admins' AND u.is_admin)
+					OR EXISTS (SELECT 1 FROM user_group_members m WHERE m.group_id = g.id AND m.user_id = u.id))))`,
 		id, only)
 	if err != nil {
 		return nil, err
@@ -263,12 +267,13 @@ func (s *Service) publication(ctx context.Context, q interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }, id uuid.UUID, from time.Time) (*Interval, error) {
 	var v Interval
+	to := Today(s.clock())
 	err := q.QueryRow(ctx, `SELECT p.id, p.published_at, p.unpublished_at, p.estimated,
-			(SELECT count(*)::int FROM generate_series($2::date, current_date, interval '1 day') d(day)
+			(SELECT count(*)::int FROM generate_series($2::date, $3::date, interval '1 day') d(day)
 				WHERE d.day::date >= p.published_at::date AND (p.unpublished_at IS NULL OR d.day::date < p.unpublished_at::date)),
-			(SELECT count(*)::int FROM generate_series($2::date, current_date, interval '1 day') d(day)
+			(SELECT count(*)::int FROM generate_series($2::date, $3::date, interval '1 day') d(day)
 				WHERE NOT (d.day::date >= p.published_at::date AND (p.unpublished_at IS NULL OR d.day::date < p.unpublished_at::date)))
-		FROM catalog_item_publications p WHERE p.item_id = $1 ORDER BY p.published_at DESC LIMIT 1`, id, from).
+		FROM catalog_item_publications p WHERE p.item_id = $1 ORDER BY p.published_at DESC LIMIT 1`, id, from, to).
 		Scan(&v.ID, &v.PublishedAt, &v.UnpublishedAt, &v.Estimated, &v.AvailableDays, &v.RemovedDays)
 	if postgres.IsNoRows(err) {
 		return nil, nil
@@ -311,33 +316,40 @@ func (s *Service) Unpublish(ctx context.Context, actor Actor, id uuid.UUID, reas
 		if imp.Connections > 0 && confirmName != it.Name {
 			return apperr.Unprocessable("name_mismatch", "confirm the action with the name of the item").With("field", "confirmName")
 		}
-		pub, err := s.publication(ctx, tx, id, Today(s.clock()).AddDate(0, 0, -s.Cfg.ReferenceDays+1))
+		now := s.clock()
+		pub, err := s.publication(ctx, tx, id, Today(now).AddDate(0, 0, -s.Cfg.ReferenceDays+1))
 		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE catalog_item_publications SET unpublished_at = now()
-			WHERE item_id = $1 AND unpublished_at IS NULL`, id); err != nil {
+		if pub != nil && !now.After(pub.PublishedAt) {
+			now = pub.PublishedAt.Add(time.Millisecond)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE catalog_item_publications SET unpublished_at = $2
+			WHERE item_id = $1 AND unpublished_at IS NULL`, id, now); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE catalog_items SET published = false, unpublished_at = now(), updated_at = now() WHERE id = $1`, id); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE catalog_items SET published = false, unpublished_at = $2, updated_at = now() WHERE id = $1`, id, now); err != nil {
 			return err
 		}
-		users, err := s.affectedUsers(ctx, tx, id, nil)
-		if err != nil {
-			return err
+		connections, collectionPaused, agentPaused := 0, 0, 0
+		if it.Type != "skill" {
+			users, err := s.affectedUsers(ctx, tx, id, nil)
+			if err != nil {
+				return err
+			}
+			connections, collectionPaused, agentPaused, err = access.RevokeAffected(ctx, tx, users, "no access to the source: the item was unpublished")
+			if err != nil {
+				return err
+			}
 		}
-		connections, paused, err := access.Revoke(ctx, tx, users, "no access to the source: the item was unpublished")
-		if err != nil {
-			return err
-		}
-		res = Result{RemovedConnections: connections, PausedCollectionTasks: paused, Publication: pub}
+		res = Result{RemovedConnections: connections, PausedCollectionTasks: collectionPaused, PausedAgentTasks: agentPaused, Publication: pub}
 		if res.Publication != nil {
-			now := s.clock()
 			res.Publication.UnpublishedAt = &now
 		}
 		return adminLog(ctx, tx, actor, ActionUnpublish, "catalog_item:"+id.String(),
 			map[string]any{"published": true, "connections": imp.Connections},
-			map[string]any{"reason": trim(reason), "removedConnections": connections, "pausedTasks": paused})
+			map[string]any{"reason": trim(reason), "removedConnections": connections,
+				"pausedTasks": collectionPaused + agentPaused, "pausedCollectionTasks": collectionPaused, "pausedAgentTasks": agentPaused})
 	})
 	if err != nil {
 		return Result{}, err
@@ -364,15 +376,24 @@ func (s *Service) Publish(ctx context.Context, actor Actor, id uuid.UUID, reason
 		if it.Published && !it.InDev {
 			return apperr.Conflict("already_published", "the item is published")
 		}
+		now := s.clock()
+		var prevUnpublished *time.Time
+		if err := tx.QueryRow(ctx, `SELECT unpublished_at FROM catalog_item_publications
+			WHERE item_id = $1 ORDER BY published_at DESC LIMIT 1`, id).Scan(&prevUnpublished); err != nil && !postgres.IsNoRows(err) {
+			return err
+		}
+		if prevUnpublished != nil && !now.After(*prevUnpublished) {
+			now = prevUnpublished.Add(time.Millisecond)
+		}
 		if _, err := tx.Exec(ctx, `INSERT INTO catalog_item_publications (item_id, published_at, estimated, actor_id)
-			VALUES ($1, now(), false, $2)`, id, nilUUID(actor.ID)); err != nil {
+			VALUES ($1, $2, false, $3)`, id, now, nilUUID(actor.ID)); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE catalog_items SET published = true, published_at = now(), unpublished_at = NULL,
-			updated_at = now() WHERE id = $1`, id); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE catalog_items SET published = true, published_at = $2, unpublished_at = NULL,
+			updated_at = now() WHERE id = $1`, id, now); err != nil {
 			return err
 		}
-		pub, err := s.publication(ctx, tx, id, Today(s.clock()).AddDate(0, 0, -s.Cfg.ReferenceDays+1))
+		pub, err := s.publication(ctx, tx, id, Today(now).AddDate(0, 0, -s.Cfg.ReferenceDays+1))
 		if err != nil {
 			return err
 		}
@@ -386,6 +407,57 @@ func (s *Service) Publish(ctx context.Context, actor Actor, id uuid.UUID, reason
 	s.publishAccess(ctx)
 	s.publishChanged(ctx, ActionPublish, id, itemName, trim(reason), actor)
 	return res, nil
+}
+
+// groupMembers returns the users of a group before the grant is removed.
+func groupMembers(ctx context.Context, q interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}, group uuid.UUID) ([]uuid.UUID, error) {
+	rows, err := q.Query(ctx, `SELECT u.id FROM users u JOIN user_groups g ON g.id = $1
+		WHERE u.status <> 'blocked' AND (
+			g.builtin = 'all' OR (g.builtin = 'admins' AND u.is_admin)
+			OR EXISTS (SELECT 1 FROM user_group_members m WHERE m.group_id = g.id AND m.user_id = u.id))`, group)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []uuid.UUID{}
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// lostItemUsers filters the candidates by the item they no longer have after
+// the grant was deleted (administrators and the other grants keep it).
+func lostItemUsers(ctx context.Context, q interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}, item uuid.UUID, candidates []uuid.UUID) ([]uuid.UUID, error) {
+	if len(candidates) == 0 {
+		return []uuid.UUID{}, nil
+	}
+	rows, err := q.Query(ctx, `SELECT u.id FROM users u
+		WHERE u.id = ANY($2::uuid[]) AND NOT (u.is_admin OR EXISTS (
+			SELECT 1 FROM access_grants ag JOIN user_groups g ON g.id = ag.group_id
+			WHERE ag.kind = 'catalog_item' AND ag.item_id = $1
+			  AND (g.builtin = 'all' OR EXISTS (SELECT 1 FROM user_group_members m WHERE m.group_id = g.id AND m.user_id = u.id))))`, item, candidates)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []uuid.UUID{}
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
 }
 
 func nilUUID(id uuid.UUID) *uuid.UUID {
@@ -408,6 +480,12 @@ func (s *Service) RevokeGrant(ctx context.Context, actor Actor, id, group uuid.U
 			return err
 		}
 		itemName = it.Name
+		// the members of the group are read before the grant goes: after the
+		// deletion they are no longer visible through access_grants
+		candidates, err := groupMembers(ctx, tx, group)
+		if err != nil {
+			return err
+		}
 		tag, err := tx.Exec(ctx, `DELETE FROM access_grants WHERE kind = 'catalog_item' AND item_id = $1 AND group_id = $2`, id, group)
 		if err != nil {
 			return err
@@ -415,17 +493,22 @@ func (s *Service) RevokeGrant(ctx context.Context, actor Actor, id, group uuid.U
 		if tag.RowsAffected() == 0 {
 			return apperr.NotFound("grant_not_found", "the grant is not found")
 		}
-		users, err := s.affectedUsers(ctx, tx, id, &group)
-		if err != nil {
-			return err
-		}
-		connections, paused, err := access.Revoke(ctx, tx, users, "no access to the source: the grant of the group was revoked")
-		if err != nil {
-			return err
+		connections, collectionPaused, agentPaused := 0, 0, 0
+		if it.Type != "skill" {
+			users, err := lostItemUsers(ctx, tx, id, candidates)
+			if err != nil {
+				return err
+			}
+			connections, collectionPaused, agentPaused, err = access.RevokeAffected(ctx, tx, users,
+				"no access to the source: the grant of the group was revoked")
+			if err != nil {
+				return err
+			}
 		}
 		return adminLog(ctx, tx, actor, ActionGrantRevoke, "catalog_item:"+id.String(),
 			map[string]any{"groupId": group.String()},
-			map[string]any{"reason": trim(reason), "removedConnections": connections, "pausedTasks": paused})
+			map[string]any{"reason": trim(reason), "removedConnections": connections,
+				"pausedTasks": collectionPaused + agentPaused, "pausedCollectionTasks": collectionPaused, "pausedAgentTasks": agentPaused})
 	})
 	if err != nil {
 		return err
@@ -469,6 +552,11 @@ func (s *Service) PublishPin(ctx context.Context, actor Actor, id uuid.UUID, rea
 
 // ReleasePin is DELETE /catalog/{id}/pins/{pinId} (R12).
 func (s *Service) ReleasePin(ctx context.Context, id, pin uuid.UUID) error {
+	if ok, err := s.ItemExists(ctx, id); err != nil {
+		return err
+	} else if !ok {
+		return ErrItemNotFound
+	}
 	tag, err := s.Pool.Exec(ctx, `UPDATE catalog_item_pins SET released_at = now()
 		WHERE id = $1 AND item_id = $2 AND released_at IS NULL`, pin, id)
 	if err != nil {

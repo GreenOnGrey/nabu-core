@@ -16,6 +16,18 @@ func itemID(r *http.Request) (uuid.UUID, error) { return httpx.ParamUUID(r, "id"
 
 // Routes mounts the user's catalog (tech §3.5).
 func (s *Service) Routes(r chi.Router) {
+	r.Get("/me/connections", httpx.Handler(func(w http.ResponseWriter, r *http.Request) error {
+		p, err := httpx.MustPrincipal(r)
+		if err != nil {
+			return err
+		}
+		items, err := s.Connections(r.Context(), p.UserID)
+		if err != nil {
+			return err
+		}
+		httpx.JSON(w, 200, map[string]any{"items": items})
+		return nil
+	}))
 	r.Get("/catalog", httpx.Handler(func(w http.ResponseWriter, r *http.Request) error {
 		p, err := httpx.MustPrincipal(r)
 		if err != nil {

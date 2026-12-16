@@ -302,20 +302,21 @@ func (e *Engine) finishRun(ctx context.Context, id uuid.UUID, agentName, status,
 
 func (e *Engine) serviceTurn(ctx context.Context, runID uuid.UUID, ag *services.Agent, clientID uuid.UUID, clientName string, initiator *string,
 	in services.RunInput) (summary, class, errText string, total agent.Usage, cancelled bool) {
-	model, key, err := e.Models.Resolve(ctx, ag.Model)
-	if err != nil {
-		return "", "agent_not_configured", err.Error(), total, false
-	}
+	// FTR.NAB.CHAT-0005 R32: a regular agent does not fail silently when an item of its
+	// configuration is unpublished or gone; the run names the items. The availability
+	// is checked before the model so the refusal is about the item, not the model.
 	cat, unavailable, err := e.Catalog.ForServiceAgent(ctx, ag.MCP, ag.Skills, runID.String(), tokenTTL)
 	if err != nil {
 		return "", string(agent.ErrAgentCrashed), err.Error(), total, false
 	}
 	if len(unavailable) > 0 {
-		// FTR.NAB.CHAT-0005 R32: a regular agent does not fail silently when an item of its
-		// configuration is unpublished or gone; the run names the items.
 		metrics.CatalogUsagePublishBlocked.WithLabelValues("service").Inc() // OBS-05
 		return "", "catalog_item_unavailable", "catalog_item_unavailable: the items of the configuration are unavailable: " +
 			strings.Join(unavailable, ", "), total, false
+	}
+	model, key, err := e.Models.Resolve(ctx, ag.Model)
+	if err != nil {
+		return "", "agent_not_configured", err.Error(), total, false
 	}
 	req := agent.SessionRequest{Kind: agent.KindRun, Model: model, Label: ag.Name + " " + runID.String()[:8],
 		Secrets: agent.Secrets{LLMKey: key, MCPHeaders: map[string]map[string]string{}}, SystemAppend: ag.Instructions,

@@ -73,3 +73,31 @@ func TestCallerKind(t *testing.T) {
 		}
 	}
 }
+
+// ATR-02: an upstream 401/403 becomes a tool result with the code auth in
+// result._meta["nabu/call"], not a transport failure.
+func TestATR02_AuthResultMeta(t *testing.T) {
+	for _, status := range []int{401, 403} {
+		raw := []byte(`{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"Unauthorized"}}`)
+		code := callResult(status, false, nil)
+		if code != "auth" {
+			t.Fatalf("status %d code = %q, want auth", status, code)
+		}
+		out := withCallResult(raw, []byte(`3`), code, 25*time.Millisecond)
+		if !hasCallMeta(out) {
+			t.Fatalf("status %d: no nabu/call in %s", status, out)
+		}
+		var msg struct {
+			Result struct {
+				IsError bool                      `json:"isError"`
+				Meta    map[string]map[string]any `json:"_meta"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(out, &msg); err != nil {
+			t.Fatal(err)
+		}
+		if !msg.Result.IsError || msg.Result.Meta["nabu/call"]["code"] != "auth" || msg.Result.Meta["nabu/call"]["durationMs"] != float64(25) {
+			t.Fatalf("status %d answer = %s", status, out)
+		}
+	}
+}

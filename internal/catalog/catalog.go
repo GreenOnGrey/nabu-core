@@ -30,6 +30,7 @@ import (
 	"github.com/GreenOnGrey/nabu-core/internal/platform/agent"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/crypto"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/events"
+	"github.com/GreenOnGrey/nabu-core/internal/platform/httpx"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/jwt"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/postgres"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/storage"
@@ -378,9 +379,13 @@ func (s *Service) Save(ctx context.Context, id *uuid.UUID, in Input) (*Item, err
 	var platEnc []byte
 	var paSecret []byte
 	wasPublished := false
+	oldMode := ""
 	if id != nil {
 		if cur, err := s.Get(ctx, *id); err == nil && cur != nil {
 			wasPublished = cur.Published && !cur.InDevelopment
+			if cur.Mode != nil {
+				oldMode = *cur.Mode
+			}
 		}
 	}
 	if id == nil {
@@ -510,6 +515,30 @@ func (s *Service) Save(ctx context.Context, id *uuid.UUID, in Input) (*Item, err
 	if err != nil {
 		return nil, err
 	}
+	// FTR.NAB.CHAT-0005 R16: the change of the mode in the catalog card counts
+	// as a resolving action of «разобрано кандидатов» (admin_log catalog.update).
+	if id != nil {
+		newMode := ""
+		if it.Mode != nil {
+			newMode = *it.Mode
+		}
+		if newMode != oldMode {
+			actorID, actorEmail := (*uuid.UUID)(nil), "system"
+			if p := httpx.PrincipalFrom(ctx); p != nil {
+				if p.UserID != uuid.Nil {
+					uid := p.UserID
+					actorID = &uid
+				}
+				if p.Email != "" {
+					actorEmail = p.Email
+				}
+			}
+			before, _ := json.Marshal(map[string]any{"mode": oldMode})
+			after, _ := json.Marshal(map[string]any{"mode": newMode})
+			_, _ = s.Pool.Exec(ctx, `INSERT INTO admin_log (actor_id, actor_email, action, target, before, after)
+				VALUES ($1, $2, 'catalog.update', $3, $4, $5)`, actorID, actorEmail, "catalog_item:"+id.String(), before, after)
+		}
+	}
 	// FTR.NAB.CHAT-0005 R13: the intervals of publication follow the flag of the item
 	nowPublished := it.Published && !it.InDevelopment
 	if !wasPublished && nowPublished {
@@ -553,8 +582,18 @@ func (s *Service) Delete(ctx context.Context, id uuid.UUID) error {
 	if tag.RowsAffected() == 0 {
 		return apperr.NotFound("not_found", "catalog item not found")
 	}
-	_, _ = s.Pool.Exec(ctx, `INSERT INTO admin_log (actor_email, action, target, after)
-		VALUES ('system', 'catalog.delete', $1, '{}'::jsonb)`, "catalog_item:"+id.String())
+	actorID, actorEmail := (*uuid.UUID)(nil), "system"
+	if p := httpx.PrincipalFrom(ctx); p != nil {
+		if p.UserID != uuid.Nil {
+			uid := p.UserID
+			actorID = &uid
+		}
+		if p.Email != "" {
+			actorEmail = p.Email
+		}
+	}
+	_, _ = s.Pool.Exec(ctx, `INSERT INTO admin_log (actor_id, actor_email, action, target, after)
+		VALUES ($1, $2, 'catalog.delete', $3, '{}'::jsonb)`, actorID, actorEmail, "catalog_item:"+id.String())
 	if s.Events != nil { // FTR.NAB.CHAT-0005 R31
 		s.Events.Publish(ctx, events.Event{Type: "catalog.changed", Data: map[string]any{
 			"action": "catalog.delete", "itemId": id.String(), "itemName": firstNonEmptyStr(title, name), "reason": ""}})
@@ -901,6 +940,55 @@ func (s *Service) ForGroup(ctx context.Context, groupID uuid.UUID, skills []stri
 // ProxyToken is the token a session presents to the MCP proxy for one item.
 func (s *Service) ProxyToken(uid uuid.UUID, item uuid.UUID, ch, conv string, ttl time.Duration) string {
 	return s.Signer.Issue(jwt.Claims{Audience: jwt.AudMCP, Subject: "proxy:" + item.String(), User: uid.String(), Channel: ch, Conversation: conv}, ttl)
+}
+
+// UserConnection is a connected item of the user as GET /me/connections shows it.
+type UserConnection struct {
+	ID          uuid.UUID  `json:"id"`
+	ItemID      uuid.UUID  `json:"itemId"`
+	Type        string     `json:"type"`
+	Name        string     `json:"name"`
+	Title       string     `json:"title"`
+	Mode        *string    `json:"mode"`
+	ConnectedAt *time.Time `json:"connectedAt"`
+}
+
+// Connections lists the connected published items of the user's access
+// (FTR.NAB.CHAT-0005 R27, R32: an unpublished item is not shown).
+func (s *Service) Connections(ctx context.Context, uid uuid.UUID) ([]UserConnection, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT c.id, c.type, c.name, COALESCE(NULLIF(c.title,''), c.name), c.mode, u.connected_at
+		FROM catalog_items c JOIN user_connections u ON u.item_id = c.id AND u.user_id = $1
+		WHERE c.published AND NOT c.in_development ORDER BY c.type, COALESCE(NULLIF(c.title,''), c.name)`, uid)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []UserConnection{}
+	for rows.Next() {
+		var c UserConnection
+		if err := rows.Scan(&c.ID, &c.Type, &c.Name, &c.Title, &c.Mode, &c.ConnectedAt); err != nil {
+			return nil, err
+		}
+		c.ItemID = c.ID
+		out = append(out, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	g, err := s.granted(ctx, uid)
+	if err != nil {
+		return nil, err
+	}
+	if g != nil {
+		shown := out[:0]
+		for _, c := range out {
+			if g[c.ID] {
+				shown = append(shown, c)
+			}
+		}
+		out = shown
+	}
+	return out, nil
 }
 
 // ForSession resolves the user's connected items (CAT-01: connections take

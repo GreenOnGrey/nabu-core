@@ -17,6 +17,7 @@ import (
 	"github.com/GreenOnGrey/nabu-core/internal/apperr"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/events"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/httpx"
+	"github.com/GreenOnGrey/nabu-core/internal/platform/metrics"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/postgres"
 )
 
@@ -87,14 +88,20 @@ func InvalidPeriod(msg string) error {
 // state is the read side of the aggregates: the aggregates, the reference
 // slice and the metadata of an item.
 func (s *Service) stateMeta(ctx context.Context) (*time.Time, *time.Time, error) {
-	var from *time.Time
-	var updated *time.Time
-	row := s.Pool.QueryRow(ctx, `SELECT min(day)::timestamp AT TIME ZONE 'UTC', max(computed_at) FROM catalog_usage_state`)
-	if err := row.Scan(&from, &updated); err != nil {
-		if err == pgx.ErrNoRows {
-			return nil, nil, nil
-		}
+	var from, updated, dailyFrom, dailyUpdated *time.Time
+	if err := s.Pool.QueryRow(ctx, `SELECT min(day)::timestamp AT TIME ZONE 'UTC', max(computed_at) FROM catalog_usage_state`).Scan(&from, &updated); err != nil {
 		return nil, nil, err
+	}
+	if err := s.Pool.QueryRow(ctx, `SELECT min(day)::timestamp AT TIME ZONE 'UTC', max(computed_at) FROM catalog_usage_daily`).Scan(&dailyFrom, &dailyUpdated); err != nil {
+		return nil, nil, err
+	}
+	// the earliest day of the data is the rollout date (R6); the state watermark
+	// gives the time of the last recompute when it exists (R5)
+	if dailyFrom != nil && (from == nil || dailyFrom.Before(*from)) {
+		from = dailyFrom
+	}
+	if updated == nil {
+		updated = dailyUpdated
 	}
 	// dataFrom is the date of the rollout: the first day of the aggregates (R6)
 	var out *time.Time
@@ -148,12 +155,32 @@ func (s *Service) Meta(ctx context.Context) (Meta, error) {
 		m.Ready = Readiness(*from, s.clock(), s.Cfg)
 	}
 	m.UpdatedAt = updated
+	if updated != nil {
+		lag := s.clock().Sub(*updated).Seconds()
+		if lag < 0 {
+			lag = 0
+		}
+		metrics.CatalogUsageLag.WithLabelValues("recompute").Set(lag)
+	}
+	var lastClosed *time.Time
+	if err := s.Pool.QueryRow(ctx, `SELECT max(closed_at) FROM catalog_usage_state`).Scan(&lastClosed); err == nil && lastClosed != nil {
+		lag := s.clock().Sub(*lastClosed).Seconds()
+		if lag < 0 {
+			lag = 0
+		}
+		metrics.CatalogUsageLag.WithLabelValues("close").Set(lag)
+	}
 	g, err := s.goal(ctx)
 	if err != nil {
 		return Meta{}, err
 	}
 	if g != nil {
 		m.GoalMetric = GoalMetric{Value: g.Share, Baseline: g.Baseline, Delta: g.Delta, VerifiedManuallyAt: g.VerifiedManuallyAt}
+	}
+	if m.GoalMetric.VerifiedManuallyAt == nil {
+		var v *string
+		_ = s.Pool.QueryRow(ctx, `SELECT value->>'verifiedManuallyAt' FROM settings WHERE key = 'catalog_usage_goal'`).Scan(&v)
+		m.GoalMetric.VerifiedManuallyAt = v
 	}
 	return m, nil
 }
@@ -176,12 +203,15 @@ type itemInfo struct {
 
 func (s *Service) items(ctx context.Context) (map[uuid.UUID]*itemInfo, error) {
 	rows, err := s.Pool.Query(ctx, `SELECT c.id, c.name, coalesce(c.title,''), c.type, c.mode, c.published, c.in_development, c.status,
-			c.published_at, c.unpublished_at, c.checked_at, c.last_check_at,
+			coalesce(c.published_at, (SELECT max(p.published_at) FROM catalog_item_publications p WHERE p.item_id = c.id)),
+			coalesce(c.unpublished_at, (SELECT unp.unpublished_at FROM catalog_item_publications unp
+				WHERE unp.item_id = c.id AND unp.unpublished_at IS NOT NULL ORDER BY unp.published_at DESC LIMIT 1)),
+			c.checked_at, c.last_check_at,
 			coalesce(c.allowed_tools, 'null'::jsonb), coalesce(c.tools, 'null'::jsonb),
 			EXISTS (SELECT 1 FROM access_grants ag JOIN user_groups g ON g.id = ag.group_id
 				WHERE ag.kind = 'catalog_item' AND ag.item_id = c.id AND g.builtin IS DISTINCT FROM 'admins'),
-			EXISTS (SELECT 1 FROM catalog_item_pins p WHERE p.item_id = c.id AND p.released_at IS NULL AND p.review_at > now())
-		FROM catalog_items c`)
+			EXISTS (SELECT 1 FROM catalog_item_pins p WHERE p.item_id = c.id AND p.released_at IS NULL AND p.review_at > $1)
+		FROM catalog_items c`, s.clock())
 	if err != nil {
 		return nil, err
 	}
@@ -238,9 +268,19 @@ func (s *Service) aggregate(ctx context.Context, f Filter) (map[uuid.UUID]*dayAg
 	src := "catalog_usage_item_daily"
 	col := "day"
 	avail := "count(DISTINCT day) FILTER (WHERE available)::int"
-	switch f.Step {
-	case "month":
-		src, col, avail = "catalog_usage_item_monthly", "month", "coalesce(sum(available_days), 0)::int"
+	// The monthly slice is the fallback for the periods whose daily rows are
+	// gone by the retention (R4); the current and recent periods are read from
+	// the daily view so a month is complete even before its closing.
+	useMonthly := s.Cfg.RetentionDays > 0 && f.From.Before(Today(s.clock()).AddDate(0, 0, -s.Cfg.RetentionDays))
+	if useMonthly || f.Step == "month" {
+		var hasDaily bool
+		if err := s.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM catalog_usage_daily WHERE day >= $1 AND day <= $2)`,
+			f.From, f.To).Scan(&hasDaily); err != nil {
+			return nil, err
+		}
+		if useMonthly || !hasDaily {
+			src, col, avail = "catalog_usage_item_monthly", "month", "coalesce(max(available_days), 0)::int"
+		}
 	}
 	args := []any{f.From, f.To}
 	where := []string{col + " >= $1 AND " + col + " <= $2"}
@@ -269,7 +309,8 @@ func (s *Service) aggregate(ctx context.Context, f Filter) (map[uuid.UUID]*dayAg
 	agg AS (
 		SELECT item_id, max(item_name) AS item_name, max(item_title) AS item_title, max(item_type) AS item_type,
 			max(mode) AS mode, sum(calls)::bigint AS calls, sum(ok)::bigint AS ok,
-			sum(admin_calls)::bigint AS admin_calls, sum(service_calls)::bigint AS service_calls,
+			sum(admin_calls)::bigint AS admin_calls,
+			sum(GREATEST(service_calls, CASE WHEN caller_kind <> 'personal' THEN calls ELSE 0 END))::bigint AS service_calls,
 			sum(users)::bigint AS users, sum(sessions)::bigint AS sessions,
 			` + avail + ` AS available_days,
 			max(` + col + `) FILTER (WHERE calls > 0) AS last_day
@@ -419,11 +460,34 @@ func (s *Service) Report(ctx context.Context, f Filter) ([]UsageRow, *string, Me
 	}
 	// R2, R8: the table shows every published item, including the one without a single
 	// call in the period — a zero row of the availability days is the same thing.
+	deletedHere, err := s.deletedInPeriod(ctx, f.From, f.To)
+	if err != nil {
+		return nil, nil, Meta{}, err
+	}
 	for id, it := range items {
 		if _, ok := period[id]; ok {
 			continue
 		}
-		if !it.Published || it.InDev || it.DeletedAt != nil {
+		if f.ItemID != uuid.Nil && id != f.ItemID {
+			continue
+		}
+		if len(f.Groups) > 0 {
+			continue // the group filter is applied by the rows of the groups
+		}
+		if f.CallerKind != "" && f.CallerKind != CallerPersonal {
+			continue
+		}
+		if f.Channel != "" {
+			continue
+		}
+		if f.Mode != "" && (it.Mode == nil || *it.Mode != f.Mode) {
+			continue
+		}
+		if it.DeletedAt != nil {
+			if !f.IncludeUnpublished && !deletedHere[id] {
+				continue
+			}
+		} else if (!it.Published || it.InDev) && !f.IncludeUnpublished {
 			continue
 		}
 		period[id] = &dayAgg{ItemID: id, Name: it.Name, Title: it.Title, Type: it.Type, Mode: it.Mode,
@@ -438,6 +502,7 @@ func (s *Service) Report(ctx context.Context, f Filter) ([]UsageRow, *string, Me
 		return nil, nil, Meta{}, err
 	}
 	now := s.clock()
+	overlaps := overlappingItems(items)
 	out := make([]UsageRow, 0, len(period))
 	for id, a := range period {
 		it := items[id]
@@ -491,6 +556,9 @@ func (s *Service) Report(ctx context.Context, f Filter) ([]UsageRow, *string, Me
 			}
 			in.ItemType, in.Published, in.InDev, in.Deleted = row.ItemType, row.Published, it.InDev, it.DeletedAt != nil
 			in.ExplicitGrant, in.Pinned, in.PublishedAt = it.ExplicitGrant, it.Pinned, it.PublishedAt
+			if it.Type == "mcp" {
+				in.Candidate = row.ToolCount >= s.Cfg.ToolsCandidate || overlaps[id]
+			}
 			if it.Status != nil {
 				in.Status = *it.Status
 			}
@@ -558,6 +626,35 @@ func humanUsers(users, adminCalls int64) int64 {
 	return users
 }
 
+// deletedInPeriod returns the tombstones that are shown in the report of the
+// period: deleted within it or having the history of the calls in it (R23).
+func (s *Service) deletedInPeriod(ctx context.Context, from, to time.Time) (map[uuid.UUID]bool, error) {
+	retention := s.Cfg.RetentionDays
+	if retention <= 0 {
+		retention = 400
+	}
+	rows, err := s.Pool.Query(ctx, `SELECT DISTINCT t.item_id FROM catalog_item_tombstones t
+		WHERE t.deleted_at::date >= current_date - $3::int
+		   OR t.deleted_at::date BETWEEN $1 AND $2
+		   OR EXISTS (SELECT 1 FROM catalog_usage_daily d WHERE d.item_id = t.item_id AND d.day >= $1 AND d.day <= $2)
+		UNION
+		SELECT DISTINCT t.item_id FROM catalog_item_tombstones t
+		JOIN catalog_usage_monthly m ON m.item_id = t.item_id AND m.month >= date_trunc('month', $1::date) AND m.month <= date_trunc('month', $2::date)`, from, to, retention)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[uuid.UUID]bool{}
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = true
+	}
+	return out, rows.Err()
+}
+
 func firstNonEmpty(vals ...string) string {
 	for _, v := range vals {
 		if strings.TrimSpace(v) != "" {
@@ -565,6 +662,30 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+// overlappingItems finds the MCP items that share names of tools with another
+// published item (R22, R20): a static reason of «кандидаты на разбор».
+func overlappingItems(items map[uuid.UUID]*itemInfo) map[uuid.UUID]bool {
+	index := map[string][]uuid.UUID{}
+	for id, it := range items {
+		if it.Type != "mcp" || it.DeletedAt != nil || !it.Published || it.InDev {
+			continue
+		}
+		for _, n := range toolNames(it.Allowed, it.Tools) {
+			index[n] = append(index[n], id)
+		}
+	}
+	out := map[uuid.UUID]bool{}
+	for _, ids := range index {
+		if len(ids) < 2 {
+			continue
+		}
+		for _, id := range ids {
+			out[id] = true
+		}
+	}
+	return out
 }
 
 func hintWeight(r UsageRow) int {
@@ -653,14 +774,15 @@ func (s *Service) PinList(ctx context.Context, overdue bool, limit int, cursor *
 	if limit <= 0 {
 		limit = 50
 	}
-	where := "p.released_at IS NULL"
+	now := s.clock()
+	where := "true"
 	if overdue {
-		where += " AND p.review_at <= now()"
+		where = "p.released_at IS NULL AND p.review_at <= $1"
 	}
 	rows, err := s.Pool.Query(ctx, `SELECT p.id, p.item_id, p.reason, p.pinned_by, p.pinned_at, p.review_at, p.released_at,
-			(p.released_at IS NULL AND p.review_at > now()), coalesce(c.title, c.name, c.name, '')
+			(p.released_at IS NULL AND p.review_at > $1), coalesce(NULLIF(c.title, ''), c.name, '')
 		FROM catalog_item_pins p LEFT JOIN catalog_items c ON c.id = p.item_id
-		WHERE `+where+` ORDER BY p.review_at, p.id LIMIT $1 OFFSET $2`, limit+1, offset(cursor))
+		WHERE `+where+` ORDER BY p.review_at, p.id LIMIT $2 OFFSET $3`, now, limit+1, offset(cursor))
 	if err != nil {
 		return nil, nil, err
 	}

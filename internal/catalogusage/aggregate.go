@@ -129,6 +129,7 @@ func (s *Service) computeDay(ctx context.Context, day time.Time) error {
 	if err != nil {
 		return err
 	}
+	now := s.clock()
 	return postgres.InTx(ctx, s.Pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `DELETE FROM catalog_usage_daily WHERE day = $1`, day); err != nil {
 			return err
@@ -139,15 +140,15 @@ func (s *Service) computeDay(ctx context.Context, day time.Time) error {
 			if _, err := tx.Exec(ctx, `INSERT INTO catalog_usage_daily (day, item_id, item_name, item_title, item_type, group_id, group_name,
 					group_builtin, caller_kind, caller, channel, mode, available, calls, ok, errors_by_code, users, sessions,
 					admin_calls, service_calls, latency_buckets, computed_at)
-				VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,now())
+				VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
 				ON CONFLICT DO NOTHING`, day, r.ItemID, r.ItemName, r.ItemTitle, r.ItemType, r.GroupID, r.GroupName, r.GroupBuiltin,
 				r.CallerKind, r.Caller, r.Channel, r.Mode, r.Available, r.Calls, r.OK, errorsRaw, r.Users, r.Sessions, r.Admin,
-				r.Service, latRaw); err != nil {
+				r.Service, latRaw, now); err != nil {
 				return err
 			}
 		}
-		_, err := tx.Exec(ctx, `INSERT INTO catalog_usage_state (day, computed_at, rows) VALUES ($1, now(), $2)
-			ON CONFLICT (day) DO UPDATE SET computed_at = now(), rows = $2`, day, len(rows))
+		_, err := tx.Exec(ctx, `INSERT INTO catalog_usage_state (day, computed_at, rows) VALUES ($1, $2, $3)
+			ON CONFLICT (day) DO UPDATE SET computed_at = $2, rows = $3`, day, now, len(rows))
 		return err
 	})
 }
@@ -156,7 +157,7 @@ func (s *Service) computeDay(ctx context.Context, day time.Time) error {
 // slice at the end of a month and the goal metric (R14, tech §«Агрегация»).
 func (s *Service) closeDay(ctx context.Context, day time.Time) error {
 	if err := postgres.InTx(ctx, s.Pool, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `UPDATE catalog_usage_state SET closed_at = now() WHERE day = $1`, day)
+		_, err := tx.Exec(ctx, `UPDATE catalog_usage_state SET closed_at = $2 WHERE day = $1`, day, s.clock())
 		return err
 	}); err != nil {
 		return err
@@ -208,15 +209,7 @@ func (s *Service) collect(ctx context.Context, day time.Time) ([]dailyRow, error
 }
 
 func (r dailyRow) key() string {
-	b := ""
-	if r.GroupBuiltin != nil {
-		b = *r.GroupBuiltin
-	}
-	m := ""
-	if r.Mode != nil {
-		m = *r.Mode
-	}
-	return r.ItemID.String() + "|" + r.GroupID.String() + "|" + r.CallerKind + "|" + r.Caller + "|" + r.Channel + "|" + b + "|" + m
+	return r.ItemID.String() + "|" + r.GroupID.String() + "|" + r.CallerKind + "|" + r.Caller + "|" + r.Channel
 }
 
 // callRows aggregates the audit of the day at the item level (tech §3 п. 3–4).
@@ -225,14 +218,22 @@ func (s *Service) callRows(ctx context.Context, from, to time.Time) ([]dailyRow,
 		SELECT coalesce(a.item_id, '` + ZeroUUID + `'::uuid) AS item_id, coalesce(a.server, '') AS server,
 			CASE WHEN a.client_id IS NOT NULL THEN 'client' WHEN a.agent_kind = 'service' THEN 'service' ELSE 'personal' END AS caller_kind,
 			CASE WHEN a.client_id IS NOT NULL THEN a.client_id::text WHEN a.agent_kind = 'service' THEN a.agent ELSE '' END AS caller,
-			CASE WHEN a.client_id IS NOT NULL OR a.agent_kind = 'service' THEN '' ELSE coalesce(a.channel, '') END AS channel,
-			a.user_id, a.session_id, coalesce(a.result_code, 'ok') AS code, a.duration_ms,
+			coalesce(a.channel, '') AS channel,
+			a.user_id, a.session_id, a.result_code AS code, a.duration_ms,
 			coalesce(u.is_admin, false) AS is_admin,
-			(i.published AND NOT i.in_development) AS available
+			CASE
+				WHEN a.item_id IS NULL THEN true
+				WHEN EXISTS (SELECT 1 FROM catalog_item_publications p WHERE p.item_id = a.item_id
+					AND $1::date >= p.published_at::date
+					AND (p.unpublished_at IS NULL OR $1::date < p.unpublished_at::date)) THEN true
+				WHEN NOT EXISTS (SELECT 1 FROM catalog_item_publications p WHERE p.item_id = a.item_id)
+					THEN coalesce(i.published AND NOT i.in_development, false)
+				ELSE false
+			END AS available
 		FROM audit a
 		LEFT JOIN users u ON u.id = a.user_id
 		LEFT JOIN catalog_items i ON i.id = a.item_id
-		WHERE a.at >= $1 AND a.at < $2
+		WHERE a.at >= $1 AND a.at < $2 AND a.result_code IS NOT NULL AND a.duration_ms IS NOT NULL
 	)`
 	base := map[string]*dailyRow{}
 	get := func(item uuid.UUID, server, callerKind, caller, channel string, available bool) *dailyRow {
@@ -388,9 +389,10 @@ func (s *Service) fillItems(ctx context.Context, rows map[string]*dailyRow) erro
 func (s *Service) groupRows(ctx context.Context, from, to time.Time) ([]dailyRow, error) {
 	const calls = `WITH calls AS (
 		SELECT a.item_id, a.user_id, a.session_id, coalesce(a.channel, '') AS channel,
-			coalesce(a.result_code, 'ok') AS code, a.duration_ms, coalesce(u.is_admin, false) AS is_admin
+			a.result_code AS code, a.duration_ms, coalesce(u.is_admin, false) AS is_admin
 		FROM audit a LEFT JOIN users u ON u.id = a.user_id
-		WHERE a.at >= $1 AND a.at < $2 AND a.item_id IS NOT NULL AND a.agent_kind = 'personal' AND a.client_id IS NULL),
+		WHERE a.at >= $1 AND a.at < $2 AND a.item_id IS NOT NULL AND a.agent_kind = 'personal' AND a.client_id IS NULL
+		  AND a.result_code IS NOT NULL AND a.duration_ms IS NOT NULL),
 	expanded AS (
 		SELECT c.item_id, c.user_id, c.session_id, c.channel, c.code, c.duration_ms, c.is_admin, g.id AS group_id, g.name, g.builtin
 		FROM calls c
@@ -462,29 +464,93 @@ func (s *Service) groupRows(ctx context.Context, from, to time.Time) ([]dailyRow
 }
 
 // skillRows builds the rows of skills from skill_usage_events (R24): calls —
-// activations, sessions — sessions the skill was collected into or activated.
+// activations, sessions — sessions the skill was collected into or activated;
+// the group rows are built like the rows of MCP items.
 func (s *Service) skillRows(ctx context.Context, day time.Time) ([]dailyRow, error) {
+	items, err := s.items(ctx)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := s.Pool.Query(ctx, `SELECT item_id, max(item_name), coalesce(channel, ''),
 			count(*) FILTER (WHERE kind = 'activated')::bigint,
 			count(*) FILTER (WHERE kind = 'activated')::bigint,
-			count(DISTINCT session_id)::bigint,
-			count(DISTINCT user_id)::bigint
+			count(DISTINCT session_id) FILTER (WHERE session_id IS NOT NULL)::bigint,
+			count(DISTINCT user_id) FILTER (WHERE user_id IS NOT NULL)::bigint
 		FROM skill_usage_events WHERE at >= $1 AND at < $2
 		GROUP BY item_id, channel`, day, day.AddDate(0, 0, 1))
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	out := []dailyRow{}
 	for rows.Next() {
 		var id uuid.UUID
 		var name, channel string
 		var calls, ok, sessions, users int64
 		if err := rows.Scan(&id, &name, &channel, &calls, &ok, &sessions, &users); err != nil {
+			rows.Close()
 			return nil, err
 		}
-		out = append(out, dailyRow{Day: day, ItemID: id, ItemName: name, ItemType: "skill", GroupID: Zero,
+		r := dailyRow{Day: day, ItemID: id, ItemName: name, ItemType: "skill", GroupID: Zero,
 			CallerKind: CallerPersonal, Channel: channel, Available: true, Calls: calls, OK: ok, Sessions: sessions, Users: users,
+			Errors: map[string]int64{}, Latency: map[string]int64{}}
+		if it := items[id]; it != nil {
+			r.ItemName, r.ItemTitle, r.ItemType, r.Mode = it.Name, it.Title, it.Type, it.Mode
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	groups, err := s.skillGroupRows(ctx, day, day.AddDate(0, 0, 1))
+	if err != nil {
+		return nil, err
+	}
+	for i := range groups {
+		if it := items[groups[i].ItemID]; it != nil {
+			groups[i].ItemTitle, groups[i].Mode = it.Title, it.Mode
+		}
+	}
+	return append(out, groups...), nil
+}
+
+// skillGroupRows expands the telemetry of skills by the groups of the user.
+func (s *Service) skillGroupRows(ctx context.Context, from, to time.Time) ([]dailyRow, error) {
+	rows, err := s.Pool.Query(ctx, `WITH ev AS (
+			SELECT e.item_id, e.item_name, coalesce(e.channel, '') AS channel, e.kind, e.session_id, e.user_id,
+				coalesce(u.is_admin, false) AS is_admin
+			FROM skill_usage_events e LEFT JOIN users u ON u.id = e.user_id
+			WHERE e.at >= $1 AND e.at < $2),
+		expanded AS (
+			SELECT e.*, g.id AS group_id, g.name, g.builtin
+			FROM ev e
+			JOIN access_grants ag ON ag.kind = 'catalog_item' AND ag.item_id = e.item_id
+			JOIN user_groups g ON g.id = ag.group_id
+			WHERE e.user_id IS NOT NULL AND (
+				g.builtin = 'all' OR (g.builtin = 'admins' AND e.is_admin)
+				OR EXISTS (SELECT 1 FROM user_group_members m WHERE m.group_id = g.id AND m.user_id = e.user_id)))
+		SELECT item_id, max(item_name), group_id, max(name), max(builtin), channel,
+			count(*) FILTER (WHERE kind = 'activated')::bigint,
+			count(DISTINCT session_id) FILTER (WHERE session_id IS NOT NULL)::bigint,
+			count(DISTINCT user_id) FILTER (WHERE user_id IS NOT NULL)::bigint
+		FROM expanded GROUP BY item_id, group_id, channel`, from, to)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []dailyRow{}
+	for rows.Next() {
+		var id, group uuid.UUID
+		var name, groupName, channel string
+		var builtin *string
+		var calls, sessions, users int64
+		if err := rows.Scan(&id, &name, &group, &groupName, &builtin, &channel, &calls, &sessions, &users); err != nil {
+			return nil, err
+		}
+		out = append(out, dailyRow{Day: from, ItemID: id, ItemName: name, ItemType: "skill", GroupID: group,
+			GroupName: groupName, GroupBuiltin: builtin, CallerKind: CallerPersonal, Channel: channel, Available: true,
+			Calls: calls, OK: calls, Sessions: sessions, Users: users,
 			Errors: map[string]int64{}, Latency: map[string]int64{}})
 	}
 	return out, rows.Err()
@@ -578,14 +644,28 @@ func (s *Service) ComputeGoal(ctx context.Context, day time.Time) error {
 	}
 	var dropped, droppedWithCalls int
 	if err := s.Pool.QueryRow(ctx, `
-		SELECT count(*)::int, count(*) FILTER (WHERE calls > 0)::int FROM (
-			SELECT p.item_id, coalesce((SELECT sum(x.calls) FROM catalog_usage_daily x
-				WHERE x.item_id = p.item_id AND x.group_id = '`+ZeroUUID+`'::uuid AND x.day BETWEEN $1 AND $2), 0) AS calls
+		WITH gone AS (
+			SELECT p.item_id
 			FROM catalog_item_publications p
 			LEFT JOIN catalog_items c ON c.id = p.item_id
 			LEFT JOIN catalog_item_tombstones t ON t.item_id = p.item_id
-			WHERE p.published_at::date <= $2 AND (t.item_id IS NOT NULL OR NOT c.published OR c.in_development OR c.status = 'error')
-			GROUP BY p.item_id) x`, from, day).Scan(&dropped, &droppedWithCalls); err != nil {
+			WHERE p.published_at::date <= $2
+			  AND (c.id IS NULL OR c.type = 'mcp' OR coalesce(t.type, '') = 'mcp')
+			  AND (c.id IS NULL OR EXISTS (SELECT 1 FROM access_grants ag JOIN user_groups g ON g.id = ag.group_id
+				WHERE ag.kind = 'catalog_item' AND ag.item_id = p.item_id AND g.builtin IS DISTINCT FROM 'admins'))
+			  AND (
+				(t.item_id IS NOT NULL AND t.deleted_at::date BETWEEN $1 AND $2)
+				OR (t.item_id IS NULL AND (NOT c.published OR c.in_development OR c.status = 'error')
+					AND (p.unpublished_at IS NULL OR p.unpublished_at::date BETWEEN $1 AND $2)))
+			UNION
+			SELECT t.item_id FROM catalog_item_tombstones t
+			WHERE t.type = 'mcp' AND t.deleted_at::date BETWEEN $1 AND $2
+			  AND NOT EXISTS (SELECT 1 FROM catalog_item_publications p WHERE p.item_id = t.item_id)
+		)
+		SELECT count(*)::int, count(*) FILTER (WHERE calls > 0)::int FROM (
+			SELECT g.item_id, coalesce((SELECT sum(x.calls) FROM catalog_usage_daily x
+				WHERE x.item_id = g.item_id AND x.group_id = '`+ZeroUUID+`'::uuid AND x.day BETWEEN $1 AND $2), 0) AS calls
+			FROM gone g GROUP BY g.item_id) x`, from, day).Scan(&dropped, &droppedWithCalls); err != nil {
 		return err
 	}
 	// the baseline is fixed once, at the end of the first full window (R14)
@@ -619,8 +699,9 @@ func (s *Service) fixBaseline(ctx context.Context, from, day time.Time, share fl
 		return nil, nil, err
 	}
 	var st struct {
-		Baseline   *float64 `json:"baseline"`
-		BaselineTo *string  `json:"baselineTo"`
+		Baseline           *float64 `json:"baseline"`
+		BaselineTo         *string  `json:"baselineTo"`
+		VerifiedManuallyAt *string  `json:"verifiedManuallyAt"`
 	}
 	_ = json.Unmarshal(raw, &st)
 	if st.Baseline != nil {
@@ -633,12 +714,14 @@ func (s *Service) fixBaseline(ctx context.Context, from, day time.Time, share fl
 		return st.Baseline, d, nil
 	}
 	var dataFrom *time.Time
-	_ = s.Pool.QueryRow(ctx, `SELECT min(day)::timestamp AT TIME ZONE 'UTC' FROM catalog_usage_state`).Scan(&dataFrom)
+	_ = s.Pool.QueryRow(ctx, `SELECT LEAST((SELECT min(day) FROM catalog_usage_state),
+		(SELECT min(day) FROM catalog_usage_daily))::timestamp AT TIME ZONE 'UTC'`).Scan(&dataFrom)
 	if dataFrom == nil || from.Before(Today(*dataFrom)) {
 		return nil, nil, nil // the first full window is not over yet
 	}
-	v, _ := json.Marshal(map[string]any{"baseline": share, "baselineTo": day.Format("2006-01-02"), "verifiedManuallyAt": nil})
-	if _, err := s.Pool.Exec(ctx, `UPDATE settings SET value = $1, updated_at = now() WHERE key = 'catalog_usage_goal'`, v); err != nil {
+	v, _ := json.Marshal(map[string]any{"baseline": share, "baselineTo": day.Format("2006-01-02"), "verifiedManuallyAt": st.VerifiedManuallyAt})
+	if _, err := s.Pool.Exec(ctx, `INSERT INTO settings (key, value) VALUES ('catalog_usage_goal', $1)
+		ON CONFLICT (key) DO UPDATE SET value = $1, updated_at = now()`, v); err != nil {
 		return nil, nil, err
 	}
 	metrics.CatalogUsageGoalShare.Set(share)
@@ -656,6 +739,13 @@ func round1(v float64) float64 {
 // aggregates first, then the intervals, tombstones and pins of items whose
 // history is gone.
 func (s *Service) Sweep(ctx context.Context) (map[string]int64, error) {
+	retention, months := s.Cfg.RetentionDays, s.Cfg.MonthlyMonths
+	if retention <= 0 {
+		retention = 400
+	}
+	if months <= 0 {
+		months = 36
+	}
 	out := map[string]int64{}
 	run := func(name, q string, args ...any) error {
 		tag, err := s.Pool.Exec(ctx, q, args...)
@@ -665,16 +755,16 @@ func (s *Service) Sweep(ctx context.Context) (map[string]int64, error) {
 		out[name] = tag.RowsAffected()
 		return nil
 	}
-	if err := run("catalog usage daily", `DELETE FROM catalog_usage_daily WHERE day < current_date - $1::int`, s.Cfg.RetentionDays); err != nil {
+	if err := run("catalog usage daily", `DELETE FROM catalog_usage_daily WHERE day < current_date - $1::int`, retention); err != nil {
 		return out, err
 	}
-	if err := run("catalog usage monthly", `DELETE FROM catalog_usage_monthly WHERE month < (current_date - make_interval(months => $1::int))`, s.Cfg.MonthlyMonths); err != nil {
+	if err := run("catalog usage monthly", `DELETE FROM catalog_usage_monthly WHERE month < (current_date - make_interval(months => $1::int))`, months); err != nil {
 		return out, err
 	}
-	if err := run("catalog usage goal", `DELETE FROM catalog_usage_goal_daily WHERE day < current_date - $1::int`, s.Cfg.RetentionDays); err != nil {
+	if err := run("catalog usage goal", `DELETE FROM catalog_usage_goal_daily WHERE day < current_date - $1::int`, retention); err != nil {
 		return out, err
 	}
-	if err := run("catalog usage state", `DELETE FROM catalog_usage_state WHERE day < current_date - $1::int`, s.Cfg.RetentionDays); err != nil {
+	if err := run("catalog usage state", `DELETE FROM catalog_usage_state WHERE day < current_date - $1::int`, retention); err != nil {
 		return out, err
 	}
 	if err := run("skill usage events", `DELETE FROM skill_usage_events WHERE at < now() - interval '90 days'`); err != nil {

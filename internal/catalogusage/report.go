@@ -64,7 +64,9 @@ func (s *Service) Item(ctx context.Context, id uuid.UUID, from, to time.Time) (I
 	if it.Status != nil {
 		in.Status = *it.Status
 	}
+	hasPeriod := false
 	if a := period[id]; a != nil {
+		hasPeriod = true
 		card.Calls, card.AdminCalls, card.ServiceCalls = a.Calls, a.Admin, a.Service
 		card.Users, card.Sessions, card.OK = a.Users, a.Sessions, a.OK
 		card.ErrorsByCode = a.Errors
@@ -84,9 +86,19 @@ func (s *Service) Item(ctx context.Context, id uuid.UUID, from, to time.Time) (I
 	if h := hint[id]; h != nil {
 		in.AvailableDays = h.AvailableDays
 	}
+	if card.ItemType == "mcp" && card.ToolCount >= s.Cfg.ToolsCandidate {
+		in.Candidate = true
+	}
+	overlap, err := s.overlap(ctx, it, items)
+	if err != nil {
+		return ItemCard{}, nil, nil, nil, nil, nil, Meta{}, err
+	}
+	if len(overlap) > 0 {
+		in.Candidate = true
+	}
 	state, hints := Evaluate(in)
 	card.States, card.Hints = []string{state}, hints
-	if card.ItemType == "skill" {
+	if card.ItemType == "skill" && hasPeriod {
 		n := card.Calls
 		card.SkillActivations = &n
 		sessions := card.Sessions
@@ -101,10 +113,6 @@ func (s *Service) Item(ctx context.Context, id uuid.UUID, from, to time.Time) (I
 		return ItemCard{}, nil, nil, nil, nil, nil, Meta{}, err
 	}
 	card.PublishedEstimated = len(pubs) > 0 && pubs[len(pubs)-1].Estimated
-	overlap, err := s.overlap(ctx, it, items)
-	if err != nil {
-		return ItemCard{}, nil, nil, nil, nil, nil, Meta{}, err
-	}
 	pins, _, err := s.PinList(ctx, false, 200, nil)
 	if err != nil {
 		return ItemCard{}, nil, nil, nil, nil, nil, Meta{}, err
@@ -275,7 +283,7 @@ func (s *Service) Summary(ctx context.Context, from, to time.Time, includeUnpubl
 		if r.Hints != nil && contains(r.Hints, HintUnused) {
 			tiles.UnusedCount++
 		}
-		if r.State == StatePinned && r.Calls == 0 {
+		if r.State == StatePinned && r.Calls-r.AdminCalls-r.ServiceCalls == 0 {
 			tiles.PinnedUnused++
 		}
 	}
@@ -391,12 +399,15 @@ func topErrors(rows []UsageRow) []TopError {
 // number by the days of the period from the publication intervals (R16).
 func (s *Service) toolTrend(ctx context.Context, from, to time.Time) (int, []TrendVal, error) {
 	rows, err := s.Pool.Query(ctx, `SELECT d.day::date,
-			coalesce(sum(coalesce(jsonb_array_length(c.allowed_tools), jsonb_array_length(c.tools), 0))::bigint, 0)
-		FROM generate_series($1::date, $2::date, interval '1 day') d(day)
-		LEFT JOIN catalog_item_publications p ON d.day::date >= p.published_at::date
-			AND (p.unpublished_at IS NULL OR d.day::date < p.unpublished_at::date)
-		LEFT JOIN catalog_items c ON c.id = p.item_id AND c.type = 'mcp' AND c.published AND NOT c.in_development
-		GROUP BY d.day ORDER BY d.day`, from, to)
+			coalesce((SELECT sum(CASE WHEN jsonb_typeof(c.allowed_tools) = 'array' THEN jsonb_array_length(c.allowed_tools)
+				WHEN jsonb_typeof(c.tools) = 'array' THEN jsonb_array_length(c.tools) ELSE 0 END)::bigint
+				FROM catalog_items c
+				WHERE c.type = 'mcp' AND c.published AND NOT c.in_development
+				  AND (EXISTS (SELECT 1 FROM catalog_item_publications p WHERE p.item_id = c.id
+						AND d.day::date >= p.published_at::date
+						AND (p.unpublished_at IS NULL OR d.day::date < p.unpublished_at::date))
+					OR NOT EXISTS (SELECT 1 FROM catalog_item_publications p WHERE p.item_id = c.id))), 0)
+		FROM generate_series($1::date, $2::date, interval '1 day') d(day) ORDER BY d.day`, from, to)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -444,29 +455,44 @@ func (s *Service) successTrend(ctx context.Context, from, to time.Time) ([]Trend
 }
 
 // resolvedCandidates counts the candidates and those of them that got an
-// action in the last 30 days (R16): admin_log and pins.
+// action in the last 30 days (R16): admin_log and pins. A candidate resolved
+// by unpublishing leaves the current list, but its action and the candidate
+// it was stay in the denominator of the period (R16, TIL-03).
 func (s *Service) resolvedCandidates(ctx context.Context, from, to time.Time) (int, int, error) {
 	list, _, err := s.Candidates(ctx, Filter{From: from, To: to}, "", 1000, nil)
 	if err != nil {
 		return 0, 0, err
 	}
-	if len(list) == 0 {
-		return 0, 0, nil
-	}
-	ids := make([]uuid.UUID, 0, len(list))
+	ids := map[uuid.UUID]bool{}
 	for _, c := range list {
-		ids = append(ids, c.ItemID)
+		ids[c.ItemID] = true
 	}
-	var n int
-	if err := s.Pool.QueryRow(ctx, `SELECT count(DISTINCT item)::int FROM (
+	rows, err := s.Pool.Query(ctx, `SELECT DISTINCT item FROM (
 			SELECT substring(target FROM 14)::uuid AS item FROM admin_log
 			WHERE at >= now() - interval '30 days' AND target LIKE 'catalog_item:%'
 			  AND action IN ('`+ActionUnpublish+`','`+ActionGrantRevoke+`','`+ActionPublish+`','catalog.update')
 			UNION SELECT item_id AS item FROM catalog_item_pins WHERE pinned_at >= now() - interval '30 days') x
-		WHERE item = ANY($1)`, ids).Scan(&n); err != nil {
+		WHERE EXISTS (SELECT 1 FROM catalog_items c WHERE c.id = x.item)
+		   OR EXISTS (SELECT 1 FROM catalog_item_tombstones t WHERE t.item_id = x.item)`)
+	if err != nil {
 		return 0, 0, err
 	}
-	return n, len(list), nil
+	defer rows.Close()
+	resolved := 0
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return 0, 0, err
+		}
+		if !ids[id] {
+			ids[id] = true
+		}
+		resolved++
+	}
+	if err := rows.Err(); err != nil {
+		return 0, 0, err
+	}
+	return resolved, len(ids), nil
 }
 
 // Candidates is GET /catalog/usage/candidates: static reasons plus the actual
@@ -523,7 +549,7 @@ func (s *Service) Candidates(ctx context.Context, f Filter, reason string, limit
 		if it.PublishedAt != nil && now.Sub(*it.PublishedAt) < time.Duration(s.Cfg.UnusedDays)*24*time.Hour {
 			c.Reasons = append(c.Reasons, "new_position")
 		}
-		if it.Type == "mcp" && a != nil && a.Calls-a.Admin-a.Service > 0 && a.Service > 0 && a.Calls-a.Admin == a.Service {
+		if it.Type == "mcp" && a != nil && a.Service > 0 && a.Calls-a.Admin-a.Service == 0 {
 			c.Reasons = append(c.Reasons, "service_only")
 		}
 		if c.Calls >= int64(s.Cfg.AuthMinCalls) && c.AuthShare >= s.Cfg.AuthShare {

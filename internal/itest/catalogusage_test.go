@@ -36,7 +36,13 @@ func usageItem(t *testing.T, name string, published bool) uuid.UUID {
 			t.Fatal(err)
 		}
 	}
-	t.Cleanup(func() { _, _ = pool.Exec(context.Background(), `DELETE FROM catalog_items WHERE id = $1`, id) })
+	t.Cleanup(func() {
+		ctx := context.Background()
+		_, _ = pool.Exec(ctx, `DELETE FROM catalog_usage_daily WHERE item_id = $1`, id)
+		_, _ = pool.Exec(ctx, `DELETE FROM catalog_usage_monthly WHERE item_id = $1`, id)
+		_, _ = pool.Exec(ctx, `DELETE FROM catalog_item_publications WHERE item_id = $1`, id)
+		_, _ = pool.Exec(ctx, `DELETE FROM catalog_items WHERE id = $1`, id)
+	})
 	return id
 }
 
@@ -58,6 +64,10 @@ func TestCatalogUsageAggregates(t *testing.T) {
 		t.Fatal(err)
 	}
 	day := catalogusage.Today(time.Now())
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM catalog_usage_state WHERE day = $1`, day)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM audit WHERE server = $1`, name)
+	})
 	if _, err := pool.Exec(ctx, `INSERT INTO audit (agent_kind, agent, user_id, channel, server, tool, result, result_code, duration_ms, item_id, session_id)
 		SELECT 'personal', 'Nabu', $1::uuid, 'web', $2, 'a', 'ok', 'ok', 100, $3::uuid, 's-' || g
 		FROM generate_series(1, 480) g`, user, name, id); err != nil {
@@ -241,6 +251,15 @@ func TestCatalogUsageReconcilePublished(t *testing.T) {
 // MCP items is 15.0 %; a second run of the same day replaces the row.
 func TestCatalogUsageGoal(t *testing.T) {
 	ctx := context.Background()
+	var savedGoal []byte
+	_ = pool.QueryRow(ctx, `SELECT value FROM settings WHERE key = 'catalog_usage_goal'`).Scan(&savedGoal)
+	t.Cleanup(func() {
+		if savedGoal != nil {
+			_, _ = pool.Exec(context.Background(), `UPDATE settings SET value = $1 WHERE key = 'catalog_usage_goal'`, savedGoal)
+		} else {
+			_, _ = pool.Exec(context.Background(), `DELETE FROM settings WHERE key = 'catalog_usage_goal'`)
+		}
+	})
 	tag := uuid.NewString()[:6]
 	day := catalogusage.Today(time.Now()).AddDate(0, 0, -1)
 	var ids []uuid.UUID

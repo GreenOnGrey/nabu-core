@@ -503,9 +503,7 @@ func (c *collector) attribute(a *ledger.Entry, ev agent.Event, server string) {
 	} else if start, ok := c.toolStart[ev.ID]; ok {
 		ms = int(time.Since(start).Milliseconds())
 	}
-	if ms > 0 {
-		a.DurationMS = &ms
-	}
+	a.DurationMS = &ms
 	a.ItemID = c.itemID(server)
 }
 
@@ -538,6 +536,10 @@ func (c *collector) subagentTool(ev agent.Event) {
 			c.args = map[string]string{}
 		}
 		c.args[key] = string(ev.Args)
+		if c.toolStart == nil {
+			c.toolStart = map[string]time.Time{}
+		}
+		c.toolStart[ev.ID] = time.Now()
 		return
 	}
 	server, tool := ledger.SplitTool(ev.Name)
@@ -555,6 +557,7 @@ func (c *collector) subagentTool(ev agent.Event) {
 	c.attribute(&a, ev, server)
 	c.e.Ledger.Audit(c.ctx, a, c.args[key], c.secrets)
 	delete(c.args, key)
+	delete(c.toolStart, ev.ID)
 }
 
 // taskDescription is the description of the task "<call>/<task>" in the

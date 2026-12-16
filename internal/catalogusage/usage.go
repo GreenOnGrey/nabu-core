@@ -463,7 +463,10 @@ type HintInput struct {
 	// ReadyHints / ReadyQuick gate the hints by the days of data (R6).
 	ReadyHints bool
 	ReadyQuick bool
-	Cfg        Config
+	// Candidate: the item is in «кандидаты на разбор» by a static reason;
+	// no hints are shown for the list (R20, CST-02).
+	Candidate bool
+	Cfg       Config
 }
 
 // Evaluate returns the state and the hints of an item by the priorities of
@@ -497,7 +500,7 @@ func Evaluate(in HintInput) (string, []string) {
 		}
 	}
 	unused := false
-	if in.ReadyHints && !skill && in.HumanCalls == 0 && in.AvailableDays >= in.Cfg.UnusedDays {
+	if in.ReadyHints && !skill && in.HumanCalls == 0 && in.AvailableDays >= in.Cfg.UnusedDays && !in.Candidate {
 		unused = true
 		hints = append([]string{HintUnused}, hints...)
 	}

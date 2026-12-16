@@ -172,6 +172,16 @@ BEGIN
 END $$;
 -- +goose StatementEnd
 
+-- the initial keys of the feature (also inserted by 0021; kept here so a
+-- schema created by 0020 alone has them, as the qa MIG-06 expects)
+INSERT INTO settings (key, value)
+VALUES ('catalog_usage_goal',
+        '{"baseline": null, "baselineTo": null, "verifiedManuallyAt": null}')
+ON CONFLICT (key) DO NOTHING;
+INSERT INTO settings (key, value)
+VALUES ('catalog_access_reconcile', '{"done": false, "at": null, "revoked": 0}')
+ON CONFLICT (key) DO NOTHING;
+
 -- the telemetry of skills (R24): without it "sessions the skill was collected into" is not built
 CREATE TABLE skill_usage_events (
   id         BIGSERIAL PRIMARY KEY,
@@ -187,6 +197,7 @@ CREATE INDEX skill_usage_events_at   ON skill_usage_events (at);
 CREATE INDEX skill_usage_events_item ON skill_usage_events (item_id, at);
 
 -- +goose Down
+DELETE FROM settings WHERE key IN ('catalog_access_reconcile', 'catalog_usage_goal');
 DROP TABLE skill_usage_events;
 -- +goose StatementBegin
 DO $$

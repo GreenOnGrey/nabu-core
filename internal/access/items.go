@@ -15,22 +15,41 @@ import (
 // longer accessible (FTR.NAB.CHAT-0005 R27, R28, R32).
 const PauseSourceAccess = "source_access"
 
-// PauseSourceTasks pauses the collection tasks of users who lost the access to
-// an item: the task has no source to read (FTR.NAB.CHAT-0005 R27, tech §«API»).
-// It reports how many tasks were paused now.
+// PauseSourceTasks pauses the tasks of users who lost the access to a source
+// (FTR.NAB.CHAT-0005 R27, R28, R32, tech §«API»): the task has no source to
+// read. It reports how many tasks were paused now.
 func PauseSourceTasks(ctx context.Context, q Querier, users []uuid.UUID, reason string) (int, error) {
+	collection, agent, err := PauseSourceTasksSplit(ctx, q, users, reason)
+	return collection + agent, err
+}
+
+// PauseSourceTasksSplit is PauseSourceTasks with the counts of the tasks of
+// collection and of agents (the result of unpublishing names both).
+func PauseSourceTasksSplit(ctx context.Context, q Querier, users []uuid.UUID, reason string) (collection, agent int, err error) {
 	if len(users) == 0 {
-		return 0, nil
+		return 0, 0, nil
 	}
 	if reason == "" {
 		reason = "no access to the source"
 	}
-	tag, err := q.Exec(ctx, `UPDATE scheduled_tasks SET status = 'paused', pause_kind = $2, pause_reason = $3, next_run_at = NULL
-		WHERE user_id = ANY($1) AND status = 'active' AND kind = 'memory_collect'`, users, PauseSourceAccess, reason)
+	rows, err := q.Query(ctx, `UPDATE scheduled_tasks SET status = 'paused', pause_kind = $2, pause_reason = $3, next_run_at = NULL
+		WHERE user_id = ANY($1) AND status = 'active' RETURNING kind`, users, PauseSourceAccess, reason)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	return int(tag.RowsAffected()), nil
+	defer rows.Close()
+	for rows.Next() {
+		var kind string
+		if err := rows.Scan(&kind); err != nil {
+			return 0, 0, err
+		}
+		if kind == "agent" {
+			agent++
+		} else {
+			collection++
+		}
+	}
+	return collection, agent, rows.Err()
 }
 
 // Revoke removes the connections of users to the items out of their access
@@ -46,6 +65,21 @@ func Revoke(ctx context.Context, q Querier, users []uuid.UUID, reason string) (c
 	}
 	paused, err = PauseSourceTasks(ctx, q, lost, reason)
 	return connections, paused, err
+}
+
+// RevokeAffected removes the connections of the users who lost the access and
+// pauses the tasks of all the users named as affected (they lose the item even
+// without a live connection). It returns the counts of the result of an action
+// of the usage tab (FTR.NAB.CHAT-0005 R27, R28): removed connections, paused
+// collection tasks and paused agent tasks.
+func RevokeAffected(ctx context.Context, q Querier, users []uuid.UUID, reason string) (connections, collection, agent int, err error) {
+	var lost []uuid.UUID
+	if connections, lost, err = reconcile(ctx, q, users); err != nil {
+		return 0, 0, 0, err
+	}
+	_ = lost
+	collection, agent, err = PauseSourceTasksSplit(ctx, q, users, reason)
+	return connections, collection, agent, err
 }
 
 // UsersOfGroup returns the members of a group; the built-in groups are
