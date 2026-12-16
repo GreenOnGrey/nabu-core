@@ -17,7 +17,7 @@
 ARG DEBIAN_IMAGE=debian:trixie-20261123-slim
 ARG DEBIAN_SNAPSHOT=20261216T000000Z
 
-FROM golang:1.27-alpine AS build
+FROM golang:1.27.5-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -32,6 +32,13 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${VERSION}"
 # the venv /opt/py without pip; tools and HTML assets from assets.lock with
 # sha256, downloaded in a stage of their own so curl stays out of the images.
 FROM ghcr.io/astral-sh/uv:0.9.5 AS uv
+
+# d2 is built from source with the pinned Go image: the published v0.11.0
+# binary is built with an older Go stdlib that Trivy flags.
+FROM golang:1.27.5-alpine AS d2-build
+ARG D2_VERSION=0.11.0
+RUN apk add --no-cache git \
+ && CGO_ENABLED=0 GOBIN=/out go install github.com/d2lang/d2@v${D2_VERSION}
 
 FROM debian:trixie-slim AS sandbox-assets
 RUN echo 'Acquire::Retries "5";' >/etc/apt/apt.conf.d/80retries \
@@ -97,6 +104,7 @@ RUN --mount=from=uv,source=/uv,target=/usr/local/bin/uv \
  && rm -rf /tmp/sandbox /tmp/requirements.txt \
  && test ! -e /opt/py/bin/pip
 COPY --from=sandbox-assets /out/ /
+COPY --from=d2-build /out/d2 /usr/local/bin/d2
 # Dataviz guides and the ECharts theme (FTR.NAB.SPC-0001, FTR.NAB.CMN-0008 R3).
 COPY sandbox/documents/dataviz /opt/nabu/assets/dataviz
 COPY sandbox/documents/dataviz.lock /opt/nabu/assets/dataviz.lock
@@ -132,7 +140,7 @@ RUN mkdir -p /etc/postgresql-common/createcluster.d \
  && ls /etc/postgresql | (! grep -q .) \
  && groupadd -g 1000 sandbox && useradd -u 1000 -g 1000 -d /work -M -s /bin/bash sandbox
 COPY --chmod=755 sandbox/code/pg-start /usr/local/bin/pg-start
-COPY --from=golang:1.27-trixie /usr/local/go /usr/local/go
+COPY --from=golang:1.27.5-trixie /usr/local/go /usr/local/go
 COPY --from=node:24-trixie-slim /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
 COPY --from=uv /uv /usr/local/bin/uv
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
