@@ -126,7 +126,7 @@ USER 1000:1000
 # for the service an agent runs and its processes (tech, decision 29); curl
 # reaches out only through the proxies of the sandbox. PostgreSQL is for the
 # integration tests of services (decision 31): no cluster at install time,
-# pg-start makes one in /work/.cache/pg as user 1000 and prints its URL;
+# pg-start makes one in /tmp/.cache/pg as user 1000 and prints its URL;
 # initdb needs a name for that user. No SSL: the snakeoil key of ssl-cert
 # goes, one key in every image is a leak. JIT is off; its LLVM stays installed:
 # removing it would leave dpkg broken for images built on this one.
@@ -158,11 +158,11 @@ RUN --mount=from=uv,source=/uv,target=/usr/local/bin/uv-build \
  && uv-build pip install --python /opt/py/bin/python --require-hashes --no-deps --no-cache -r /tmp/requirements.txt \
  && rm -rf /tmp/sandbox /tmp/requirements.txt \
  && test ! -e /opt/py/bin/pip
-ENV PATH=/opt/py/bin:/usr/local/go/bin:/work/go/bin:/usr/lib/postgresql/17/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-    GOPATH=/work/go GOCACHE=/work/.cache/go-build GOTOOLCHAIN=local \
-    UV_CACHE_DIR=/work/.cache/uv npm_config_cache=/work/.npm \
-    PGDATA=/work/.cache/pg PGHOST=127.0.0.1 PGPORT=5432 PGUSER=postgres \
-    XDG_CACHE_HOME=/work/.cache XDG_CONFIG_HOME=/work/.cache/config XDG_DATA_HOME=/work/.cache/share XDG_STATE_HOME=/work/.cache/state
+ENV PATH=/opt/py/bin:/usr/local/go/bin:/tmp/go/bin:/usr/lib/postgresql/17/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    GOPATH=/tmp/go GOMODCACHE=/tmp/go/pkg/mod GOCACHE=/tmp/.cache/go-build GOTOOLCHAIN=local \
+    UV_CACHE_DIR=/tmp/.cache/uv npm_config_cache=/tmp/.npm \
+    PGDATA=/tmp/.cache/pg PGHOST=127.0.0.1 PGPORT=5432 PGUSER=postgres \
+    XDG_CACHE_HOME=/tmp/.cache XDG_CONFIG_HOME=/tmp/.cache/config XDG_DATA_HOME=/tmp/.cache/share XDG_STATE_HOME=/tmp/.cache/state
 ARG VERSION=dev
 ENV NABU_BASE_VERSION=${VERSION}
 LABEL org.opencontainers.image.title="nabu-sandbox-code" \

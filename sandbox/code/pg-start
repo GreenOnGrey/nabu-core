@@ -6,12 +6,12 @@
 #
 #   NABU_TEST_DATABASE_URL=$(pg-start) go test -tags integration ./...
 #
-# The data lives in PGDATA (/work/.cache/pg: not a change of the run), the
+# The data lives in PGDATA (/tmp/.cache/pg: outside the working copy), the
 # server listens on 127.0.0.1 only and trusts every local connection: the
 # sandbox has one user. `pg_ctl stop` stops it.
 set -euo pipefail
 
-data=${PGDATA:-/work/.cache/pg}
+data=${PGDATA:-/tmp/.cache/pg}
 port=${PGPORT:-5432}
 url="postgres://postgres@127.0.0.1:${port}/postgres?sslmode=disable"
 

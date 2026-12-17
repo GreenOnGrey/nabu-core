@@ -26,6 +26,11 @@ import (
 // agent see the files of the space there.
 const SandboxRoot = "/work"
 
+// sandboxTmpBytes is the size of /tmp of a sandbox: the caches of Go, npm and
+// uv live there, outside the repository of the working copy (FTR.HMR.CMN-0007
+// tech decision 25, FTR.HMR.DEV-0004 R21).
+const sandboxTmpBytes int64 = 2 << 30
+
 // SandboxConfig configures sandbox pods (tech §7).
 type SandboxConfig struct {
 	Namespace   string
@@ -201,7 +206,7 @@ func (m *Sandboxes) manifest(uid uuid.UUID, p sandboxprofile.Profile) map[string
 		"name": "sandbox", "image": p.Image, "args": []string{"sandbox"}, "env": env, "workingDir": SandboxRoot,
 		"resources": map[string]any{
 			"requests": map[string]string{"cpu": "50m", "memory": "64Mi"},
-			"limits":   map[string]string{"cpu": m.Cfg.CPU, "memory": m.Cfg.Memory, "ephemeral-storage": formatBytes(work + (512 << 20))},
+			"limits":   map[string]string{"cpu": m.Cfg.CPU, "memory": m.Cfg.Memory, "ephemeral-storage": formatBytes(work + sandboxTmpBytes)},
 		},
 		"securityContext": sandboxprofile.ContainerSecurity(),
 		"volumeMounts":    []map[string]any{{"name": "work", "mountPath": "/work"}, {"name": "tmp", "mountPath": "/tmp"}},
@@ -215,7 +220,7 @@ func (m *Sandboxes) manifest(uid uuid.UUID, p sandboxprofile.Profile) map[string
 		"containers":                    []map[string]any{c},
 		"volumes": []map[string]any{
 			{"name": "work", "emptyDir": map[string]any{"sizeLimit": formatBytes(work)}},
-			{"name": "tmp", "emptyDir": map[string]any{"sizeLimit": "512Mi"}},
+			{"name": "tmp", "emptyDir": map[string]any{"sizeLimit": formatBytes(sandboxTmpBytes)}},
 		},
 	}
 	if !p.Legacy {
