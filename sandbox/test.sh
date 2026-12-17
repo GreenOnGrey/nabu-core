@@ -72,9 +72,11 @@ if [[ -n $code ]]; then
   done
   echo "PF-02: Go, Python and JavaScript work offline in /work"
   # exec on /tmp and /work as on the emptyDir of a pod: go test runs the binaries it builds
-  docker run --rm --read-only --user 1000:1000 --tmpfs /tmp:rw,exec,size=256m --tmpfs /work:rw,exec,size=1g,uid=1000 --network none "$code" bash -c '
-    cd /work && mkdir g && cd g && printf "module x\ngo 1.27\n" >go.mod && printf "package x\nfunc F() int { return 1 }\n" >x.go &&
-    printf "package x\nimport \"testing\"\nfunc TestF(t *testing.T) { if F() != 1 { t.Fatal() } }\n" >x_test.go && go test ./... &&
+  docker run --rm --read-only --user 1000:1000 --tmpfs /tmp:rw,exec,size=1g --tmpfs /work:rw,exec,size=1g,uid=1000 --network none "$code" bash -c '
+    cd /work && mkdir g && cd g && printf "module x\ngo 1.27\n" >go.mod && printf "package x\n\nfunc F() int { return 1 }\n" >x.go &&
+    printf "package x\n\nimport \"testing\"\n\nfunc TestF(t *testing.T) {\n\tif F() != 1 {\n\t\tt.Fatal()\n\t}\n}\n" >x_test.go && go test ./... &&
+    test "$GOPATH" = /tmp/go && test "$GOCACHE" = /tmp/.cache/go-build && test "$PGDATA" = /tmp/.cache/pg &&
+    test ! -e /work/go && test ! -e /work/.cache && test -z "$(cd /work && gofmt -l .)" &&
     cd /work && uv venv -q .venv && printf "def test_a():\n    assert 1\n" >t_a.py && pytest -q t_a.py && ruff check t_a.py &&
     printf "const a: number = 1; console.log(a)\n" >a.ts && tsc --strict a.ts && node a.js' || fail "PF-02"
   echo "PF-06: PostgreSQL in code on a read-only root, a second pg-start finds it running"
