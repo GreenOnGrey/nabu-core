@@ -254,6 +254,28 @@ func newCore(ctx context.Context, cfg *config.Config) (*core, error) {
 	}
 	c.plugins = &plugins.Service{Pool: pool, Signer: signer, Access: c.access, Events: pub, Ledger: c.ledger,
 		Services: c.services, Models: c.models, Enabled: cfg.PluginsEnabled, Timeout: cfg.PluginGatewayTimeout, MaxBody: cfg.PluginGatewayMaxBody, Installs: installs}
+	c.plugins.PostMessage = func(ctx context.Context, uid uuid.UUID, title, text string, card json.RawMessage) error {
+		conv, err := c.chat.Main(ctx, uid)
+		if err != nil {
+			return err
+		}
+		m, err := c.chat.AddAssistant(ctx, conv.ID, "plugin", nil, "", nil)
+		if err != nil {
+			return err
+		}
+		final, err := c.chat.Finish(ctx, m.ID, text, "done", nil, "", "")
+		if err != nil {
+			return err
+		}
+		if len(card) > 0 {
+			if err := c.chat.SetCard(ctx, m.ID, card); err == nil {
+				final.Card = card
+			}
+		}
+		c.events.Publish(ctx, events.Event{Type: events.MessageCreated, UserID: &uid, Data: final})
+		c.events.Publish(ctx, events.Event{Type: events.MessageDone, UserID: &uid, Data: final})
+		return nil
+	}
 	c.registry.Granted = c.access.Channels
 	c.models.Access = c.access.Effective
 	c.catalog.Access = c.access

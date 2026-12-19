@@ -39,7 +39,10 @@ type Service struct {
 	Services   *services.Service
 	// Models is the model gateway used by plugins (FTR.NAB.MEM-0004 tech §3.5).
 	Models ModelResolver
-	cache  toolCache
+	// PostMessage posts a message on behalf of a plugin to the user's main conversation
+	// (FTR.NAB.MEM-0004 digest delivery).
+	PostMessage func(ctx context.Context, uid uuid.UUID, title, text string, card json.RawMessage) error
+	cache       toolCache
 	// OnJobHook is called after a job run for tests/observability.
 	OnJobHook func(ctx context.Context, pluginID, kind string, ok bool)
 }
