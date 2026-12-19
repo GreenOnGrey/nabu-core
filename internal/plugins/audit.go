@@ -47,26 +47,6 @@ func (s *Service) auditEvent(ctx context.Context, pluginID string, uid *uuid.UUI
 	s.Ledger.Audit(context.WithoutCancel(ctx), e, "", nil)
 }
 
-func ledgerEntry(pluginID string, uid uuid.UUID, admin bool, tool string, args any, status int, errText string) ledger.Entry {
-	e := ledger.Entry{AgentKind: "plugin", Agent: pluginID, UserID: &uid, Channel: "plugin", Tool: tool, Result: "ok"}
-	if admin {
-		e.Channel = "admin"
-	}
-	if status >= http.StatusBadRequest || errText != "" {
-		e.Result = "error"
-		if errText != "" {
-			msg := errText
-			e.Error = &msg
-		}
-	}
-	if args != nil {
-		b, _ := json.Marshal(args)
-		m := string(b)
-		e.ArgsSummary = &m
-	}
-	return e
-}
-
 func (s *Service) auditJob(ctx context.Context, pluginID string, uid *uuid.UUID, kind string, jobID, runID uuid.UUID, ok bool, errText string) {
 	if s.Ledger == nil {
 		return

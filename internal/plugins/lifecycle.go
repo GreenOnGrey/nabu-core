@@ -100,10 +100,6 @@ func (s *Service) EmitUser(ctx context.Context, uid uuid.UUID, event string) {
 		return
 	}
 	ev := lifecycleEvent{EventID: uuid.NewString(), Type: event, UserID: uid, At: time.Now().UTC()}
-	if event == UserPurged {
-		// The account has already been deleted when this runs; plugins only
-		// receive the id and know that the retention period has passed.
-	}
 	raw, _ := json.Marshal(ev)
 	for i := range list {
 		p := &list[i]
