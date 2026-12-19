@@ -200,6 +200,8 @@ func newCore(ctx context.Context, cfg *config.Config) (*core, error) {
 	}
 	c.plugins = &plugins.Service{Pool: pool, Signer: signer, Access: c.access, Events: pub, Ledger: c.ledger,
 		Services: c.services, Models: c.models, Enabled: cfg.PluginsEnabled, Timeout: cfg.PluginGatewayTimeout, MaxBody: cfg.PluginGatewayMaxBody, Installs: installs}
+	c.services.PluginAgentRuns = c.plugins.ServiceAgentRuns
+	c.services.PluginAgentStats = c.plugins.ServiceAgentStats
 	c.plugins.PostMessage = func(ctx context.Context, uid uuid.UUID, title, text string, card json.RawMessage) error {
 		conv, err := c.chat.Main(ctx, uid)
 		if err != nil {

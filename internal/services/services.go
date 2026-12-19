@@ -139,6 +139,11 @@ type Service struct {
 	// ProxiesExist checks the proxies of an agent (FTR.HMR.CMN-0007 tech
 	// §3.3); nil — any.
 	ProxiesExist func(ctx context.Context, names []string, field string) error
+	// PluginAgentRuns returns runs of a service agent owned by a plugin
+	// (FTR.NAB.MEM-0004 R4); ok is false for an ordinary service agent.
+	PluginAgentRuns func(ctx context.Context, name string, limit int) ([]Run, bool)
+	// PluginAgentStats returns the weekly run counters of a plugin service agent.
+	PluginAgentStats func(ctx context.Context, name string) (runsWeek, failedWeek int, ok bool)
 }
 
 // Harness is an installed harness (tech §4: GET /harnesses).
@@ -271,6 +276,15 @@ func scanAgent(row pgx.Row) (*Agent, error) {
 	return &a, nil
 }
 
+func (s *Service) applyAgentStats(ctx context.Context, a *Agent) {
+	if s.PluginAgentStats == nil {
+		return
+	}
+	if rw, fw, ok := s.PluginAgentStats(ctx, a.Name); ok {
+		a.RunsWeek, a.FailedWeek = rw, fw
+	}
+}
+
 // List lists the service agents.
 func (s *Service) List(ctx context.Context) ([]Agent, error) {
 	rows, err := s.Pool.Query(ctx, agentSelect+` WHERE `+notBuiltin+` ORDER BY a.name`)
@@ -284,6 +298,7 @@ func (s *Service) List(ctx context.Context) ([]Agent, error) {
 		if err != nil {
 			return nil, err
 		}
+		s.applyAgentStats(ctx, a)
 		out = append(out, *a)
 	}
 	return out, rows.Err()
@@ -294,6 +309,9 @@ func (s *Service) Get(ctx context.Context, name string) (*Agent, error) {
 	a, err := scanAgent(s.Pool.QueryRow(ctx, agentSelect+` WHERE a.name = $1 AND `+notBuiltin, name))
 	if postgres.IsNoRows(err) {
 		return nil, apperr.NotFound("not_found", "service agent not found")
+	}
+	if err == nil {
+		s.applyAgentStats(ctx, a)
 	}
 	return a, err
 }
@@ -316,9 +334,9 @@ func (s *Service) Delete(ctx context.Context, name string) error {
 
 // ─── runs ───────────────────────────────────────────────────────────
 
-const runSelect = `SELECT r.id, r.agent, r.client_id, c.name, r.initiator_email, r.status, r.summary, r.error_class, r.error_text,
+const runSelect = `SELECT r.id, r.agent, r.client_id, COALESCE(c.name,''), r.initiator_email, r.status, r.summary, r.error_class, r.error_text,
 	r.usage, r.started_at, r.finished_at, r.proxies, r.files_count, r.files_bytes, r.changes_count, r.check_result, r.stop_reason
-	FROM runs r JOIN service_clients c ON c.id = r.client_id`
+	FROM runs r LEFT JOIN service_clients c ON c.id = r.client_id`
 
 func scanRun(row pgx.Row) (*Run, error) {
 	var r Run
@@ -606,7 +624,17 @@ func (s *Service) AdminRoutes(r chi.Router) {
 		if err != nil {
 			return err
 		}
-		l, err := s.Runs(r.Context(), chi.URLParam(r, "name"), page)
+		name := chi.URLParam(r, "name")
+		if s.PluginAgentRuns != nil {
+			if items, ok := s.PluginAgentRuns(r.Context(), name, page.Limit); ok {
+				if items == nil {
+					items = []Run{}
+				}
+				httpx.JSON(w, 200, httpx.List[Run]{Items: items})
+				return nil
+			}
+		}
+		l, err := s.Runs(r.Context(), name, page)
 		if err != nil {
 			return err
 		}
