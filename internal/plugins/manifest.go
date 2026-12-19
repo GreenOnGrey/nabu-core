@@ -27,6 +27,7 @@ type Manifest struct {
 	UI             UIManifest  `json:"ui"`
 	MCP            MCPManifest `json:"mcp"`
 	JobKinds       []JobKind   `json:"jobKinds"`
+	ServiceAgents  []string    `json:"serviceAgents,omitempty"`
 	Lifecycle      Lifecycle   `json:"lifecycle"`
 	Capabilities   []string    `json:"capabilities,omitempty"`
 }

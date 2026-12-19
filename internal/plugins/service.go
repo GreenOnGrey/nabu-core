@@ -21,6 +21,7 @@ import (
 	"github.com/GreenOnGrey/nabu-core/internal/platform/httpx"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/jwt"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/postgres"
+	"github.com/GreenOnGrey/nabu-core/internal/services"
 )
 
 // Service is the registry and gateway of plugins.
@@ -35,6 +36,7 @@ type Service struct {
 	MaxBody    int64
 	HTTPClient *http.Client
 	Ledger     *ledger.Ledger
+	Services   *services.Service
 	cache      toolCache
 	// OnJobHook is called after a job run for tests/observability.
 	OnJobHook func(ctx context.Context, pluginID, kind string, ok bool)
@@ -234,6 +236,11 @@ func (s *Service) SetEnabled(ctx context.Context, id string, enabled bool) (*Plu
 	if enabled && p.Status == "error" && len(p.Manifest.UI.Sections) == 0 {
 		return nil, apperr.Conflict("plugin_unavailable", "the plugin manifest is not loaded")
 	}
+	if enabled {
+		if err := s.checkToolConflicts(ctx, p); err != nil {
+			return nil, err
+		}
+	}
 	status := "disabled"
 	if enabled {
 		status = "running"
@@ -251,6 +258,46 @@ func (s *Service) SetEnabled(ctx context.Context, id string, enabled bool) (*Plu
 		s.Events.Publish(ctx, events.Event{Type: "plugins.changed", Data: map[string]any{"plugin": id, "enabled": enabled}})
 	}
 	return s.Get(ctx, id)
+}
+
+// checkToolConflicts refuses enabling a plugin whose MCP tool names collide
+// with the tools of another enabled plugin (FTR.NAB.PLG-0001 R5).
+func (s *Service) checkToolConflicts(ctx context.Context, p *Plugin) error {
+	if p.Manifest.MCP.URL == "" {
+		return nil
+	}
+	own, err := s.pluginTools(ctx, p, uuid.Nil, "internal")
+	if err != nil {
+		slog.WarnContext(ctx, "plugin tools check", "plugin", p.ID, "err", err)
+		return nil
+	}
+	if len(own) == 0 {
+		return nil
+	}
+	names := map[string]bool{}
+	for _, t := range own {
+		names[t.Name] = true
+	}
+	others, err := s.List(ctx)
+	if err != nil {
+		return err
+	}
+	for i := range others {
+		o := &others[i]
+		if o.ID == p.ID || !o.Enabled || o.Manifest.MCP.URL == "" {
+			continue
+		}
+		tools, err := s.pluginTools(ctx, o, uuid.Nil, "internal")
+		if err != nil {
+			continue
+		}
+		for _, t := range tools {
+			if names[t.Name] {
+				return apperr.Conflict("plugin_tool_conflict", "two plugins declare the same tool name").With("tool", t.Name).With("plugin", o.ID)
+			}
+		}
+	}
+	return nil
 }
 
 // Available returns the enabled plugins granted to the user.
