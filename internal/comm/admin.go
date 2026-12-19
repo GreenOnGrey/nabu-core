@@ -2,6 +2,7 @@ package comm
 
 import (
 	"cmp"
+	"context"
 	"net/http"
 	"time"
 
@@ -61,41 +62,8 @@ func (s *Service) AdminRoutes(r chi.Router) {
 		return nil
 	}))
 	r.Get("/comm/sources", httpx.Handler(func(w http.ResponseWriter, r *http.Request) error {
-		rows, err := s.Pool.Query(r.Context(), `SELECT id, name, COALESCE(title,''), COALESCE(mode,''), adapter, comm_source, published
-			FROM catalog_items WHERE type = 'mcp' ORDER BY name`)
+		items, err := s.AdminSources(r.Context())
 		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		type item struct {
-			ID         uuid.UUID `json:"id"`
-			Name       string    `json:"name"`
-			Title      string    `json:"title"`
-			Mode       string    `json:"mode"`
-			Adapter    *string   `json:"adapter"`
-			CommSource bool      `json:"commSource"`
-			Published  bool      `json:"published"`
-			Sources    []Source  `json:"commSources"`
-		}
-		items := []item{}
-		for rows.Next() {
-			var it item
-			if err := rows.Scan(&it.ID, &it.Name, &it.Title, &it.Mode, &it.Adapter, &it.CommSource, &it.Published); err != nil {
-				return err
-			}
-			it.Sources = []Source{}
-			if it.Adapter != nil {
-				srcs, _ := adapterSources(*it.Adapter)
-				for _, src := range srcs {
-					if src.Title == "" { // the mail adapter: the item names the mailbox
-						src.Title = cmp.Or(it.Title, it.Name)
-					}
-					it.Sources = append(it.Sources, src)
-				}
-			}
-			items = append(items, it)
-		}
-		if err := rows.Err(); err != nil {
 			return err
 		}
 		httpx.JSON(w, 200, map[string]any{"items": items, "adapters": Adapters()})
@@ -151,4 +119,45 @@ func (s *Service) AdminRoutes(r chi.Router) {
 		httpx.JSON(w, 200, map[string]any{"days": days})
 		return nil
 	}))
+}
+
+// AdminSourceItem is one personal MCP server as the administration of communications shows it.
+type AdminSourceItem struct {
+	ID         uuid.UUID `json:"id"`
+	Name       string    `json:"name"`
+	Title      string    `json:"title"`
+	Mode       string    `json:"mode"`
+	Adapter    *string   `json:"adapter"`
+	CommSource bool      `json:"commSource"`
+	Published  bool      `json:"published"`
+	Sources    []Source  `json:"commSources"`
+}
+
+// AdminSources lists the personal MCP servers and the sources their adapters give.
+func (s *Service) AdminSources(ctx context.Context) ([]AdminSourceItem, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT id, name, COALESCE(title,''), COALESCE(mode,''), adapter, comm_source, published
+		FROM catalog_items WHERE type = 'mcp' ORDER BY name`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []AdminSourceItem{}
+	for rows.Next() {
+		var it AdminSourceItem
+		if err := rows.Scan(&it.ID, &it.Name, &it.Title, &it.Mode, &it.Adapter, &it.CommSource, &it.Published); err != nil {
+			return nil, err
+		}
+		it.Sources = []Source{}
+		if it.Adapter != nil {
+			srcs, _ := adapterSources(*it.Adapter)
+			for _, src := range srcs {
+				if src.Title == "" {
+					src.Title = cmp.Or(it.Title, it.Name)
+				}
+				it.Sources = append(it.Sources, src)
+			}
+		}
+		items = append(items, it)
+	}
+	return items, rows.Err()
 }

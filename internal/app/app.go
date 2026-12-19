@@ -276,6 +276,16 @@ func newCore(ctx context.Context, cfg *config.Config) (*core, error) {
 		c.events.Publish(ctx, events.Event{Type: events.MessageDone, UserID: &uid, Data: final})
 		return nil
 	}
+	c.plugins.ListSources = func(ctx context.Context) (any, error) {
+		items, err := c.comm.AdminSources(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"items": items, "adapters": comm.Adapters()}, nil
+	}
+	c.plugins.SetSource = func(ctx context.Context, item uuid.UUID, adapter *string, commSource *bool) error {
+		return c.comm.SetSource(ctx, item, adapter, commSource)
+	}
 	c.registry.Granted = c.access.Channels
 	c.models.Access = c.access.Effective
 	c.catalog.Access = c.access
