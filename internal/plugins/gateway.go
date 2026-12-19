@@ -182,7 +182,9 @@ func errorStatus(err error) int {
 }
 
 // callJSON sends a signed request to a plugin and decodes the JSON answer.
-func (s *Service) callJSON(ctx context.Context, p *Plugin, method, path string, body any, out any) (int, error) {
+// timeout is the HTTP client limit of the call (the kind timeout of a job, or
+// the gateway timeout of a request).
+func (s *Service) callJSON(ctx context.Context, p *Plugin, method, path string, body any, out any, timeout time.Duration) (int, error) {
 	raw, _ := json.Marshal(body)
 	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(p.Endpoint, "/")+path, bytes.NewReader(raw))
 	if err != nil {
@@ -190,7 +192,11 @@ func (s *Service) callJSON(ctx context.Context, p *Plugin, method, path string, 
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+s.token(p.ID, uuid.Nil, "internal"))
-	resp, err := s.client().Do(req)
+	client := s.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: timeoutOf(timeout)}
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return 0, err
 	}
