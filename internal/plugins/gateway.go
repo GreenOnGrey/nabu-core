@@ -166,6 +166,7 @@ func (s *Service) InternalRoutes(r chi.Router) {
 		r.Use(s.InternalAuth)
 		s.jobRoutes(r)
 		s.eventRoutes(r)
+		s.modelRoutes(r)
 	})
 }
 
