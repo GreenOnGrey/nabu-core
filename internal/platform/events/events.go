@@ -37,13 +37,8 @@ const (
 	TaskCreated         = "task.created"
 	TaskUpdated         = "task.updated"
 	TaskRunFinished     = "task.run.finished"
-	MemoryChanged       = "memory.changed"
-	// FTR.NAB.CMN-0003 tech §3.5: the memory of communications.
-	CommChanged        = "comm.changed"
-	CommitmentsChanged = "commitments.changed"
-	CommCollect        = "comm.collect"
-	AgentUpdated       = "agent.updated"
-	ConnectionsChanged = "connections.changed"
+	AgentUpdated        = "agent.updated"
+	ConnectionsChanged  = "connections.changed"
 	// ConversationContext: the fill of the context window of a conversation
 	// changed (FTR.NAB.CHAT-0001 R3).
 	ConversationContext = "conversation.context"

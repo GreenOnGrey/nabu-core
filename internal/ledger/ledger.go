@@ -34,7 +34,7 @@ const ArgsMax = 500
 type Entry struct {
 	ID             int64      `json:"id"`
 	At             time.Time  `json:"at"`
-	AgentKind      string     `json:"agentKind"` // personal | service
+	AgentKind      string     `json:"agentKind"` // personal | service | plugin
 	Agent          string     `json:"agent"`
 	UserID         *uuid.UUID `json:"userId"`
 	UserEmail      *string    `json:"userEmail"`
