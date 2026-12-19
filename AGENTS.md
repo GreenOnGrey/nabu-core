@@ -52,10 +52,8 @@ internal/render/      the agent's Markdown → Telegram rich blocks, messenger H
 internal/groups/      group agents of Telegram and VK Teams chats (data owned by a technical user, created_via = 'group')
 internal/accounts/    archiving, restoring and the purge of accounts
 internal/confirm/     tools that change data wait for the user in mail topics
-internal/collect/     adapters of the sources of communications (Gmail): what changed, the read tools, links — never the text
-internal/comm/        the memory of communications (FTR.NAB.CMN-0003): notes, people, topics, commitments, the graph, the
-                      digest, masking of secrets; every query runs in postgres.AsUser — the row policies hide other users
-internal/auth, users, clients, services, importer, tasks, memory, chat, ledger, models, admin
+internal/plugins/     the plugin platform (FTR.NAB.PLG-0001): registry, gateway, MCP facade, jobs, lifecycle events
+internal/auth, users, clients, services, importer, tasks, chat, ledger, models, admin
 internal/platform/*   adapters: postgres, kafka, storage, jwt, mcp, k8s, agent (operator, Pi files), …
 internal/itest/       integration tests (build tag integration)
 deploy/versions.env   DEPLOY_WORKFLOW_REF, CHART_VERSION, PI_VERSION — changed only by PR
@@ -75,8 +73,6 @@ NABU_TEST_DATABASE_URL=postgres://… go test -tags integration ./internal/itest
                                                          # without Docker: github.com/fergusstrange/embedded-postgres
 PIRPC_PI_CMD=pi NABU_PI_CMD=pi go test ./pkg/pirpc/ ./internal/platform/agent/... ./internal/relay/ ./internal/workspace/   # real Pi
 PIRPC_PI_CMD=pi NABU_PI_CMD=pi go test -tags integration -run TestEngineWithPi ./internal/itest/   # the engine with real Pi
-go test -tags 'integration load' -run TestCommLoad ./internal/itest/       # FTR.NAB.CMN-0003 PERF-01, -02, -05
-NABU_PI_CMD=pi NABU_QUALITY_LLM_URL=… NABU_QUALITY_LLM_MODEL=… go test -tags 'integration quality' -run TestCollectQuality ./internal/itest/   # QLT-01…06, real model
 golangci-lint run ./... && golangci-lint run --build-tags integration ./internal/itest/
 ```
 
@@ -97,12 +93,8 @@ at the pinned version. Name any job you could not run in your report, with the r
 
 - **Migrations** are expand-only: new files with the next number; never change an applied migration
   except its comments. Every migration has a `Down`. Update the expected version in the itest.
-- **The tables of the memory of communications that have row policies** (`comm_notes`, `comm_note_messages`,
-  `comm_note_tags`, `comm_note_vectors`, `comm_people`, `comm_topics`, `commitments`, `comm_tombstones`,
-  `comm_skipped`, `comm_cursors`, `comm_batches`, `comm_note_days`, `comm_tag_days`, `comm_pair_days`, `comm_tag_removals`) **are read and written only inside `postgres.AsUser`**
-  (FTR.NAB.CMN-0003 R22): a plain query sees no rows. `comm_settings`, `comm_usage` and the usage by day (`comm_usage_days`, `comm_usage_source_days`, `comm_level_days`,
-  `comm_compact_state`) hold no content and have no policy. `postgres.AsMaintenance` is for background work only, never for a handler of HTTP or of an MCP tool;
-  its callers are listed in `TestMaintenanceCallers`. Integration tests of these tables use a role that is not a superuser (`appPool`).
+- The memory of communications and all other memory data live in `nabu-plugin-memory` with its own database
+  (FTR.NAB.MEM-0004); core keeps only the plugin platform, the visible `memory-collector` service agent and the model/ASR gateways.
 - **Do not run generic formatters over SQL, YAML or shell.** Go: `gofmt` only.
 - Every error returned to clients has a stable code (`apperr`); a new code needs a translation in
   `nabu-web/locales/*.json` (`errors.<code>`).

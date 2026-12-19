@@ -47,7 +47,7 @@ func ThinkingOffState(setting *string, connType string) (off bool, way string) {
 			return false, ""
 		default:
 			if !slices.Contains(thinkingOffWays, *setting) {
-				return false, "" // an unknown value never comes from the administration (comm.SettingsPatch)
+				return false, "" // an unknown value never comes from the administration (the memory settings)
 			}
 			if connType == TypeOpenAICompatible {
 				return true, *setting

@@ -152,22 +152,13 @@ type Config struct {
 	DefaultLanguage   string
 
 	UploadMaxBytes int64
-	WhisperURL     string
 	// ASRURL is the live lane of the recogniser (voice messages), ASRBatchURL the batch lane (meetings); the old
 	// WHISPER_URL remains an alias of ASRURL (FTR.NAB.MEM-0003 tech §7).
 	ASRURL      string
 	ASRBatchURL string
 	PiVersion   string
-	// FTR.NAB.MEM-0003: the limits of a recording of a meeting.
-	MeetingMaxBytes   int64
-	MeetingMaxMinutes int
-	MeetingASRTimeout time.Duration
 	// MeetingASRPoll is the pause between two questions about the job of a meeting (FTR.NAB.MEM-0003 tech §2).
-	MeetingASRPoll       time.Duration
-	MeetingConcurrency   int
-	MeetingRetries       int
-	MeetingTranscriptTTL time.Duration
-	MeetingSummaryChars  int
+	MeetingASRPoll time.Duration
 	// FTR.NAB.CHAT-0001: the longest voice recording (R20), the extra root
 	// of GigaChat's certificates (R13) and the schedule of the refresh of the
 	// models of connections (R10).
@@ -460,16 +451,11 @@ func Load() (*Config, error) {
 		RunFilesUploadTTL: p.dur("RUN_FILES_UPLOAD_TTL", "1h"), RunFilesKeep: p.dur("RUN_FILES_KEEP", "24h"),
 		RunChangesTimeout: p.dur("RUN_CHANGES_TIMEOUT", "2m"), EgressURL: strings.TrimRight(os.Getenv("EGRESS_URL"), "/"),
 		EgressListen: env("EGRESS_LISTEN", ":3128"), UploadMaxBytes: p.bytes("UPLOAD_MAX_BYTES", "50MB"),
-		WhisperURL:           strings.TrimRight(envAny([]string{"ASR_URL", "WHISPER_URL"}, ""), "/"),
 		ASRURL:               strings.TrimRight(envAny([]string{"ASR_URL", "WHISPER_URL"}, ""), "/"),
 		ASRBatchURL:          strings.TrimRight(envAny([]string{"ASR_BATCH_URL", "ASR_URL", "WHISPER_URL"}, ""), "/"),
 		PiVersion:            env("PI_VERSION", "dev"),
 		TranscribeMaxSeconds: p.int("TRANSCRIBE_MAX_SECONDS", 300), ChatQueueMax: p.int("CHAT_QUEUE_MAX", 10),
-		MeetingMaxBytes: p.bytes("MEETING_MAX_BYTES", "500MB"), MeetingMaxMinutes: p.int("MEETING_MAX_MINUTES", 120),
-		MeetingASRTimeout: p.dur("MEETING_ASR_TIMEOUT", "2h"), MeetingASRPoll: p.dur("MEETING_ASR_POLL", "5s"),
-		MeetingConcurrency: p.int("MEETING_CONCURRENCY", 1),
-		MeetingRetries:     p.int("MEETING_RETRIES", 3), MeetingTranscriptTTL: p.dur("MEETING_TRANSCRIPT_TTL", "24h"),
-		MeetingSummaryChars:  p.int("MEETING_SUMMARY_CHARS", 60000),
+		MeetingASRPoll:       p.dur("MEETING_ASR_POLL", "5s"),
 		StallDetectorEnabled: p.bool("STALL_DETECTOR_ENABLED", true), StallRepeatLimit: p.int("STALL_REPEAT_LIMIT", 5),
 		StallErrorLimit: p.int("STALL_ERROR_LIMIT", 5), StallWrapupTimeout: p.dur("STALL_WRAPUP_TIMEOUT", "2m"),
 		SubagentsEnabled: p.bool("SUBAGENTS_ENABLED", true), SubagentMaxParallel: p.int("SUBAGENT_MAX_PARALLEL", 4),
