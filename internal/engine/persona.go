@@ -128,8 +128,6 @@ func (p Persona) Update() string {
 		tones[p.Agent.Tone] + ".]"
 }
 
-func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
-
 // channelRules are the rules of the channel of a message (R9).
 func channelRules(ch string, now time.Time, tz string) string {
 	loc, err := time.LoadLocation(tz)

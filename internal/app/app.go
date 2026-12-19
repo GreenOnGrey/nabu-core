@@ -1157,16 +1157,6 @@ func podsConfig(cfg *config.Config) agentpods.Config {
 		TurnTimeout: max(cfg.TurnTimeout, cfg.TaskRunTimeout), WarmWindow: cfg.AgentWarmWindow, WarmShare: cfg.AgentWarmShare, WarmMax: cfg.AgentWarmMax}
 }
 
-// userLocation is the time zone of a user: "today" of their commitments.
-func (c *core) userLocation(ctx context.Context, uid uuid.UUID) *time.Location {
-	if u, err := c.users.Get(ctx, uid); err == nil && u != nil && u.Timezone != "" {
-		if loc, err := time.LoadLocation(u.Timezone); err == nil {
-			return loc
-		}
-	}
-	return time.UTC
-}
-
 // userEmail is the email of a user who may use the agent.
 func (c *core) userEmail(ctx context.Context, uid uuid.UUID) (string, bool) {
 	u, err := c.users.Get(ctx, uid)
