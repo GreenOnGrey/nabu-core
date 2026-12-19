@@ -4,10 +4,8 @@ package itest
 
 import (
 	"context"
+	"strings"
 	"testing"
-
-	"github.com/jackc/pgx/v5/stdlib"
-	"github.com/pressly/goose/v3"
 
 	"github.com/GreenOnGrey/nabu-core/migrations"
 )
@@ -24,16 +22,15 @@ func TestGoModuleArchives(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	db := stdlib.OpenDBFromPool(pool)
-	defer db.Close()
-	goose.SetBaseFS(migrations.FS)
-	if err := goose.SetDialect("postgres"); err != nil {
+	// The contract migration 0045 removed the old memory tables; the test applies
+	// the up part of the go module archives migration to the inserted proxies.
+	raw, err := migrations.FS.ReadFile("0019_go_module_archives.sql")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := goose.DownToContext(ctx, db, ".", 18); err != nil {
-		t.Fatal(err)
-	}
-	if err := goose.UpContext(ctx, db, "."); err != nil {
+	stmt := string(raw)
+	stmt = stmt[strings.Index(stmt, "-- +goose Up")+len("-- +goose Up") : strings.Index(stmt, "-- +goose Down")]
+	if _, err := pool.Exec(ctx, stmt); err != nil {
 		t.Fatal(err)
 	}
 	has := func(name string) bool {

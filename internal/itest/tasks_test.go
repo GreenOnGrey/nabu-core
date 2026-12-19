@@ -169,13 +169,13 @@ func TestTaskUpdateRefusals(t *testing.T) {
 		VALUES ($1,'Сбор','i','cron','0 * * * *','UTC','web','active','memory_collect') RETURNING id`, uid).Scan(&mem); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Update(ctx, uid, mem, tasks.UpdateInput{Title: &title}); errCode(err) != "memory_task_locked" {
+	// Historical memory tasks live in the memory plugin and are hidden from the core task API and tools.
+	if _, err := s.Update(ctx, uid, mem, tasks.UpdateInput{Title: &title}); errCode(err) != "not_found" {
 		t.Fatalf("memory task: %v", err)
 	}
-	if _, err := s.Get(ctx, uid, mem); err != nil {
-		t.Fatal("a memory task is still listed and read by the site")
+	if _, err := s.Get(ctx, uid, mem); errCode(err) != "not_found" {
+		t.Fatalf("a memory task is listed by the core task API: %v", err)
 	}
-	// the tools neither read nor change it (TSK-24, TSK-44)
 	g := mcp.Grant{UserID: uid}
 	if out, err := callTaskTool(t, s, "task_get", g, `{"id":"`+mem.String()+`"}`); err == nil || out != "" {
 		t.Fatalf("task_get memory: %q %v", out, err)

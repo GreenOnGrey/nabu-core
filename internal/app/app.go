@@ -4,6 +4,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -16,7 +17,6 @@ import (
 	"os"
 	"os/exec"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -39,8 +39,6 @@ import (
 	"github.com/GreenOnGrey/nabu-core/internal/channels/email"
 	"github.com/GreenOnGrey/nabu-core/internal/chat"
 	"github.com/GreenOnGrey/nabu-core/internal/clients"
-	"github.com/GreenOnGrey/nabu-core/internal/collect"
-	"github.com/GreenOnGrey/nabu-core/internal/comm"
 	"github.com/GreenOnGrey/nabu-core/internal/config"
 	"github.com/GreenOnGrey/nabu-core/internal/confirm"
 	"github.com/GreenOnGrey/nabu-core/internal/domain"
@@ -49,7 +47,6 @@ import (
 	"github.com/GreenOnGrey/nabu-core/internal/groups"
 	"github.com/GreenOnGrey/nabu-core/internal/importer"
 	"github.com/GreenOnGrey/nabu-core/internal/ledger"
-	"github.com/GreenOnGrey/nabu-core/internal/memory"
 	"github.com/GreenOnGrey/nabu-core/internal/models"
 	"github.com/GreenOnGrey/nabu-core/internal/models/gigachat"
 	"github.com/GreenOnGrey/nabu-core/internal/pkgsignals"
@@ -89,8 +86,6 @@ type core struct {
 	users     *users.Repo
 	models    *models.Service
 	catalog   *catalog.Service
-	memory    *memory.Service
-	comm      *comm.Service
 	tasks     *tasks.Service
 	space     *space.Service
 	snapshots *space.Snapshots
@@ -155,62 +150,12 @@ func newCore(ctx context.Context, cfg *config.Config) (*core, error) {
 			r, err := op.CheckMCP(ctx, req)
 			return &r, err
 		}}
-	c.memory = &memory.Service{Pool: pool, Events: pub}
-	c.comm = &comm.Service{Pool: pool, Events: pub,
-		CollectDefaults: comm.Limits{RunTimeout: cfg.MemoryRunTimeout, BatchThreads: cfg.MemoryBatchThreads}} // decision 52
-	c.comm.Embedder = func(ctx context.Context) *comm.Embedder {
-		// FTR.NAB.CMN-0003 R20: the model of embeddings is a model of a connection
-		st, err := c.comm.LoadSettings(ctx)
-		if err != nil || st.Embeddings == nil {
-			return nil
-		}
-		id, err := uuid.Parse(st.Embeddings.ConnectionID)
-		if err != nil {
-			return nil
-		}
-		spec, key, err := c.models.Resolve(ctx, models.Choice{ConnectionID: id, Model: st.Embeddings.Model})
-		if err != nil {
-			return nil
-		}
-		return &comm.Embedder{BaseURL: spec.BaseURL, Key: key, Model: spec.ModelID}
-	}
-	c.models.Embed = func(ctx context.Context, baseURL, key, model string) error {
-		_, err := (&comm.Embedder{BaseURL: baseURL, Key: key, Model: model}).Embed(ctx, []string{"ping"})
-		return err
-	}
-	c.comm.EnsureVectors(ctx)
-	c.catalog.SetUserEmail(c.userEmail)
-	c.catalog.MemoryRun = c.comm.ProxyGuard              // FTR.NAB.CMN-0003 tech §6.4
-	c.catalog.MemoryRead = c.comm.ProxyRead              // FTR.NAB.CMN-0003 decision 66: what the run has read
-	c.catalog.MemoryRateLimited = c.comm.MarkRateLimited // FTR.NAB.CMN-0003 decision 54
+	c.models.Embed = pingEmbeddings
 	c.tasks = &tasks.Service{Pool: pool, Events: pub, Bus: producer, Rules: tasks.Rules{MinInterval: cfg.TaskMinInterval, MaxActive: cfg.TaskMaxActive},
 		Catchup: cfg.TaskCatchupWindow, Tick: cfg.TaskTick, MaxFailures: cfg.TaskMaxFailures, DefaultTimezone: cfg.DefaultTimezone, Models: c.models}
-	// FTR.NAB.CMN-0003 R13, R21: the collection needs the consent and connected sources
-	c.tasks.MemoryGate = func(ctx context.Context, uid uuid.UUID, kind string, settings []byte) error {
-		if kind != tasks.KindCollect {
-			return nil
-		}
-		return c.comm.CheckCollect(ctx, uid, settings)
-	}
 	c.space = &space.Service{Pool: pool, S3: s3, Signer: signer, Events: pub, Quota: cfg.SpaceQuota, MaxFile: cfg.UploadMaxBytes,
 		Enabled: cfg.SandboxExecutor == "k8s", RelayURL: cfg.RelayInternalURL, HTTP: http.DefaultClient}
 	c.catalog.Space = c.space
-	// FTR.NAB.MEM-0003: the recordings of meetings use the personal space, the batch lane of the recogniser and
-	// the model of the memory (the model of the compaction, else the one of the collection).
-	c.comm.Space = c.space
-	c.comm.Bus = producer
-	c.comm.MeetingCfg = comm.MeetingConfig{MaxBytes: cfg.MeetingMaxBytes, MaxMinutes: cfg.MeetingMaxMinutes, ASRTimeout: cfg.MeetingASRTimeout,
-		ASRPoll: cfg.MeetingASRPoll, TranscriptTTL: cfg.MeetingTranscriptTTL, Retries: cfg.MeetingRetries, SummaryChars: cfg.MeetingSummaryChars}
-	if cfg.ASRBatchURL != "" {
-		c.comm.ASRBatch = asr.New(cfg.ASRBatchURL)
-	}
-	c.comm.Complete = func(ctx context.Context, ch comm.Choice, system, user string) (string, float64, error) {
-		st, err := c.comm.LoadSettings(ctx)
-		if err != nil {
-			return "", 0, err
-		}
-		return c.completeCompaction(ctx, ch, st.ThinkingOff, system, user)
-	}
 	c.profiles = &sandboxprofile.Service{Pool: pool, Cfg: sandboxprofile.Config{Profiles: cfg.SandboxProfiles, Defaults: cfg.SandboxDefaults,
 		LegacyImage: cfg.SandboxImage, CustomImages: cfg.SandboxCustomImages, Prefixes: cfg.SandboxImagePrefixes, ProfilesDir: "/opt/nabu/profiles"}}
 	c.pkgs = &pkgsignals.Service{Pool: pool, Profiles: c.profiles, Signer: signer}
@@ -277,16 +222,6 @@ func newCore(ctx context.Context, cfg *config.Config) (*core, error) {
 		c.events.Publish(ctx, events.Event{Type: events.MessageDone, UserID: &uid, Data: final})
 		return nil
 	}
-	c.plugins.ListSources = func(ctx context.Context) (any, error) {
-		items, err := c.comm.AdminSources(ctx)
-		if err != nil {
-			return nil, err
-		}
-		return map[string]any{"items": items, "adapters": comm.Adapters()}, nil
-	}
-	c.plugins.SetSource = func(ctx context.Context, item uuid.UUID, adapter *string, commSource *bool) error {
-		return c.comm.SetSource(ctx, item, adapter, commSource)
-	}
 	c.plugins.CallSource = func(ctx context.Context, uid, itemID uuid.UUID, tool string, args json.RawMessage) (string, error) {
 		return c.catalog.CallSource(ctx, uid, itemID, tool, args)
 	}
@@ -323,7 +258,6 @@ func newCore(ctx context.Context, cfg *config.Config) (*core, error) {
 	c.chatAPI.Skills = func(ctx context.Context, uid uuid.UUID) ([]chat.Skill, error) {
 		return ChatSkills(ctx, c.catalog, c.groups, c.space, uid)
 	}
-	c.comm.Ledger = c.ledger
 	c.accounts = &accounts.Service{Pool: pool, S3: s3, Events: pub, Ledger: c.ledger}
 	c.accounts.Lifecycle = func(ctx context.Context, uid uuid.UUID, event string) {
 		c.plugins.EmitUser(ctx, uid, event)
@@ -744,14 +678,8 @@ func RunAPI(ctx context.Context, cfg *config.Config, version string) error {
 				r.Use(auth.RequireActive)
 				chatAPI.Routes(r, true)
 				previews.Routes(r)
-				c.memory.Routes(r)
-				c.commAPI(cfg).Routes(r)
 				r.HandleFunc("/plugins/{id}/*", c.plugins.ProxyPublic)
 				c.tasks.Routes(r)
-				c.tasks.MemoryRoutes(r, func(ctx context.Context) error {
-					_, err := c.comm.Allowed(ctx)
-					return err
-				})
 				c.space.Routes(r)
 				c.space.TreeRoutes(r)
 				c.space.SkillRoutes(r)
@@ -778,15 +706,14 @@ func RunAPI(ctx context.Context, cfg *config.Config, version string) error {
 		// FTR.NAB.CHAT-0001 R22, FTR.NAB.MEM-0003 R8: the state of both lanes of the recognizer of speech
 		wc, _ := c.chatAPI.ASR.(*asr.Client)
 		var bc *asr.Client
-		if b, ok := c.comm.ASRBatch.(*asr.Client); ok {
-			bc = b
+		if cfg.ASRBatchURL != "" {
+			bc = asr.New(cfg.ASRBatchURL)
 		}
 		r.Get("/voice", asr.StatusHandlerLanes(cfg.ASRURL, cfg.ASRBatchURL, wc, bc))
 		c.catalog.AdminRoutes(r, cfg.SecretsKey)
 		c.services.AdminRoutes(r)
 		c.profiles.AdminRoutes(r)
 		c.proxies.AdminRoutes(r, c.proxyChecker)
-		c.tasks.AdminRoutes(r) // FTR.NAB.CMN-0003 R13: the intervals of the collection
 		c.pkgs.AdminRoutes(r)
 		c.clients.AdminRoutes(r)
 		c.ledger.AdminRoutes(r)
@@ -796,7 +723,6 @@ func RunAPI(ctx context.Context, cfg *config.Config, version string) error {
 		c.plugins.AdminRoutes(r)
 		r.HandleFunc("/plugins/{id}/*", c.plugins.ProxyAdmin)
 		c.groups.AdminRoutes(r, allowedModel)
-		c.comm.AdminRoutes(r)
 		c.space.AdminRoutes(r)
 		(&agentpods.Admin{Pool: c.pool, Local: cfg.AgentExecutor != "k8s", Audit: func(ctx context.Context, admin, owner uuid.UUID, title string) {
 			args, _ := json.Marshal(map[string]any{"owner": owner, "title": title})
@@ -834,7 +760,6 @@ func RunAPI(ctx context.Context, cfg *config.Config, version string) error {
 	})
 
 	builtin.RegisterProvider(c.plugins.MCPTools)
-	builtin.Register(c.memory.Tools()...)
 	builtin.Register(c.space.Tool())
 	builtin.Register(c.space.SkillTools()...)
 	if c.space.Enabled {
@@ -852,14 +777,6 @@ func RunAPI(ctx context.Context, cfg *config.Config, version string) error {
 	}))
 	builtin.Register(c.snapshots.WaitTool()) // FTR.NAB.CHAT-0001 R33: a file the user has just uploaded
 	builtin.Register(c.tasks.Tools()...)
-	builtin.Register(c.comm.Tools(func(id uuid.UUID) string {
-		return strings.TrimRight(cfg.PublicWebURL, "/") + "/memory?tab=comm&note=" + id.String()
-	}, c.userToday)...)
-	builtin.Register(c.comm.CollectTools(func(ctx context.Context, uid uuid.UUID) comm.UserInfo {
-		info := comm.UserInfo{Timezone: c.userLocation(ctx, uid).String()}
-		info.Email, _ = c.userEmail(ctx, uid)
-		return info
-	})...)
 	builtin.Allowed = c.users.Allowed
 	builtin.ChannelOf = c.chat.LastUserChannel
 	c.catalog.ChannelOf = c.chat.LastUserChannel // FTR.NAB.CHAT-0002 R6
@@ -923,7 +840,7 @@ func RunWorker(ctx context.Context, cfg *config.Config) error {
 			Subagents:     subagentLimits(cfg),
 			StallDetector: cfg.StallDetectorEnabled, StallRepeatLimit: cfg.StallRepeatLimit, StallErrorLimit: cfg.StallErrorLimit,
 			StallWrapupTimeout: cfg.StallWrapupTimeout},
-		Pool: c.pool, Op: c.operator, Users: c.users, Chat: c.chat, Models: c.models, Catalog: c.catalog, Memory: c.memory, Tasks: c.tasks, Comm: c.comm,
+		Pool: c.pool, Op: c.operator, Users: c.users, Chat: c.chat, Models: c.models, Catalog: c.catalog, Tasks: c.tasks,
 		Space: c.space, Sandboxes: sandboxes, Files: c.snapshots, Services: c.services, Ledger: c.ledger, Signer: c.signer, S3: c.s3, Events: c.events,
 		Bus: c.producer, Adapters: adapters, Registry: c.registry, Keys: c.keys, Groups: c.groups, Mail: c.mail,
 		Connected: func(ctx context.Context, id string) bool {
@@ -934,15 +851,6 @@ func RunWorker(ctx context.Context, cfg *config.Config) error {
 	c.accounts.Sandboxes = sandboxStopper{sandboxes}
 	c.accounts.CloseSessions = eng.CloseSessions
 	// FTR.NAB.CMN-0004: conversations and tasks run in the pod of their owner.
-	eng.Collector = eng
-	collect.SetGmailOverlap(cfg.MemoryGmailOverlap)
-	collect.SetVKSettings(cfg.MemoryVKOverlap, cfg.MemoryVKChatLimit)
-	eng.CollectCfg = engine.CollectConfig{BatchThreads: cfg.MemoryBatchThreads, RunTimeout: cfg.MemoryRunTimeout, BackfillDays: cfg.MemoryBackfillDays,
-		BackfillSlots: max(1, int(float64(cfg.MemoryCollectConcurrency)*cfg.MemoryBackfillPoolShare)),
-		BotAddresses:  c.botAddresses}
-	if cfg.MemoryAgentAddr != "" {
-		eng.MemoryOp = &agent.Client{BaseURL: cfg.MemoryAgentAddr, Token: cfg.AgentServiceToken}
-	}
 	pods := &agentpods.Manager{Cfg: podsConfig(cfg), Pool: c.pool, Signer: c.signer, Bus: c.producer, Events: c.events, Shared: c.operator,
 		Expire: eng.QueueExpired, Notify: eng.QueueNotify, Waiting: eng.QueueTyping}
 	if !pods.Cfg.Local {
@@ -976,49 +884,6 @@ func RunWorker(ctx context.Context, cfg *config.Config) error {
 	})
 	g.Go(func() error {
 		return kafka.ConsumeParallel(gctx, cfg.KafkaBrokers, "nabu-worker", kafka.TopicRuns, 2, eng.HandleRun)
-	})
-	g.Go(func() error {
-		return kafka.ConsumeParallel(gctx, cfg.KafkaBrokers, "nabu-worker", kafka.TopicMemoryCollect, cfg.MemoryCollectConcurrency, eng.HandleCollectBatch)
-	})
-	// FTR.NAB.MEM-0003: the recordings of meetings — the queue is the source of truth, Kafka only wakes a worker
-	g.Go(func() error {
-		return kafka.ConsumeParallel(gctx, cfg.KafkaBrokers, "nabu-meeting", kafka.TopicMemoryMeeting, max(1, cfg.MeetingConcurrency),
-			func(ctx context.Context, _, _ []byte) error {
-				if !c.comm.MeetingsAvailable() {
-					return nil
-				}
-				j, err := c.comm.ClaimMeeting(ctx)
-				if err != nil || j == nil {
-					return err
-				}
-				return c.comm.RunMeeting(ctx, j)
-			})
-	})
-	g.Go(func() error { // the queue that no message reached, the stuck recordings and the expired transcripts
-		t := time.NewTicker(time.Minute)
-		defer t.Stop()
-		for {
-			select {
-			case <-gctx.Done():
-				return nil
-			case <-t.C:
-				if err := c.comm.SweepMeetings(gctx); err != nil {
-					slog.WarnContext(gctx, "meetings: housekeeping", "err", err)
-				}
-			}
-		}
-	})
-	g.Go(func() error { // FTR.NAB.CMN-0003 R17: resume the collections whose pause is over
-		t := time.NewTicker(cfg.MemoryHousekeepingEvery)
-		defer t.Stop()
-		for {
-			select {
-			case <-gctx.Done():
-				return nil
-			case <-t.C:
-				eng.MemoryHousekeeping(gctx)
-			}
-		}
 	})
 	g.Go(func() error { // FTR.NAB.CHAT-0004 R13: the answers that no turn writes any more
 		t := time.NewTicker(time.Minute)
@@ -1055,40 +920,6 @@ func RunWorker(ctx context.Context, cfg *config.Config) error {
 				if err := events.Cleanup(gctx, c.pool); err != nil {
 					slog.WarnContext(gctx, "clean the journal of events", "err", err)
 				}
-			}
-		}
-	})
-	if cfg.MemoryCompactEnabled { // FTR.NAB.MEM-0001: the nightly compaction of the records
-		g.Go(func() error {
-			t := time.NewTicker(cfg.MemoryCompactEvery)
-			defer t.Stop()
-			for {
-				select {
-				case <-gctx.Done():
-					return nil
-				case <-t.C:
-					c.compactMemory(gctx, cfg)
-				}
-			}
-		})
-	}
-	g.Go(func() error { // the vectors of new and changed notes, and the recount after a change of the model
-		for {
-			n, err := c.comm.EmbedPending(gctx, cfg.MemoryEmbedBatch)
-			if err != nil && gctx.Err() == nil {
-				slog.Warn("embed notes", "err", err)
-			}
-			if pending, err := c.comm.PendingVectors(gctx); err == nil {
-				metrics.MemoryEmbedPending.Set(float64(pending))
-			}
-			wait := 15 * time.Second
-			if n > 0 && err == nil {
-				wait = 200 * time.Millisecond // more may be waiting
-			}
-			select {
-			case <-gctx.Done():
-				return nil
-			case <-time.After(wait):
 			}
 		}
 	})
@@ -1310,13 +1141,6 @@ func RunCleaner(ctx context.Context, cfg *config.Config) error {
 		}
 		slog.Info("cleaned", "what", name, "rows", tag.RowsAffected())
 	}
-	// FTR.NAB.CMN-0003 R23: the retention of the notes of communications
-	if purged, err := (&comm.Service{Pool: pool}).Purge(ctx); err != nil {
-		return fmt.Errorf("communications: %w", err)
-	} else {
-		slog.Info("cleaned", "what", "communications", "notes", purged.Notes, "people", purged.People, "topics", purged.Topics,
-			"chatCommitments", purged.ChatCommitments)
-	}
 	// the mail log is kept as long as the audit (arch §8)
 	if _, err := pool.Exec(ctx, `DELETE FROM email_log WHERE at < now() - make_interval(secs => $1)`, cfg.AuditRetention.Seconds()); err != nil {
 		return fmt.Errorf("mail log: %w", err)
@@ -1333,92 +1157,6 @@ func podsConfig(cfg *config.Config) agentpods.Config {
 		TurnTimeout: max(cfg.TurnTimeout, cfg.TaskRunTimeout), WarmWindow: cfg.AgentWarmWindow, WarmShare: cfg.AgentWarmShare, WarmMax: cfg.AgentWarmMax}
 }
 
-// userLocation is the time zone of a user: "today" of their commitments.
-func (c *core) userLocation(ctx context.Context, uid uuid.UUID) *time.Location {
-	if u, err := c.users.Get(ctx, uid); err == nil && u != nil && u.Timezone != "" {
-		if loc, err := time.LoadLocation(u.Timezone); err == nil {
-			return loc
-		}
-	}
-	return time.UTC
-}
-
-func (c *core) userToday(ctx context.Context, uid uuid.UUID) time.Time {
-	return time.Now().In(c.userLocation(ctx, uid))
-}
-
-// commAPI is the API of the memory of communications (FTR.NAB.CMN-0003 tech §3).
-func (c *core) commAPI(cfg *config.Config) *comm.API {
-	return &comm.API{Store: c.comm, Sources: c.commSources, Timezone: c.userLocation, Graph: comm.GraphLimits{MaxNodes: cfg.MemoryGraphMaxNodes, NodeEdges: cfg.MemoryGraphNodeEdges, MaxEdges: cfg.MemoryGraphMaxEdges}, Semantic: c.comm.Semantic,
-		CallSource: func(ctx context.Context, uid, item uuid.UUID, tool string, args json.RawMessage) (string, error) {
-			text, err := c.catalog.CallSource(ctx, uid, item, tool, args)
-			if errors.Is(err, catalog.ErrSourceAccess) {
-				return "", collect.ErrAccess
-			}
-			return text, err
-		},
-		Collect: func(ctx context.Context, uid uuid.UUID) (comm.CollectState, error) {
-			st := comm.CollectState{Status: "off"}
-			mt, err := c.tasks.MemoryTaskOf(ctx, uid, tasks.KindCollect)
-			if err != nil {
-				return st, err
-			}
-			st.Status, st.PauseKind, st.NextRunAt = mt.Status, mt.PauseKind, mt.NextRunAt
-			if st.Backfill, err = c.comm.Backfill(ctx, uid); err != nil {
-				return st, err
-			}
-			st.BudgetUsedPct, err = c.comm.BudgetUsedPct(ctx, uid)
-			return st, err
-		},
-		OnDeleteAll: func(ctx context.Context, uid uuid.UUID) {
-			if err := c.tasks.DisableMemoryTasks(ctx, uid); err != nil {
-				slog.ErrorContext(ctx, "switch the memory tasks off", "user", uid, "err", err)
-			}
-		},
-		Subordinates: func(ctx context.Context, uid uuid.UUID) (bool, int, error) {
-			mt, err := c.tasks.MemoryTaskOf(ctx, uid, tasks.KindCollect)
-			if err != nil {
-				return false, 0, err
-			}
-			var set tasks.CollectSettings
-			_ = json.Unmarshal(mt.Settings, &set)
-			return set.Subordinates.Enabled, len(set.Subordinates.People), nil
-		},
-		Meetings: func(ctx context.Context, uid uuid.UUID) (bool, int, int, error) {
-			if !c.comm.MeetingsAvailable() {
-				return false, 0, 0, nil
-			}
-			var active, queued int
-			if err := c.pool.QueryRow(ctx, `SELECT count(*) FILTER (WHERE status IN ('transcribing','summarizing')),
-					count(*) FILTER (WHERE status = 'queued') FROM comm_meetings WHERE user_id = $1`, uid).Scan(&active, &queued); err != nil {
-				return false, 0, 0, err
-			}
-			return true, active, queued, nil
-		}}
-}
-
-// commSources marks the sources the collection of the user reads.
-func (c *core) commSources(ctx context.Context, uid uuid.UUID) ([]comm.SourceState, error) {
-	src, err := c.comm.Sources(ctx, uid)
-	if err != nil {
-		return nil, err
-	}
-	mt, err := c.tasks.MemoryTaskOf(ctx, uid, tasks.KindCollect)
-	if err != nil {
-		return nil, err
-	}
-	var set tasks.CollectSettings
-	_ = json.Unmarshal(mt.Settings, &set)
-	for i := range src {
-		for _, on := range set.Sources {
-			if mt.Enabled && on.ItemID == src[i].ItemID && on.Source == src[i].Source {
-				src[i].Enabled = true
-			}
-		}
-	}
-	return src, nil
-}
-
 // userEmail is the email of a user who may use the agent.
 func (c *core) userEmail(ctx context.Context, uid uuid.UUID) (string, bool) {
 	u, err := c.users.Get(ctx, uid)
@@ -1426,27 +1164,6 @@ func (c *core) userEmail(ctx context.Context, uid uuid.UUID) (string, bool) {
 		return "", false
 	}
 	return u.Email, true
-}
-
-// botAddresses are the mailbox of the Nabu bot and its aliases: the letters
-// to and from the bot are not collected (FTR.NAB.CMN-0003 R4).
-func (c *core) botAddresses(ctx context.Context) []string {
-	var raw []byte
-	if err := c.pool.QueryRow(ctx, `SELECT settings FROM channels WHERE kind = 'email'`).Scan(&raw); err != nil {
-		return nil
-	}
-	var set struct {
-		Mailbox string   `json:"mailbox"`
-		Aliases []string `json:"aliases"`
-	}
-	_ = json.Unmarshal(raw, &set)
-	out := []string{}
-	for _, a := range append([]string{set.Mailbox}, set.Aliases...) {
-		if a != "" {
-			out = append(out, a)
-		}
-	}
-	return out
 }
 
 // ChatSkills are the skills a user may call (FTR.NAB.CHAT-0001 R4); for the
@@ -1517,80 +1234,34 @@ func every(ctx context.Context, d time.Duration, fn func()) {
 	}
 }
 
-// compactMemory runs the compaction of the users who are in their night (FTR.NAB.MEM-0001 R2–R15, tech §6): at most
-// MEMORY_COMPACT_CONCURRENCY users at a time, each with its own batch beside the collection.
-func (c *core) compactMemory(ctx context.Context, cfg *config.Config) {
-	users, err := c.comm.CompactCandidates(ctx)
+// pingEmbeddings checks that a model connection answers embeddings (used by
+// the connection check for models of embeddings).
+func pingEmbeddings(ctx context.Context, baseURL, key, model string) error {
+	body, _ := json.Marshal(map[string]any{"model": model, "input": []string{"ping"}})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/embeddings", bytes.NewReader(body))
 	if err != nil {
-		slog.Warn("compaction: candidates", "err", err)
-		return
+		return err
 	}
-	if len(users) == 0 {
-		return
+	req.Header.Set("Content-Type", "application/json")
+	if key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
 	}
-	st, err := c.comm.LoadSettings(ctx)
+	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
 	if err != nil {
-		slog.Warn("compaction: settings", "err", err)
-		return
+		return err
 	}
-	choice := st.CompactChoice()
-	ccfg := comm.CompactConfig{Groups: cfg.MemoryCompactGroups, Timeout: cfg.MemoryCompactTimeout, MaxKey: cfg.MemoryCompactMaxKey, MaxMessages: 300}
-	// the same setting of the thinking governs the collection and the compaction (FTR.NAB.MEM-0001 tech, decision 23)
-	complete := func(ctx context.Context, ch comm.Choice, system, user string) (string, float64, error) {
-		return c.completeCompaction(ctx, ch, st.ThinkingOff, system, user)
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("embeddings: HTTP %d", resp.StatusCode)
 	}
-	sem := make(chan struct{}, max(1, cfg.MemoryCompactConcurrency))
-	var wg sync.WaitGroup
-	for _, uid := range users {
-		sem <- struct{}{}
-		wg.Add(1)
-		go func(uid uuid.UUID) {
-			defer func() { <-sem; wg.Done() }()
-			out, err := c.comm.CompactUser(ctx, uid, choice, complete, ccfg, c.auditCompaction)
-			if err != nil {
-				slog.Warn("compaction of a user failed", "user", uid, "err", err)
-			} else if out.Groups > 0 {
-				slog.Info("compaction", "user", uid, "groups", out.Groups, "failed", out.Failed, "charsIn", out.CharsIn, "charsOut", out.CharsOut)
-			}
-		}(uid)
+	var out struct {
+		Data []json.RawMessage `json:"data"`
 	}
-	wg.Wait()
-}
-
-// completeCompaction asks the model of the compaction (arch A1, A7): a connection of the OpenAI chat protocol, the
-// cost by the prices of its model. The thinking of the model follows the setting of the memory (FTR.NAB.MEM-0001 tech, decision 23).
-func (c *core) completeCompaction(ctx context.Context, ch comm.Choice, thinkingOff bool, system, user string) (string, float64, error) {
-	id, err := uuid.Parse(ch.ConnectionID)
-	if err != nil {
-		return "", 0, fmt.Errorf("the model of the compaction is not set")
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(&out); err != nil {
+		return err
 	}
-	spec, key, err := c.models.Resolve(ctx, models.Choice{ConnectionID: id, Model: ch.Model})
-	if err != nil {
-		return "", 0, err
+	if len(out.Data) == 0 {
+		return fmt.Errorf("embeddings: empty answer")
 	}
-	if spec.API != "" && spec.API != "openai-completions" {
-		return "", 0, fmt.Errorf("the connection speaks %s: the compaction needs the OpenAI chat protocol", spec.API)
-	}
-	text, usage, err := (&comm.ChatModel{BaseURL: spec.BaseURL, Key: key, Model: spec.ModelID, Client: &http.Client{Timeout: 5 * time.Minute},
-		Extra: models.ThinkingBodyFor(spec, thinkingOff)}).Complete(ctx, system, user)
-	cost := 0.0
-	if def, _ := c.models.Def(ctx, id, ch.Model); def != nil {
-		cost = (float64(usage.PromptTokens)*def.Cost.Input + float64(usage.CompletionTokens)*def.Cost.Output) / 1e6
-	}
-	return text, cost, err
-}
-
-// auditCompaction writes the compaction of a conversation into the audit (R27): the level and the numbers, «System»
-// on behalf of the user whose records are compacted.
-func (c *core) auditCompaction(ctx context.Context, uid uuid.UUID, level string, counts map[string]int, failed error) {
-	e := ledger.Entry{AgentKind: "service", Agent: engine.CollectorAgent, UserID: &uid, Channel: "memory", Tool: "memory.compact", Result: "ok"}
-	if failed != nil {
-		msg := failed.Error()
-		if r := []rune(msg); len(r) > 300 {
-			msg = string(r[:300])
-		}
-		e.Result, e.Error = "error", &msg
-	}
-	b, _ := json.Marshal(map[string]any{"level": level, "counts": counts, "prompt": comm.CompactPromptVersion})
-	c.ledger.Audit(ctx, e, string(b), nil)
+	return nil
 }

@@ -28,6 +28,10 @@ import (
 	"github.com/GreenOnGrey/nabu-core/internal/platform/postgres"
 )
 
+// KindAgent is a task the agent created in the chat (the other kinds are
+// historical memory tasks moved to the memory plugin).
+const KindAgent = "agent"
+
 // Task is a scheduled task as the API shows it (tech §3.2a).
 type Task struct {
 	ID          uuid.UUID  `json:"id"`
@@ -139,10 +143,7 @@ type Service struct {
 	// the user now (FTR.NAB.CMN-0002 R5): the channel is available, Telegram is
 	// bound, the user wrote to the VK Teams bot; the reason explains a refusal.
 	Deliverable func(ctx context.Context, uid uuid.UUID, channel string) (bool, string)
-	// MemoryGate checks what a memory task needs before it is switched on
-	// (FTR.NAB.CMN-0003 R13, R21): the consent and the connected sources.
-	MemoryGate func(ctx context.Context, uid uuid.UUID, kind string, settings []byte) error
-	now        func() time.Time
+	now         func() time.Time
 }
 
 func (s *Service) clock() time.Time {
@@ -232,7 +233,7 @@ func (s *Service) decorateModel(ctx context.Context, avail map[modelKey]models.A
 
 // Get loads a task of the user.
 func (s *Service) Get(ctx context.Context, uid, id uuid.UUID) (*Task, error) {
-	t, err := scanTask(s.Pool.QueryRow(ctx, `SELECT `+taskCols+taskFrom+` WHERE t.id = $1 AND t.user_id = $2`, id, uid))
+	t, err := scanTask(s.Pool.QueryRow(ctx, `SELECT `+taskCols+taskFrom+` WHERE t.id = $1 AND t.user_id = $2 AND t.kind = 'agent'`, id, uid))
 	if postgres.IsNoRows(err) {
 		return nil, apperr.NotFound("not_found", "task not found")
 	}
@@ -263,7 +264,7 @@ func (s *Service) List(ctx context.Context, uid uuid.UUID, status string, page h
 		cond = ` AND (t.created_at, t.id) < ($4, $5)`
 		args = append(args, page.Cursor.T, page.Cursor.ID)
 	}
-	rows, err := s.Pool.Query(ctx, `SELECT `+taskCols+taskFrom+` WHERE t.user_id = $1 AND t.status = ANY($2)`+cond+
+	rows, err := s.Pool.Query(ctx, `SELECT `+taskCols+taskFrom+` WHERE t.user_id = $1 AND t.status = ANY($2) AND t.kind = 'agent'`+cond+
 		` ORDER BY t.created_at DESC, t.id DESC LIMIT $3`, args...)
 	if err != nil {
 		return httpx.List[Task]{}, err
@@ -517,14 +518,11 @@ func (s *Service) Create(ctx context.Context, uid uuid.UUID, in CreateInput, def
 
 // Update changes the fields of a task (FTR.NAB.TSK-0001 R2, R4): the checks
 // are those of Create, the next run is recomputed when the schedule changes,
-// and a prepared memory task, a finished one and a cancelled one are refused.
+// and a finished or a cancelled one is refused.
 func (s *Service) Update(ctx context.Context, uid, id uuid.UUID, in UpdateInput) (*Task, error) {
 	t, err := s.Get(ctx, uid, id)
 	if err != nil {
 		return nil, err
-	}
-	if t.Kind != KindAgent {
-		return nil, apperr.Conflict("memory_task_locked", "this is a prepared memory task: it is configured in the Memory section")
 	}
 	if t.Status != "active" && t.Status != "paused" {
 		return nil, apperr.Conflict("task_not_active", "the task is not active")
@@ -628,6 +626,25 @@ func (s *Service) Cancel(ctx context.Context, uid, id uuid.UUID) (*Task, error) 
 	return t, nil
 }
 
+// Pause pauses an active task; the run in progress finishes and its result is
+// delivered.
+func (s *Service) Pause(ctx context.Context, uid, id uuid.UUID) (*Task, error) {
+	tag, err := s.Pool.Exec(ctx, `UPDATE scheduled_tasks SET status = 'paused', pause_kind = 'user', pause_reason = NULL, next_run_at = NULL
+		WHERE id = $1 AND user_id = $2 AND status = 'active' AND kind = 'agent'`, id, uid)
+	if err != nil {
+		return nil, err
+	}
+	t, err := s.Get(ctx, uid, id)
+	if err != nil {
+		return nil, err
+	}
+	if tag.RowsAffected() == 0 {
+		return nil, apperr.Conflict("task_not_active", "the task is not active")
+	}
+	s.publish(ctx, events.TaskUpdated, uid, t)
+	return t, nil
+}
+
 // Resume resumes a paused task: the failure counter is reset and the next
 // run is computed from now (tech §3.2a).
 func (s *Service) Resume(ctx context.Context, uid, id uuid.UUID) (*Task, error) {
@@ -669,7 +686,7 @@ func (s *Service) Due(ctx context.Context) (int, error) {
 	err := postgres.InTx(ctx, s.Pool, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `SELECT t.id, t.user_id, t.schedule_kind, COALESCE(t.cron,''), t.timezone, t.next_run_at, u.status
 			FROM scheduled_tasks t JOIN users u ON u.id = t.user_id
-			WHERE t.status = 'active' AND t.next_run_at <= $1 ORDER BY t.next_run_at
+			WHERE t.status = 'active' AND t.kind = 'agent' AND t.next_run_at <= $1 ORDER BY t.next_run_at
 			FOR UPDATE OF t SKIP LOCKED LIMIT 50`, now)
 		if err != nil {
 			return err
@@ -755,14 +772,11 @@ func nullTime(t time.Time) *time.Time {
 
 // RunNow starts a run of a task immediately (FTR.NAB.CMN-0001 R36): the
 // schedule, the status and the failure counter stay as they are; it is allowed
-// for active and paused agent tasks and refused for prepared memory tasks.
+// for active and paused tasks.
 func (s *Service) RunNow(ctx context.Context, uid, id uuid.UUID) (*Run, error) {
 	t, err := s.Get(ctx, uid, id)
 	if err != nil {
 		return nil, err
-	}
-	if t.Kind != KindAgent {
-		return nil, apperr.Conflict("memory_task_locked", "this is a prepared memory task: it is configured in the Memory section")
 	}
 	if t.Status != "active" && t.Status != "paused" {
 		return nil, apperr.Conflict("task_not_active", "the task is not active")
@@ -1098,9 +1112,6 @@ func describe(t *Task) string {
 		next = t.NextRunAt.In(loc).Format("2006-01-02 15:04") + " " + t.Schedule.Timezone
 	}
 	kind := ""
-	if t.Kind != KindAgent {
-		kind = " (prepared memory task, managed in the Memory section)"
-	}
 	model := ""
 	if t.Model != nil {
 		model = "; model: " + t.Model.Name
@@ -1109,12 +1120,6 @@ func describe(t *Task) string {
 		}
 	}
 	return fmt.Sprintf("Task %s %q%s: %s; schedule: %s; next run: %s; channel: %s%s", t.ID, t.Title, kind, t.Status, t.Schedule.Human, next, t.Channel, model)
-}
-
-// memoryLocked is the refusal of a prepared memory task: the task tools never
-// read or change one (FTR.NAB.CMN-0003 tech §2, FTR.NAB.TSK-0001 R2, R4).
-func memoryLocked() *mcp.ToolError {
-	return &mcp.ToolError{Msg: "This is a prepared memory task: it is switched on and configured in the Memory section, not here. Tell the user to open Memory → Memory tasks."}
 }
 
 // describeFull is what task_get returns: the brief line, the last run and the
@@ -1201,9 +1206,6 @@ func (s *Service) Tools() []mcp.Tool {
 				if err != nil {
 					return "", &mcp.ToolError{Msg: err.Error()}
 				}
-				if t.Kind != KindAgent {
-					return "", memoryLocked()
-				}
 				return describeFull(t), nil
 			}},
 		{Name: "task_update", Description: "Change a scheduled task in place: the title, the instruction, the schedule, the channel or the model. " +
@@ -1251,7 +1253,7 @@ func (s *Service) Tools() []mcp.Tool {
 				return s.taskPause(ctx, g, args, s.Resume)
 			}},
 		{Name: "task_run", Description: "Run a scheduled task right now as a test without changing its schedule, status or failure counter. " +
-			"The result goes to the task channel and to the run history. Refused for prepared memory tasks and for a task that is done or cancelled; refused from a run of a task.",
+			"The result goes to the task channel and to the run history. Refused for a task that is done or cancelled; refused from a run of a task.",
 			InputSchema: mcp.Schema(map[string]any{"id": map[string]any{"type": "string"}}, "id"),
 			Handler: func(ctx context.Context, g mcp.Grant, args json.RawMessage) (string, error) {
 				var in struct {
@@ -1266,9 +1268,6 @@ func (s *Service) Tools() []mcp.Tool {
 					return "", &mcp.ToolError{Msg: "a task cannot be started from its own run"}
 				}
 				if _, err := s.RunNow(ctx, g.UserID, id); err != nil {
-					if apperr.CodeOf(err) == "memory_task_locked" {
-						return "", memoryLocked()
-					}
 					return "", &mcp.ToolError{Msg: "The task was not started: " + err.Error()}
 				}
 				t, err := s.Get(ctx, g.UserID, id)
@@ -1323,9 +1322,6 @@ func (s *Service) Tools() []mcp.Tool {
 				if err != nil {
 					return "", &mcp.ToolError{Msg: "invalid id"}
 				}
-				if cur, err := s.Get(ctx, g.UserID, id); err == nil && cur.Kind != KindAgent {
-					return "", memoryLocked()
-				}
 				t, err := s.Cancel(ctx, g.UserID, id)
 				if err != nil {
 					return "", &mcp.ToolError{Msg: err.Error()}
@@ -1335,8 +1331,7 @@ func (s *Service) Tools() []mcp.Tool {
 	}
 }
 
-// taskPause runs task_pause and task_resume: both refuse a prepared memory task
-// and a call from the task's own run (FTR.NAB.TSK-0001 R4).
+// taskPause runs task_pause and task_resume: both refuse a call from the task's own run (FTR.NAB.TSK-0001 R4).
 func (s *Service) taskPause(ctx context.Context, g mcp.Grant, args json.RawMessage, fn func(context.Context, uuid.UUID, uuid.UUID) (*Task, error)) (string, error) {
 	var in struct {
 		ID string `json:"id"`
@@ -1348,9 +1343,6 @@ func (s *Service) taskPause(ctx context.Context, g mcp.Grant, args json.RawMessa
 	}
 	if g.TaskID != uuid.Nil {
 		return "", &mcp.ToolError{Msg: "a task cannot be paused or resumed from its own run"}
-	}
-	if cur, err := s.Get(ctx, g.UserID, id); err == nil && cur.Kind != KindAgent {
-		return "", memoryLocked()
 	}
 	t, err := fn(ctx, g.UserID, id)
 	if err != nil {

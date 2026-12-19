@@ -36,7 +36,6 @@ import (
 	"github.com/GreenOnGrey/nabu-core/internal/engine"
 	"github.com/GreenOnGrey/nabu-core/internal/groups"
 	"github.com/GreenOnGrey/nabu-core/internal/ledger"
-	"github.com/GreenOnGrey/nabu-core/internal/memory"
 	"github.com/GreenOnGrey/nabu-core/internal/models"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/agent"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/crypto"
@@ -200,7 +199,7 @@ func newChatRig(t *testing.T) *chatRig {
 		return out, err
 	}
 	r.eng = &engine.Engine{Cfg: engine.Config{InternalURL: "http://api.test", TurnTimeout: 30_000_000_000, SessionMaxAge: 3_600_000_000_000},
-		Pool: pool, Op: r.op, Users: repo(), Chat: r.api.Store, Models: r.ms, Catalog: r.cat, Memory: &memory.Service{Pool: pool, Events: r.ev},
+		Pool: pool, Op: r.op, Users: repo(), Chat: r.api.Store, Models: r.ms, Catalog: r.cat,
 		Space: &space.Service{}, Ledger: &ledger.Ledger{Pool: pool}, Signer: signer, S3: r.s3, Events: r.ev, Bus: r.bus}
 	return r
 }

@@ -66,10 +66,8 @@ func (e *Engine) HandleTaskRun(ctx context.Context, key, value []byte) error {
 		return e.Tasks.Finish(ctx, ri.RunID, false, "", "user_blocked", "the user is blocked", nil)
 	}
 	if ri.Kind != "" && ri.Kind != tasks.KindAgent {
-		// FTR.NAB.CMN-0003 arch §1: a memory task needs neither the pod of the
-		// user nor their personal agent.
 		e.Pods.Drop(ctx, u.ID, ref)
-		return e.memoryTask(ctx, u, ri)
+		return e.Tasks.Finish(ctx, ri.RunID, false, "", "unavailable", "memory tasks are served by the memory plugin", nil)
 	}
 	// Q-16: a run waits for the pod of its user like a message does.
 	turn := agentpods.Turn{Kind: agentpods.KindTask, Ref: ref, Topic: kafka.TopicTaskRun, Key: string(key), Value: value, Channel: ri.Channel}
