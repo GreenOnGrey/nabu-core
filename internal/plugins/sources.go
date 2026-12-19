@@ -24,6 +24,7 @@ type SourceCatalogItem struct {
 	Adapter    *string   `json:"adapter"`
 	CommSource bool      `json:"commSource"`
 	Published  bool      `json:"published"`
+	Connected  bool      `json:"connected,omitempty"`
 	Tools      []string  `json:"tools,omitempty"`
 }
 
@@ -53,8 +54,18 @@ func (s *Service) sourceRoutes(r chi.Router) {
 		if _, err := s.Get(r.Context(), chi.URLParam(r, "id")); err != nil {
 			return err
 		}
-		rows, err := s.Pool.Query(r.Context(), `SELECT id, name, COALESCE(title,''), COALESCE(mode,''), adapter, comm_source, published, tools, allowed_tools
-			FROM catalog_items WHERE type = 'mcp' ORDER BY name`)
+		var uid *uuid.UUID
+		if v := r.URL.Query().Get("userId"); v != "" {
+			id, err := uuid.Parse(v)
+			if err != nil {
+				return apperr.BadRequest("invalid_userId", "userId is a UUID")
+			}
+			uid = &id
+		}
+		rows, err := s.Pool.Query(r.Context(), `SELECT c.id, c.name, COALESCE(c.title,''), COALESCE(c.mode,''), c.adapter, c.comm_source, c.published,
+			CASE WHEN $1::uuid IS NULL THEN false ELSE EXISTS (SELECT 1 FROM user_connections uc WHERE uc.item_id=c.id AND uc.user_id=$1) END,
+			c.tools, c.allowed_tools
+			FROM catalog_items c WHERE c.type = 'mcp' ORDER BY c.name`, uid)
 		if err != nil {
 			return err
 		}
@@ -63,7 +74,7 @@ func (s *Service) sourceRoutes(r chi.Router) {
 		for rows.Next() {
 			var it SourceCatalogItem
 			var toolsRaw, allowedRaw []byte
-			if err := rows.Scan(&it.ID, &it.Name, &it.Title, &it.Mode, &it.Adapter, &it.CommSource, &it.Published, &toolsRaw, &allowedRaw); err != nil {
+			if err := rows.Scan(&it.ID, &it.Name, &it.Title, &it.Mode, &it.Adapter, &it.CommSource, &it.Published, &it.Connected, &toolsRaw, &allowedRaw); err != nil {
 				return err
 			}
 			it.Tools = catalogToolNames(toolsRaw, allowedRaw)

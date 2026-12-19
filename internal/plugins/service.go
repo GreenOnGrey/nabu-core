@@ -55,20 +55,21 @@ type Service struct {
 
 // Plugin is a plugin as the administration shows it.
 type Plugin struct {
-	ID          string          `json:"id"`
-	Name        string          `json:"name"`
-	Version     string          `json:"version"`
-	APIVersion  string          `json:"apiVersion"`
-	UIKit       string          `json:"uiKit"`
-	Status      string          `json:"status"`
-	Error       *string         `json:"error"`
-	Enabled     bool            `json:"enabled"`
-	AdminPath   *string         `json:"adminPath"`
-	UIEntry     string          `json:"uiEntry"`
-	Manifest    Manifest        `json:"-"`
-	RawManifest json.RawMessage `json:"-"`
-	Endpoint    string          `json:"-"`
-	SecretHash  string          `json:"-"`
+	ID            string          `json:"id"`
+	Name          string          `json:"name"`
+	Version       string          `json:"version"`
+	APIVersion    string          `json:"apiVersion"`
+	UIKit         string          `json:"uiKit"`
+	Status        string          `json:"status"`
+	Error         *string         `json:"error"`
+	Enabled       bool            `json:"enabled"`
+	AdminPath     *string         `json:"adminPath"`
+	AdminLabelKey string          `json:"adminLabelKey,omitempty"`
+	UIEntry       string          `json:"uiEntry"`
+	Manifest      Manifest        `json:"-"`
+	RawManifest   json.RawMessage `json:"-"`
+	Endpoint      string          `json:"-"`
+	SecretHash    string          `json:"-"`
 }
 
 // PublicPlugin is a plugin visible to a user.
@@ -204,6 +205,7 @@ func scanPlugin(row pgx.Row) (*Plugin, error) {
 	if len(p.Manifest.UI.AdminSections) > 0 {
 		path := "/admin/plugins/" + p.ID
 		p.AdminPath = &path
+		p.AdminLabelKey = p.Manifest.UI.AdminSections[0].LabelKey
 	}
 	return &p, nil
 }
