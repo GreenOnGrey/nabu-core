@@ -287,6 +287,9 @@ func newCore(ctx context.Context, cfg *config.Config) (*core, error) {
 	c.plugins.SetSource = func(ctx context.Context, item uuid.UUID, adapter *string, commSource *bool) error {
 		return c.comm.SetSource(ctx, item, adapter, commSource)
 	}
+	c.plugins.CallSource = func(ctx context.Context, uid, itemID uuid.UUID, tool string, args json.RawMessage) (string, error) {
+		return c.catalog.CallSource(ctx, uid, itemID, tool, args)
+	}
 	if cfg.ASRBatchURL != "" {
 		c.plugins.TranscribeMeeting = func(ctx context.Context, audio io.Reader, filename, language, key string) (*asr.Transcript, error) {
 			client := asr.New(cfg.ASRBatchURL)
