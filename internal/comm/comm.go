@@ -10,7 +10,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -21,7 +20,6 @@ import (
 
 	"github.com/GreenOnGrey/nabu-core/internal/apperr"
 	"github.com/GreenOnGrey/nabu-core/internal/ledger"
-	"github.com/GreenOnGrey/nabu-core/internal/models"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/asr"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/events"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/kafka"
@@ -66,10 +64,9 @@ type Settings struct {
 	// environment.
 	RunTimeoutMinutes *int `json:"runTimeoutMinutes"`
 	BatchThreads      *int `json:"batchThreads"`
-	// ThinkingOff is how the collection and the compaction switch the thinking of the model off: a value of
-	// models.ThinkingOffValues; nil — the default of the connection type, off for DeepSeek and Z.AI and allowed
-	// for the others (FTR.NAB.CMN-0003 tech, decision 58; FTR.NAB.MEM-0001 tech, decision 23).
-	ThinkingOff *string `json:"thinkingOff"`
+	// ThinkingOff is the boolean switch of the memory; the way belongs to the model connection
+	// (FTR.NAB.MEM-0004 R5).
+	ThinkingOff bool `json:"thinkingOff"`
 }
 
 // The bounds of the settings of the collection the administrator changes (decision 52).
@@ -271,11 +268,15 @@ func (s *Service) SaveSettings(ctx context.Context, p SettingsPatch) (Settings, 
 			*f.dst = n
 		}
 		if len(p.ThinkingOff) > 0 {
-			var way *string
-			if err := json.Unmarshal(p.ThinkingOff, &way); err != nil || (way != nil && !slices.Contains(models.ThinkingOffValues, *way)) {
-				return apperr.Unprocessable("invalid_thinking_off", "thinkingOff is null, "+strings.Join(models.ThinkingOffValues, " or ")).With("field", "thinkingOff")
+			raw := strings.TrimSpace(string(p.ThinkingOff))
+			if raw == "null" {
+				return apperr.Unprocessable("invalid_thinking_off", "thinkingOff must be true or false").With("field", "thinkingOff")
 			}
-			st.ThinkingOff = way
+			var on bool
+			if err := json.Unmarshal([]byte(raw), &on); err != nil {
+				return apperr.Unprocessable("invalid_thinking_off", "thinkingOff must be true or false").With("field", "thinkingOff")
+			}
+			st.ThinkingOff = on
 		}
 		for _, f := range []struct {
 			raw json.RawMessage

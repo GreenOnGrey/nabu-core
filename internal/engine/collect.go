@@ -790,7 +790,7 @@ func (e *Engine) collectTurn(ctx context.Context, u *users.User, b *comm.Batch, 
 		return "agent_not_configured", err.Error(), total
 	}
 	// the thinking of the run follows the setting of the memory (FTR.NAB.CMN-0003 tech, decision 58)
-	model = models.ApplyThinking(model, st.ThinkingOff)
+	model = models.ApplyThinkingFor(model, st.ThinkingOff)
 	item, err := e.Catalog.Get(ctx, b.ItemID)
 	if err != nil || item == nil {
 		return "source_unavailable", "the source is gone from the catalog", total

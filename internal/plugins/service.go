@@ -37,7 +37,9 @@ type Service struct {
 	HTTPClient *http.Client
 	Ledger     *ledger.Ledger
 	Services   *services.Service
-	cache      toolCache
+	// Models is the model gateway used by plugins (FTR.NAB.MEM-0004 tech §3.5).
+	Models ModelResolver
+	cache  toolCache
 	// OnJobHook is called after a job run for tests/observability.
 	OnJobHook func(ctx context.Context, pluginID, kind string, ok bool)
 }
