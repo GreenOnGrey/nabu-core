@@ -42,6 +42,9 @@ type Service struct {
 	// PostMessage posts a message on behalf of a plugin to the user's main conversation
 	// (FTR.NAB.MEM-0004 digest delivery).
 	PostMessage func(ctx context.Context, uid uuid.UUID, title, text string, card json.RawMessage) error
+	// ListSources/SetSource proxy the catalog sources of communications for plugins (FTR.NAB.MEM-0004 R9).
+	ListSources func(ctx context.Context) (any, error)
+	SetSource   func(ctx context.Context, item uuid.UUID, adapter *string, commSource *bool) error
 	cache       toolCache
 	// OnJobHook is called after a job run for tests/observability.
 	OnJobHook func(ctx context.Context, pluginID, kind string, ok bool)
