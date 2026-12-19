@@ -506,13 +506,14 @@ func (s *Service) Cancel(ctx context.Context, clientID, id uuid.UUID) (*Run, err
 func (s *Service) AppendEvent(ctx context.Context, id uuid.UUID, typ string, data any) {
 	b, _ := json.Marshal(data)
 	var seq int
+	var at time.Time
 	err := s.Pool.QueryRow(context.WithoutCancel(ctx), `WITH r AS (UPDATE runs SET last_seq = last_seq + 1 WHERE id = $1 RETURNING last_seq)
-		INSERT INTO run_events (run_id, seq, type, data) SELECT $1, last_seq, $2, $3 FROM r RETURNING seq`, id, typ, b).Scan(&seq)
+		INSERT INTO run_events (run_id, seq, type, data) SELECT $1, last_seq, $2, $3 FROM r RETURNING seq, created_at`, id, typ, b).Scan(&seq, &at)
 	if err != nil {
 		return
 	}
 	if s.Events != nil {
-		s.Events.Publish(ctx, events.Event{Type: events.RunEvent, RunID: &id, Data: RunEventData{Seq: seq, Type: typ, Data: b}})
+		s.Events.Publish(ctx, events.Event{Type: events.RunEvent, RunID: &id, Data: RunEventData{Seq: seq, Type: typ, Data: b, At: at}})
 	}
 }
 
@@ -521,10 +522,13 @@ type RunEventData struct {
 	Seq  int             `json:"seq"`
 	Type string          `json:"type"`
 	Data json.RawMessage `json:"data"`
+	// At is the time of the event (run_events.created_at), sent as the SSE
+	// field "at" so clients show when it happened, not when they received it.
+	At time.Time `json:"at"`
 }
 
 func (s *Service) eventsSince(ctx context.Context, id uuid.UUID, after int) ([]RunEventData, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT seq, type, data FROM run_events WHERE run_id = $1 AND seq > $2 ORDER BY seq`, id, after)
+	rows, err := s.Pool.Query(ctx, `SELECT seq, type, data, created_at FROM run_events WHERE run_id = $1 AND seq > $2 ORDER BY seq`, id, after)
 	if err != nil {
 		return nil, err
 	}
@@ -532,7 +536,7 @@ func (s *Service) eventsSince(ctx context.Context, id uuid.UUID, after int) ([]R
 	var out []RunEventData
 	for rows.Next() {
 		var e RunEventData
-		if err := rows.Scan(&e.Seq, &e.Type, &e.Data); err != nil {
+		if err := rows.Scan(&e.Seq, &e.Type, &e.Data, &e.At); err != nil {
 			return nil, err
 		}
 		out = append(out, e)
@@ -725,7 +729,11 @@ func (s *Service) EventsRoute(r chi.Router, hub *events.Hub, clientOf func(r *ht
 				return false
 			}
 			last = e.Seq
-			fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", e.Seq, e.Type, e.Data)
+			at := ""
+			if !e.At.IsZero() {
+				at = "at: " + e.At.UTC().Format(time.RFC3339Nano) + "\n"
+			}
+			fmt.Fprintf(w, "id: %d\nevent: %s\n%sdata: %s\n\n", e.Seq, e.Type, at, e.Data)
 			fl.Flush()
 			return e.Type == "completed"
 		}

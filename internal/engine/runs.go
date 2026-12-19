@@ -397,22 +397,41 @@ func (e *Engine) heartbeatRun(ctx context.Context, id uuid.UUID) {
 }
 
 // requeueRun puts a run back for another worker after this one was stopped.
+// The wake message is published again: the original Kafka message may already
+// be committed or lost when the worker stops mid-run.
 func (e *Engine) requeueRun(id uuid.UUID) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	_, err := e.Pool.Exec(ctx, `UPDATE runs SET status = 'queued', worker_id = NULL, lease_until = NULL
+	tag, err := e.Pool.Exec(ctx, `UPDATE runs SET status = 'queued', worker_id = NULL, lease_until = NULL, queued_at = now()
 		WHERE id = $1 AND worker_id = $2 AND status = 'running'`, id, runWorkerID)
 	if err != nil {
 		slog.Warn("requeue a service run", "run", id, "err", err)
 		return
 	}
+	if tag.RowsAffected() == 0 {
+		return
+	}
 	slog.Info("service run queued again", "run", id, "worker", runWorkerID)
+	e.wakeRun(ctx, id)
+}
+
+// wakeRun publishes a service run message; the worker claims the run
+// atomically, so repeated messages are harmless.
+func (e *Engine) wakeRun(ctx context.Context, id uuid.UUID) {
+	if e.Bus == nil {
+		return
+	}
+	b, _ := json.Marshal(services.RunMessage{RunID: id})
+	if err := e.Bus.Publish(ctx, kafka.TopicRuns, id.String(), b); err != nil {
+		slog.WarnContext(ctx, "wake a service run", "run", id, "err", err)
+	}
 }
 
 // SweepRuns puts back to the queue the runs whose worker stopped renewing the
-// lease, and wakes the workers with a new message.
+// lease, and wakes the workers for those runs and for service runs left queued
+// without a live message (a stopped worker or a failed publish).
 func (e *Engine) SweepRuns(ctx context.Context) {
-	rows, err := e.Pool.Query(ctx, `UPDATE runs SET status = 'queued', worker_id = NULL, lease_until = NULL
+	rows, err := e.Pool.Query(ctx, `UPDATE runs SET status = 'queued', worker_id = NULL, lease_until = NULL, queued_at = now()
 		WHERE client_id IS NOT NULL AND status = 'running' AND (lease_until IS NULL OR lease_until < now()) RETURNING id`)
 	if err != nil {
 		slog.WarnContext(ctx, "sweep service runs", "err", err)
@@ -426,17 +445,45 @@ func (e *Engine) SweepRuns(ctx context.Context) {
 		}
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		slog.WarnContext(ctx, "sweep service runs", "err", err)
+		return
+	}
+	woken := make(map[uuid.UUID]struct{}, len(ids))
 	for _, id := range ids {
-		if e.Bus == nil {
-			continue
-		}
-		b, _ := json.Marshal(services.RunMessage{RunID: id})
-		if err := e.Bus.Publish(ctx, kafka.TopicRuns, id.String(), b); err != nil {
-			slog.WarnContext(ctx, "wake a requeued service run", "run", id, "err", err)
-		}
+		woken[id] = struct{}{}
+		e.wakeRun(ctx, id)
 	}
 	if len(ids) > 0 {
 		slog.InfoContext(ctx, "service runs whose lease expired are queued again", "runs", len(ids))
+	}
+	// A queued run normally has its Kafka message; if the worker stopped after
+	// requeue or the publish failed, nothing else wakes it (FTR.NAB.CMN-0001 R16).
+	qrows, err := e.Pool.Query(ctx, `SELECT id FROM runs WHERE client_id IS NOT NULL AND status = 'queued'
+		AND queued_at < now() - interval '30 seconds'`)
+	if err != nil {
+		slog.WarnContext(ctx, "sweep queued service runs", "err", err)
+		return
+	}
+	defer qrows.Close()
+	var queued []uuid.UUID
+	for qrows.Next() {
+		var id uuid.UUID
+		if err := qrows.Scan(&id); err == nil {
+			if _, ok := woken[id]; !ok {
+				queued = append(queued, id)
+			}
+		}
+	}
+	if err := qrows.Err(); err != nil {
+		slog.WarnContext(ctx, "sweep queued service runs", "err", err)
+		return
+	}
+	for _, id := range queued {
+		e.wakeRun(ctx, id)
+	}
+	if len(queued) > 0 {
+		slog.InfoContext(ctx, "queued service runs woken again", "runs", len(queued))
 	}
 }
 
