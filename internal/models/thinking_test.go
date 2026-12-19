@@ -145,3 +145,42 @@ func TestThinkingBody(t *testing.T) {
 		t.Fatalf("the run of a model without the capability: %+v", got.Models[0])
 	}
 }
+
+// FTR.NAB.MEM-0004 R5 (MEM4-10, MEM4-13): the way belongs to the connection; the memory only switches it on or off.
+func TestThinkingOffForConnection(t *testing.T) {
+	for _, tc := range []struct {
+		name, typ, method string
+		enabled           bool
+		off               bool
+		way               string
+	}{
+		{"deepseek off", TypeDeepSeek, "", false, false, ""},
+		{"deepseek on", TypeDeepSeek, "", true, true, ThinkingOffProvider},
+		{"zai on", TypeZAI, "", true, true, ThinkingOffProvider},
+		{"gigachat on", TypeGigaChat, "", true, false, ""},
+		{"openai on defaults to chat-template", TypeOpenAICompatible, "", true, true, ThinkingOffChatTemplate},
+		{"openai reasoning-effort", TypeOpenAICompatible, ThinkingOffReasoningEffort, true, true, ThinkingOffReasoningEffort},
+		{"openai off", TypeOpenAICompatible, ThinkingOffChatTemplate, false, false, ""},
+	} {
+		off, way := ThinkingOffForConnection(tc.typ, tc.method, tc.enabled)
+		if off != tc.off || way != tc.way {
+			t.Errorf("%s: %v %q, want %v %q", tc.name, off, way, tc.off, tc.way)
+		}
+	}
+	openai := agent.ModelSpec{ConnectionType: TypeOpenAICompatible, ConnectionThinkingOffMethod: ThinkingOffReasoningEffort,
+		ModelID: "m", Models: []agent.ModelDef{{ID: "m", Reasoning: true}}}
+	if b := ThinkingBodyFor(openai, true); b["reasoning_effort"] != "none" {
+		t.Fatalf("the body of the connection's way: %+v", b)
+	}
+	if b := ThinkingBodyFor(openai, false); b != nil {
+		t.Fatalf("the switch is off: %+v", b)
+	}
+	if got := ApplyThinkingFor(openai, true); got.Thinking != "off" || got.Models[0].Compat["supportsReasoningEffort"] != true {
+		t.Fatalf("the spec of the connection's way: %+v", got)
+	}
+	deepseek := agent.ModelSpec{ConnectionType: TypeDeepSeek, ModelID: "m", Thinking: "off",
+		Models: []agent.ModelDef{{ID: "m", Reasoning: true, Compat: map[string]any{"thinkingFormat": "deepseek"}}}}
+	if got := ApplyThinkingFor(deepseek, false); got.Models[0].Compat["thinkingFormat"] != "openai" {
+		t.Fatalf("deepseek allowing: %+v", got.Models[0].Compat)
+	}
+}

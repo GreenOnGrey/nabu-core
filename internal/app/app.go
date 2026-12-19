@@ -1513,7 +1513,7 @@ func (c *core) compactMemory(ctx context.Context, cfg *config.Config) {
 
 // completeCompaction asks the model of the compaction (arch A1, A7): a connection of the OpenAI chat protocol, the
 // cost by the prices of its model. The thinking of the model follows the setting of the memory (FTR.NAB.MEM-0001 tech, decision 23).
-func (c *core) completeCompaction(ctx context.Context, ch comm.Choice, thinkingOff *string, system, user string) (string, float64, error) {
+func (c *core) completeCompaction(ctx context.Context, ch comm.Choice, thinkingOff bool, system, user string) (string, float64, error) {
 	id, err := uuid.Parse(ch.ConnectionID)
 	if err != nil {
 		return "", 0, fmt.Errorf("the model of the compaction is not set")
@@ -1526,7 +1526,7 @@ func (c *core) completeCompaction(ctx context.Context, ch comm.Choice, thinkingO
 		return "", 0, fmt.Errorf("the connection speaks %s: the compaction needs the OpenAI chat protocol", spec.API)
 	}
 	text, usage, err := (&comm.ChatModel{BaseURL: spec.BaseURL, Key: key, Model: spec.ModelID, Client: &http.Client{Timeout: 5 * time.Minute},
-		Extra: models.ThinkingBody(spec, thinkingOff)}).Complete(ctx, system, user)
+		Extra: models.ThinkingBodyFor(spec, thinkingOff)}).Complete(ctx, system, user)
 	cost := 0.0
 	if def, _ := c.models.Def(ctx, id, ch.Model); def != nil {
 		cost = (float64(usage.PromptTokens)*def.Cost.Input + float64(usage.CompletionTokens)*def.Cost.Output) / 1e6

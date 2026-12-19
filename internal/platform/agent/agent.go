@@ -143,6 +143,8 @@ type ModelSpec struct {
 	// ConnectionType is the type of the connection (deepseek, zai, gigachat, openai_compatible); it stays in
 	// the core and decides how the thinking of a run is switched off (FTR.NAB.CMN-0003 tech, decision 58).
 	ConnectionType string `json:"-"`
+	// ConnectionThinkingOffMethod is how this connection switches thinking off (FTR.NAB.MEM-0004 R5).
+	ConnectionThinkingOffMethod string `json:"-"`
 }
 
 // Codemode reports whether the session's model has the codemode mode enabled.

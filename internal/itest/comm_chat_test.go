@@ -270,31 +270,28 @@ func TestChatCommitmentsRetention(t *testing.T) {
 	}
 }
 
-// ADM-07 (R29, tech decision 58): thinkingOff takes a value or null.
+// FTR.NAB.MEM-0004 R5: thinkingOff is a boolean switch; the way belongs to the model connection.
 func TestCommThinkingOffSetting(t *testing.T) {
 	ctx := context.Background()
 	s := commStore(t)
-	t.Cleanup(func() { _, _ = s.SaveSettings(ctx, comm.SettingsPatch{ThinkingOff: []byte(`null`)}) })
+	t.Cleanup(func() { _, _ = s.SaveSettings(ctx, comm.SettingsPatch{ThinkingOff: []byte(`false`)}) })
 	if _, err := s.SaveSettings(ctx, comm.SettingsPatch{ThinkingOff: []byte(`"always"`)}); !isCode(err, "invalid_thinking_off") {
-		t.Fatalf("an unknown way: %v", err)
+		t.Fatalf("a non-boolean value: %v", err)
 	}
-	st, err := s.SaveSettings(ctx, comm.SettingsPatch{ThinkingOff: []byte(`"chat-template"`)})
-	if err != nil || st.ThinkingOff == nil || *st.ThinkingOff != "chat-template" {
+	if _, err := s.SaveSettings(ctx, comm.SettingsPatch{ThinkingOff: []byte(`null`)}); !isCode(err, "invalid_thinking_off") {
+		t.Fatalf("null must be refused: %v", err)
+	}
+	st, err := s.SaveSettings(ctx, comm.SettingsPatch{ThinkingOff: []byte(`true`)})
+	if err != nil || !st.ThinkingOff {
 		t.Fatalf("%+v %v", st.ThinkingOff, err)
 	}
-	if st, _ = s.LoadSettings(ctx); st.ThinkingOff == nil || *st.ThinkingOff != "chat-template" {
+	if st, _ = s.LoadSettings(ctx); !st.ThinkingOff {
 		t.Fatal("not stored")
 	}
-	for _, v := range []string{"provider", "reasoning-effort", "allow"} {
-		st, err = s.SaveSettings(ctx, comm.SettingsPatch{ThinkingOff: []byte(`"` + v + `"`)})
-		if err != nil || st.ThinkingOff == nil || *st.ThinkingOff != v {
-			t.Fatalf("%s: %+v %v", v, st.ThinkingOff, err)
-		}
-	}
-	if st, err = s.SaveSettings(ctx, comm.SettingsPatch{}); err != nil || st.ThinkingOff == nil {
+	if st, err = s.SaveSettings(ctx, comm.SettingsPatch{}); err != nil || !st.ThinkingOff {
 		t.Fatal("a patch without the field changed it")
 	}
-	if st, err = s.SaveSettings(ctx, comm.SettingsPatch{ThinkingOff: []byte(`null`)}); err != nil || st.ThinkingOff != nil {
-		t.Fatalf("null did not remove it: %+v %v", st.ThinkingOff, err)
+	if st, err = s.SaveSettings(ctx, comm.SettingsPatch{ThinkingOff: []byte(`false`)}); err != nil || st.ThinkingOff {
+		t.Fatalf("false did not switch it off: %+v %v", st.ThinkingOff, err)
 	}
 }

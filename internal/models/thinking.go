@@ -180,3 +180,74 @@ func withModelDef(spec agent.ModelSpec, id string, edit func(*agent.ModelDef)) a
 	}
 	return spec
 }
+
+// ThinkingOffForConnection decides whether and how a run switches thinking
+// off with the method stored on its connection (FTR.NAB.MEM-0004 R5).
+func ThinkingOffForConnection(connType, method string, enabled bool) (bool, string) {
+	if !enabled || connType == TypeGigaChat {
+		return false, ""
+	}
+	switch connType {
+	case TypeDeepSeek, TypeZAI:
+		return true, ThinkingOffProvider
+	case TypeOpenAICompatible:
+		if !slices.Contains(thinkingOffWays, method) {
+			method = ThinkingOffChatTemplate
+		}
+		return true, method
+	}
+	return false, ""
+}
+
+// ApplyThinkingFor applies the boolean memory switch with the way of the connection.
+func ApplyThinkingFor(spec agent.ModelSpec, enabled bool) agent.ModelSpec {
+	def, ok := modelDef(spec)
+	if !ok {
+		return spec
+	}
+	if off, way := ThinkingOffForConnection(spec.ConnectionType, spec.ConnectionThinkingOffMethod, enabled); off {
+		return WithThinkingOff(spec, way)
+	}
+	if !def.Reasoning {
+		return spec
+	}
+	if spec.ConnectionType == TypeDeepSeek || spec.ConnectionType == TypeZAI {
+		return withModelDef(spec, def.ID, func(d *agent.ModelDef) {
+			compat := maps.Clone(d.Compat)
+			if compat == nil {
+				compat = map[string]any{}
+			}
+			compat["thinkingFormat"] = "openai"
+			d.Compat = compat
+		})
+	}
+	return spec
+}
+
+// ThinkingBodyFor returns the fields of a direct chat completion request
+// that switch thinking off using the connection's way.
+func ThinkingBodyFor(spec agent.ModelSpec, enabled bool) map[string]any {
+	def, ok := modelDef(spec)
+	if !ok {
+		return nil
+	}
+	off, way := ThinkingOffForConnection(spec.ConnectionType, spec.ConnectionThinkingOffMethod, enabled)
+	if !off {
+		return nil
+	}
+	switch spec.ConnectionType {
+	case TypeDeepSeek, TypeZAI:
+		if !def.Reasoning {
+			return nil
+		}
+		return map[string]any{"thinking": map[string]string{"type": "disabled"}}
+	case TypeOpenAICompatible:
+		switch way {
+		case ThinkingOffChatTemplate:
+			return map[string]any{"chat_template_kwargs": map[string]any{"enable_thinking": false}}
+		case ThinkingOffReasoningEffort:
+			return map[string]any{"reasoning_effort": "none"}
+		}
+	}
+	return nil
+}
