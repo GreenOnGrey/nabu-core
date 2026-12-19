@@ -17,8 +17,10 @@ BEGIN
   SELECT value INTO cfg FROM settings WHERE key = 'comm';
   IF cfg IS NOT NULL THEN
     way := cfg->>'thinkingOff';
-    conn := NULLIF(cfg->'model'->>'connectionId', '')::uuid;
-    compact := NULLIF(cfg->'compactModel'->>'connectionId', '')::uuid;
+    conn := CASE WHEN COALESCE(cfg->'model'->>'connectionId', '') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+      THEN (cfg->'model'->>'connectionId')::uuid ELSE NULL END;
+    compact := CASE WHEN COALESCE(cfg->'compactModel'->>'connectionId', '') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+      THEN (cfg->'compactModel'->>'connectionId')::uuid ELSE NULL END;
     SELECT type INTO typ FROM model_connections WHERE id = conn;
     enabled := false;
     IF way IN ('provider','chat-template','reasoning-effort') THEN
@@ -30,7 +32,7 @@ BEGIN
         UPDATE model_connections SET thinking_off_method = way WHERE id = conn;
       END IF;
     ELSIF way IS NULL THEN
-      enabled := typ IN ('deepseek','zai');
+      enabled := COALESCE(typ IN ('deepseek','zai'), false);
     END IF;
     IF way IN ('chat-template','reasoning-effort') AND compact IS NOT NULL THEN
       UPDATE model_connections SET thinking_off_method = way WHERE id = compact AND type = 'openai_compatible';

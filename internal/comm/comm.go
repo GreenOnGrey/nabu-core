@@ -268,8 +268,12 @@ func (s *Service) SaveSettings(ctx context.Context, p SettingsPatch) (Settings, 
 			*f.dst = n
 		}
 		if len(p.ThinkingOff) > 0 {
+			raw := strings.TrimSpace(string(p.ThinkingOff))
+			if raw == "null" {
+				return apperr.Unprocessable("invalid_thinking_off", "thinkingOff must be true or false").With("field", "thinkingOff")
+			}
 			var on bool
-			if err := json.Unmarshal(p.ThinkingOff, &on); err != nil {
+			if err := json.Unmarshal([]byte(raw), &on); err != nil {
 				return apperr.Unprocessable("invalid_thinking_off", "thinkingOff must be true or false").With("field", "thinkingOff")
 			}
 			st.ThinkingOff = on
