@@ -324,6 +324,7 @@ func (s *Service) RunJobs(ctx context.Context, every time.Duration) {
 			return
 		case <-t.C:
 			s.TickJobs(ctx)
+			s.TickEvents(ctx)
 		}
 	}
 }

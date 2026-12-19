@@ -253,7 +253,7 @@ func newCore(ctx context.Context, cfg *config.Config) (*core, error) {
 		installs = append(installs, plugins.Install{ID: p.ID, Name: p.Name, URL: p.URL, Secret: p.Secret})
 	}
 	c.plugins = &plugins.Service{Pool: pool, Signer: signer, Access: c.access, Events: pub, Ledger: c.ledger,
-		Enabled: cfg.PluginsEnabled, Timeout: cfg.PluginGatewayTimeout, MaxBody: cfg.PluginGatewayMaxBody, Installs: installs}
+		Services: c.services, Enabled: cfg.PluginsEnabled, Timeout: cfg.PluginGatewayTimeout, MaxBody: cfg.PluginGatewayMaxBody, Installs: installs}
 	c.registry.Granted = c.access.Channels
 	c.models.Access = c.access.Effective
 	c.catalog.Access = c.access
