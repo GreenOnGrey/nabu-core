@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"sort"
@@ -17,6 +18,7 @@ import (
 	"github.com/GreenOnGrey/nabu-core/internal/access"
 	"github.com/GreenOnGrey/nabu-core/internal/apperr"
 	"github.com/GreenOnGrey/nabu-core/internal/ledger"
+	"github.com/GreenOnGrey/nabu-core/internal/platform/asr"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/events"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/httpx"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/jwt"
@@ -45,7 +47,9 @@ type Service struct {
 	// ListSources/SetSource proxy the catalog sources of communications for plugins (FTR.NAB.MEM-0004 R9).
 	ListSources func(ctx context.Context) (any, error)
 	SetSource   func(ctx context.Context, item uuid.UUID, adapter *string, commSource *bool) error
-	cache       toolCache
+	// TranscribeMeeting calls the recogniser for a plugun meeting recording (FTR.NAB.MEM-0003 R3).
+	TranscribeMeeting func(ctx context.Context, audio io.Reader, filename, language, key string) (*asr.Transcript, error)
+	cache             toolCache
 	// OnJobHook is called after a job run for tests/observability.
 	OnJobHook func(ctx context.Context, pluginID, kind string, ok bool)
 }

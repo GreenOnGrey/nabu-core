@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -285,6 +286,16 @@ func newCore(ctx context.Context, cfg *config.Config) (*core, error) {
 	}
 	c.plugins.SetSource = func(ctx context.Context, item uuid.UUID, adapter *string, commSource *bool) error {
 		return c.comm.SetSource(ctx, item, adapter, commSource)
+	}
+	if cfg.ASRBatchURL != "" {
+		c.plugins.TranscribeMeeting = func(ctx context.Context, audio io.Reader, filename, language, key string) (*asr.Transcript, error) {
+			client := asr.New(cfg.ASRBatchURL)
+			job, err := client.SubmitLong(ctx, audio, filename, language, key)
+			if err != nil {
+				return nil, err
+			}
+			return client.WaitLong(ctx, job.ID, cfg.MeetingASRPoll, func(context.Context) (bool, error) { return false, nil })
+		}
 	}
 	c.registry.Granted = c.access.Channels
 	c.models.Access = c.access.Effective
