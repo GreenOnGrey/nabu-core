@@ -252,8 +252,13 @@ func (s *Service) runJob(ctx context.Context, j Job) {
 	// Claim the job and create a run.
 	var runID uuid.UUID
 	timeout := time.Duration(jk.TimeoutSec) * time.Second
+	// The attempt counts consecutive failed runs since the last successful one;
+	// a recurring job starts the policy anew after every success.
 	var attempt int
-	_ = s.Pool.QueryRow(ctx, `SELECT count(*) + 1 FROM plugin_job_runs WHERE job_id=$1`, j.ID).Scan(&attempt)
+	_ = s.Pool.QueryRow(ctx, `SELECT count(*) + 1 FROM plugin_job_runs
+		WHERE job_id=$1 AND state='error'
+		  AND started_at > COALESCE((SELECT max(finished_at) FROM plugin_job_runs WHERE job_id=$1 AND state='ok'), '-infinity'::timestamptz)`,
+		j.ID).Scan(&attempt)
 	err = s.Pool.QueryRow(ctx, `INSERT INTO plugin_job_runs (job_id, attempt, lease_until) VALUES ($1, $2, now() + $3::interval) RETURNING run_id`,
 		j.ID, attempt, timeout+30*time.Second).Scan(&runID)
 	if err != nil {
@@ -272,7 +277,7 @@ func (s *Service) runJob(ctx context.Context, j Job) {
 	defer cancel()
 	body := map[string]any{"jobId": j.ID, "runId": runID, "kind": j.Kind, "payload": j.Payload,
 		"userId": j.UserID, "leaseUntil": time.Now().Add(timeout)}
-	_, callErr := s.callJSON(rctx, p, http.MethodPost, "/internal/v1/jobs/"+j.Kind, body, nil)
+	_, callErr := s.callJSON(rctx, p, http.MethodPost, "/internal/v1/jobs/"+j.Kind, body, nil, timeout)
 	okRun := callErr == nil
 	errText := ""
 	if callErr != nil {
