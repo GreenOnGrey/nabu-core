@@ -167,6 +167,7 @@ func (s *Service) InternalRoutes(r chi.Router) {
 		s.jobRoutes(r)
 		s.eventRoutes(r)
 		s.modelRoutes(r)
+		s.messageRoutes(r)
 	})
 }
 
