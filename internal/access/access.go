@@ -34,6 +34,7 @@ const (
 	KindModel   = "model"
 	KindChannel = "channel"
 	KindItem    = "catalog_item"
+	KindPlugin  = "plugin"
 )
 
 // Changed is the event after a change of access: the caches of channels drop it.
@@ -91,6 +92,12 @@ type ItemGrant struct {
 	Via   []uuid.UUID `json:"via"`
 }
 
+// PluginGrant is a plugin in the access of a user.
+type PluginGrant struct {
+	ID  string      `json:"id"`
+	Via []uuid.UUID `json:"via"`
+}
+
 // Access is the effective access of a user (R5, R7).
 type Access struct {
 	Admin        bool           `json:"admin"`
@@ -99,6 +106,7 @@ type Access struct {
 	DefaultModel *DefaultModel  `json:"defaultModel"`
 	Channels     []ChannelGrant `json:"channels"`
 	CatalogItems []ItemGrant    `json:"catalogItems"`
+	Plugins      []PluginGrant  `json:"plugins"`
 }
 
 // HasModel reports whether the model is granted.
@@ -114,6 +122,11 @@ func (a *Access) HasChannel(kind string) bool {
 // HasItem reports whether the item is granted.
 func (a *Access) HasItem(id uuid.UUID) bool {
 	return slices.ContainsFunc(a.CatalogItems, func(i ItemGrant) bool { return i.ID == id })
+}
+
+// HasPlugin reports whether the plugin is granted.
+func (a *Access) HasPlugin(id string) bool {
+	return slices.ContainsFunc(a.Plugins, func(p PluginGrant) bool { return p.ID == id })
 }
 
 // usableModel is a model of an enabled connection a personal agent can run on.
@@ -149,6 +162,7 @@ type resources struct {
 	models   []usableModel
 	channels []string
 	items    map[uuid.UUID]ItemGrant
+	plugins  []string
 }
 
 func loadResources(ctx context.Context, q Querier) (*resources, error) {
@@ -208,6 +222,22 @@ func loadResources(ctx context.Context, q Querier) (*resources, error) {
 			return nil, err
 		}
 		r.items[it.ID] = it
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows, err = q.Query(ctx, `SELECT id FROM plugins WHERE enabled ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		r.plugins = append(r.plugins, id)
 	}
 	rows.Close()
 	return r, rows.Err()
@@ -309,7 +339,7 @@ func replacementDefault(ctx context.Context, q Querier, gid, removedConn uuid.UU
 }
 
 func effective(ctx context.Context, q Querier, uid uuid.UUID) (*Access, error) {
-	a := &Access{Groups: []GroupRef{}, Models: []ModelGrant{}, Channels: []ChannelGrant{}, CatalogItems: []ItemGrant{}}
+	a := &Access{Groups: []GroupRef{}, Models: []ModelGrant{}, Channels: []ChannelGrant{}, CatalogItems: []ItemGrant{}, Plugins: []PluginGrant{}}
 	if uid != uuid.Nil {
 		var blocked bool
 		if err := q.QueryRow(ctx, `SELECT is_admin, status = 'blocked' FROM users WHERE id = $1`, uid).Scan(&a.Admin, &blocked); err != nil {
@@ -358,6 +388,7 @@ func effective(ctx context.Context, q Querier, uid uuid.UUID) (*Access, error) {
 	models := map[string]*ModelGrant{}
 	channels := map[string]*ChannelGrant{}
 	items := map[uuid.UUID]*ItemGrant{}
+	plugins := map[string]*PluginGrant{}
 	var groupDefault *DefaultModel
 	defPos := 0
 	addModel := func(m usableModel, via uuid.UUID) {
@@ -389,6 +420,15 @@ func effective(ctx context.Context, q Querier, uid uuid.UUID) (*Access, error) {
 		it.Via = []uuid.UUID{via}
 		items[it.ID] = &it
 	}
+	addPlugin := func(id string, via uuid.UUID) {
+		if g, ok := plugins[id]; ok {
+			if !slices.Contains(g.Via, via) {
+				g.Via = append(g.Via, via)
+			}
+			return
+		}
+		plugins[id] = &PluginGrant{ID: id, Via: []uuid.UUID{via}}
+	}
 	// R3: «admins» has every enabled resource
 	if a.Admin && admins != uuid.Nil {
 		for _, m := range res.models {
@@ -400,9 +440,12 @@ func effective(ctx context.Context, q Querier, uid uuid.UUID) (*Access, error) {
 		for _, it := range res.items {
 			addItem(it, admins)
 		}
+		for _, p := range res.plugins {
+			addPlugin(p, admins)
+		}
 	}
 	if len(ids) > 0 {
-		rows, err = q.Query(ctx, `SELECT group_id, kind, connection_id, model, channel, item_id, is_default FROM access_grants WHERE group_id = ANY($1)`, ids)
+		rows, err = q.Query(ctx, `SELECT group_id, kind, connection_id, model, channel, item_id, plugin_id, is_default FROM access_grants WHERE group_id = ANY($1)`, ids)
 		if err != nil {
 			return nil, err
 		}
@@ -410,9 +453,9 @@ func effective(ctx context.Context, q Querier, uid uuid.UUID) (*Access, error) {
 			var gid uuid.UUID
 			var kind string
 			var conn, item *uuid.UUID
-			var model, channel *string
+			var model, channel, plugin *string
 			var isDefault bool
-			if err := rows.Scan(&gid, &kind, &conn, &model, &channel, &item, &isDefault); err != nil {
+			if err := rows.Scan(&gid, &kind, &conn, &model, &channel, &item, &plugin, &isDefault); err != nil {
 				rows.Close()
 				return nil, err
 			}
@@ -435,6 +478,10 @@ func effective(ctx context.Context, q Querier, uid uuid.UUID) (*Access, error) {
 				if it, ok := res.items[*item]; ok {
 					addItem(it, gid)
 				}
+			case KindPlugin:
+				if plugin != nil && slices.Contains(res.plugins, *plugin) {
+					addPlugin(*plugin, gid)
+				}
 			}
 		}
 		rows.Close()
@@ -456,6 +503,11 @@ func effective(ctx context.Context, q Querier, uid uuid.UUID) (*Access, error) {
 		a.CatalogItems = append(a.CatalogItems, *g)
 	}
 	sort.Slice(a.CatalogItems, func(i, j int) bool { return a.CatalogItems[i].Title < a.CatalogItems[j].Title })
+	for _, p := range res.plugins {
+		if g, ok := plugins[p]; ok {
+			a.Plugins = append(a.Plugins, *g)
+		}
+	}
 	a.DefaultModel = defaultModel(ctx, q, uid, a, groupDefault)
 	return a, nil
 }
@@ -534,6 +586,33 @@ func (s *Service) Channels(ctx context.Context, uid uuid.UUID) (map[string]bool,
 	out := map[string]bool{"web": true}
 	for _, c := range a.Channels {
 		out[c.Kind] = true
+	}
+	return out, nil
+}
+
+// PluginGranted reports whether the plugin is granted to the user; called
+// on every gateway request and every tool call without a cache (FTR.NAB.PLG-0001 R4).
+func (s *Service) PluginGranted(ctx context.Context, uid uuid.UUID, plugin string) bool {
+	var ok bool
+	_ = s.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM plugins p WHERE p.id = $2 AND p.enabled
+		AND ($1 = '00000000-0000-0000-0000-000000000000'::uuid OR EXISTS (SELECT 1 FROM users WHERE id = $1 AND status <> 'blocked'))
+		AND (
+		COALESCE((SELECT is_admin FROM users WHERE id = $1), false) OR EXISTS (
+			SELECT 1 FROM access_grants ag JOIN user_groups g ON g.id = ag.group_id
+			WHERE ag.kind = 'plugin' AND ag.plugin_id = $2
+			  AND (g.builtin = 'all' OR g.id IN (SELECT group_id FROM user_group_members WHERE user_id = $1)))))`, uid, plugin).Scan(&ok)
+	return ok
+}
+
+// Plugins returns the granted plugins of the user as a set.
+func (s *Service) Plugins(ctx context.Context, uid uuid.UUID) (map[string]bool, error) {
+	a, err := s.Effective(ctx, uid)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]bool{}
+	for _, p := range a.Plugins {
+		out[p.ID] = true
 	}
 	return out, nil
 }

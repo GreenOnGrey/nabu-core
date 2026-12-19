@@ -65,6 +65,7 @@ import (
 	"github.com/GreenOnGrey/nabu-core/internal/platform/metrics"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/postgres"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/storage"
+	"github.com/GreenOnGrey/nabu-core/internal/plugins"
 	"github.com/GreenOnGrey/nabu-core/internal/preview"
 	"github.com/GreenOnGrey/nabu-core/internal/proxies"
 	"github.com/GreenOnGrey/nabu-core/internal/relay"
@@ -113,6 +114,7 @@ type core struct {
 	groups   *groups.Service
 	accounts *accounts.Service
 	chatAPI  *chat.API
+	plugins  *plugins.Service
 	// api: this process registers the Telegram webhook.
 	api bool
 }
@@ -246,6 +248,12 @@ func newCore(ctx context.Context, cfg *config.Config) (*core, error) {
 	c.registry = &channels.Registry{Pool: pool, Box: box, Events: pub}
 	// FTR.NAB.CMN-0007: the access of users by groups
 	c.access = &access.Service{Pool: pool, Events: pub}
+	installs := make([]plugins.Install, 0, len(cfg.Plugins))
+	for _, p := range cfg.Plugins {
+		installs = append(installs, plugins.Install{ID: p.ID, Name: p.Name, URL: p.URL, Secret: p.Secret})
+	}
+	c.plugins = &plugins.Service{Pool: pool, Signer: signer, Access: c.access, Events: pub, Ledger: c.ledger,
+		Enabled: cfg.PluginsEnabled, Timeout: cfg.PluginGatewayTimeout, MaxBody: cfg.PluginGatewayMaxBody, Installs: installs}
 	c.registry.Granted = c.access.Channels
 	c.models.Access = c.access.Effective
 	c.catalog.Access = c.access
@@ -271,6 +279,9 @@ func newCore(ctx context.Context, cfg *config.Config) (*core, error) {
 	}
 	c.comm.Ledger = c.ledger
 	c.accounts = &accounts.Service{Pool: pool, S3: s3, Events: pub, Ledger: c.ledger}
+	c.accounts.Lifecycle = func(ctx context.Context, uid uuid.UUID, event string) {
+		c.plugins.EmitUser(ctx, uid, event)
+	}
 	c.groups = &groups.Service{Pool: pool, Registry: c.registry, Users: c.users, Inbox: c.chatAPI,
 		RetentionDays: c.accounts.Retention, DeleteData: c.accounts.DeleteUserData}
 	c.accounts.Groups = c.groups
@@ -492,6 +503,9 @@ type PublicConfig struct {
 	Version       string          `json:"version"`
 	// BootstrapAdminsConfigured lets deploy checks confirm the first administrator.
 	BootstrapAdminsConfigured bool `json:"bootstrapAdminsConfigured"`
+	// FTR.NAB.PLG-0001: plugins available to the signed-in user and the top bar order.
+	Plugins []plugins.PublicPlugin `json:"plugins"`
+	Menu    []plugins.MenuItem     `json:"menu"`
 }
 
 // RunAPI serves the public API (:8080) and the internal API (:8081).
@@ -538,6 +552,9 @@ func RunAPI(ctx context.Context, cfg *config.Config, version string) error {
 				slog.Warn("mark added packages", "profile", m.Name, "err", err)
 			}
 		}
+	}
+	if err := c.plugins.Sync(ctx); err != nil {
+		slog.Error("sync plugins", "err", err)
 	}
 	if err := c.catalog.StarterCatalog(ctx); err != nil {
 		slog.Error("starter catalog", "err", err)
@@ -654,12 +671,22 @@ func RunAPI(ctx context.Context, cfg *config.Config, version string) error {
 	})
 	c.clients.TokenRoute(r)
 	r.Route("/api/v1", func(r chi.Router) {
-		r.Get("/config", func(w http.ResponseWriter, r *http.Request) {
+		r.With(authH.Authenticate).Get("/config", func(w http.ResponseWriter, r *http.Request) {
 			cfg := pubCfg
 			cfg.VoiceStream = c.chatAPI.Dictation(r.Context())
 			cfg.Channels = map[string]bool{}
 			for _, k := range []string{domain.ChannelTelegram, domain.ChannelVKTeams, domain.ChannelEmail} {
 				cfg.Channels[k] = c.registry.Enabled(r.Context(), k)
+			}
+			cfg.Plugins = []plugins.PublicPlugin{}
+			cfg.Menu = []plugins.MenuItem{}
+			if p, _ := httpx.MustPrincipal(r); p != nil {
+				if pl, err := c.plugins.Available(r.Context(), p.UserID); err == nil {
+					cfg.Plugins = pl
+				}
+				if menu, err := c.plugins.Menu(r.Context(), p.UserID); err == nil {
+					cfg.Menu = menu
+				}
 			}
 			httpx.JSON(w, 200, cfg)
 		})
@@ -673,6 +700,7 @@ func RunAPI(ctx context.Context, cfg *config.Config, version string) error {
 				previews.Routes(r)
 				c.memory.Routes(r)
 				c.commAPI(cfg).Routes(r)
+				r.HandleFunc("/plugins/{id}/*", c.plugins.ProxyPublic)
 				c.tasks.Routes(r)
 				c.tasks.MemoryRoutes(r, func(ctx context.Context) error {
 					_, err := c.comm.Allowed(ctx)
@@ -719,6 +747,8 @@ func RunAPI(ctx context.Context, cfg *config.Config, version string) error {
 		c.chanAPI.AdminRoutes(r)
 		c.mail.LogRoute(r)
 		c.accounts.AdminRoutes(r)
+		c.plugins.AdminRoutes(r)
+		r.HandleFunc("/plugins/{id}/*", c.plugins.ProxyAdmin)
 		c.groups.AdminRoutes(r, allowedModel)
 		c.comm.AdminRoutes(r)
 		c.space.AdminRoutes(r)
@@ -757,6 +787,7 @@ func RunAPI(ctx context.Context, cfg *config.Config, version string) error {
 		httpx.Error(w, r, apperr.NotFound("not_found", "not found"))
 	})
 
+	builtin.RegisterProvider(c.plugins.MCPTools)
 	builtin.Register(c.memory.Tools()...)
 	builtin.Register(c.space.Tool())
 	builtin.Register(c.space.SkillTools()...)
@@ -801,6 +832,7 @@ func RunAPI(ctx context.Context, cfg *config.Config, version string) error {
 	c.profiles.InternalRoutes(internal, c.signer)
 	c.services.InternalRoutes(internal, c.signer)
 	c.pkgs.InternalRoutes(internal)
+	c.plugins.InternalRoutes(internal)
 
 	api := &http.Server{Addr: cfg.HTTPAddr, Handler: otelhttp.NewHandler(r, "http"), ReadHeaderTimeout: 15 * time.Second}
 	internalHTTP := &http.Server{Addr: cfg.InternalAddr, Handler: otelhttp.NewHandler(internal, "internal"), ReadHeaderTimeout: 15 * time.Second}
@@ -1015,6 +1047,7 @@ func RunWorker(ctx context.Context, cfg *config.Config) error {
 		}
 	})
 	g.Go(func() error { c.tasks.Run(gctx); return nil })
+	g.Go(func() error { c.plugins.RunJobs(gctx, 5*time.Second); return nil })
 	g.Go(func() error { pods.Run(gctx); return nil }) // one manager of agent pods per instance (advisory lock)
 	if sandboxes != nil {
 		g.Go(func() error { sandboxes.Run(gctx); return nil })

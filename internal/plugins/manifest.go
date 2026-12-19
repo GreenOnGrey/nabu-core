@@ -1,0 +1,159 @@
+// Package plugins is the plugin platform of Nabu (FTR.NAB.PLG-0001):
+// the registry of installed plugins, their manifests, API gateway, MCP tools,
+// jobs and lifecycle notifications.
+package plugins
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+)
+
+// Manifest is what a plugin declares at GET /plugin/manifest.
+type Manifest struct {
+	ID             string      `json:"id"`
+	Name           string      `json:"name"`
+	Version        string      `json:"version"`
+	APIVersion     string      `json:"apiVersion"`
+	MinCoreVersion string      `json:"minCoreVersion,omitempty"`
+	UI             UIManifest  `json:"ui"`
+	MCP            MCPManifest `json:"mcp"`
+	JobKinds       []JobKind   `json:"jobKinds"`
+	Lifecycle      Lifecycle   `json:"lifecycle"`
+	Capabilities   []string    `json:"capabilities,omitempty"`
+}
+
+// UIManifest declares the UI module and its menu sections.
+type UIManifest struct {
+	Entry         string    `json:"entry"`
+	UIKit         string    `json:"uiKit"`
+	Sections      []Section `json:"sections"`
+	AdminSections []Section `json:"adminSections"`
+}
+
+// Section is one item of the top bar or the administration.
+type Section struct {
+	Key      string `json:"key"`
+	Path     string `json:"path,omitempty"`
+	LabelKey string `json:"labelKey"`
+	Icon     string `json:"icon,omitempty"`
+	Order    int    `json:"order,omitempty"`
+}
+
+// MCPManifest is the MCP endpoint of the plugin.
+type MCPManifest struct {
+	URL string `json:"url"`
+}
+
+// JobKind is a kind of job the plugin executes.
+type JobKind struct {
+	Kind        string `json:"kind"`
+	TimeoutSec  int    `json:"timeoutSec,omitempty"`
+	MaxAttempts int    `json:"maxAttempts,omitempty"`
+}
+
+// Lifecycle tells how the plugin handles user data.
+type Lifecycle struct {
+	UserData bool `json:"userData,omitempty"`
+}
+
+// Install is one plugin as the installer declares it.
+type Install struct {
+	ID     string
+	Name   string
+	URL    string
+	Secret string
+}
+
+// Validate checks the manifest rules of FTR.NAB.PLG-0001.
+func (m Manifest) Validate(wantID string) error {
+	if m.ID == "" || m.ID != wantID {
+		return fmt.Errorf("manifest id %q does not match configured id %q", m.ID, wantID)
+	}
+	if m.APIVersion == "" || strings.Split(m.APIVersion, ".")[0] != "1" {
+		return fmt.Errorf("unsupported plugin API version %q", m.APIVersion)
+	}
+	if len(m.UI.Sections)+len(m.UI.AdminSections) == 0 {
+		return errors.New("manifest declares no UI sections")
+	}
+	seen := map[string]bool{}
+	for _, s := range append(append([]Section{}, m.UI.Sections...), m.UI.AdminSections...) {
+		if s.Key == "" || s.LabelKey == "" {
+			return errors.New("a section needs key and labelKey")
+		}
+		if seen[s.Key] {
+			return fmt.Errorf("section %q is declared twice", s.Key)
+		}
+		seen[s.Key] = true
+		if strings.HasPrefix(s.Path, "/") && !strings.HasPrefix(s.Path, "/plugins/") && !strings.HasPrefix(s.Path, "/admin/plugins/") {
+			return fmt.Errorf("section %q has a non-plugin path %q", s.Key, s.Path)
+		}
+	}
+	if m.MCP.URL != "" && strings.Contains(m.MCP.URL, "://") {
+		return errors.New("mcp.url must be a relative path")
+	}
+	return nil
+}
+
+// FetchManifest loads GET <url>/plugin/manifest.
+func FetchManifest(ctx context.Context, client *http.Client, baseURL, wantID string, max int64) (Manifest, error) {
+	var m Manifest
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(baseURL, "/")+"/plugin/manifest", nil)
+	if err != nil {
+		return m, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return m, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return m, fmt.Errorf("manifest: HTTP %d", resp.StatusCode)
+	}
+	if max <= 0 {
+		max = 1 << 20
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, max))
+	if err != nil {
+		return m, err
+	}
+	if err := json.Unmarshal(body, &m); err != nil {
+		return m, fmt.Errorf("manifest JSON: %w", err)
+	}
+	if err := m.Validate(wantID); err != nil {
+		return m, err
+	}
+	return m, nil
+}
+
+func hashSecret(secret string) string {
+	if secret == "" {
+		return ""
+	}
+	h := sha256.Sum256([]byte(secret))
+	return hex.EncodeToString(h[:])
+}
+
+func sameSecret(hash, secret string) bool {
+	if hash == "" || secret == "" {
+		return false
+	}
+	a := []byte(hash)
+	b := []byte(hashSecret(secret))
+	return subtle.ConstantTimeCompare(a, b) == 1
+}
+
+func timeoutOf(d time.Duration) time.Duration {
+	if d <= 0 {
+		return 30 * time.Second
+	}
+	return d
+}

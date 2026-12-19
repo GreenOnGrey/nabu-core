@@ -34,6 +34,7 @@ type Grants struct {
 	DefaultModel *Choice     `json:"defaultModel"`
 	Channels     []string    `json:"channels"`
 	CatalogItems []uuid.UUID `json:"catalogItems"`
+	Plugins      []string    `json:"plugins"`
 }
 
 // Group is a group of users as the administration shows it.
@@ -72,8 +73,8 @@ func scanGroup(row pgx.Row) (*Group, error) {
 }
 
 func (s *Service) grants(ctx context.Context, q Querier, gid uuid.UUID) (*Grants, error) {
-	gr := &Grants{Models: []Choice{}, Channels: []string{}, CatalogItems: []uuid.UUID{}}
-	rows, err := q.Query(ctx, `SELECT kind, connection_id, model, channel, item_id, is_default FROM access_grants WHERE group_id = $1 ORDER BY id`, gid)
+	gr := &Grants{Models: []Choice{}, Channels: []string{}, CatalogItems: []uuid.UUID{}, Plugins: []string{}}
+	rows, err := q.Query(ctx, `SELECT kind, connection_id, model, channel, item_id, plugin_id, is_default FROM access_grants WHERE group_id = $1 ORDER BY id`, gid)
 	if err != nil {
 		return nil, err
 	}
@@ -81,9 +82,9 @@ func (s *Service) grants(ctx context.Context, q Querier, gid uuid.UUID) (*Grants
 	for rows.Next() {
 		var kind string
 		var conn, item *uuid.UUID
-		var model, channel *string
+		var model, channel, plugin *string
 		var def bool
-		if err := rows.Scan(&kind, &conn, &model, &channel, &item, &def); err != nil {
+		if err := rows.Scan(&kind, &conn, &model, &channel, &item, &plugin, &def); err != nil {
 			return nil, err
 		}
 		switch kind {
@@ -97,6 +98,10 @@ func (s *Service) grants(ctx context.Context, q Querier, gid uuid.UUID) (*Grants
 			gr.Channels = append(gr.Channels, *channel)
 		case KindItem:
 			gr.CatalogItems = append(gr.CatalogItems, *item)
+		case KindPlugin:
+			if plugin != nil {
+				gr.Plugins = append(gr.Plugins, *plugin)
+			}
 		}
 	}
 	return gr, rows.Err()
@@ -479,6 +484,14 @@ func writeGrants(ctx context.Context, tx pgx.Tx, id uuid.UUID, g Grants, info Mo
 		if _, err := tx.Exec(ctx, `INSERT INTO access_grants (group_id, kind, item_id) VALUES ($1,'catalog_item',$2) ON CONFLICT DO NOTHING`, id, it); err != nil {
 			if postgres.IsForeignKeyViolation(err) {
 				return apperr.Unprocessable("invalid_grant", "unknown catalog item").With("itemId", it)
+			}
+			return err
+		}
+	}
+	for _, p := range g.Plugins {
+		if _, err := tx.Exec(ctx, `INSERT INTO access_grants (group_id, kind, plugin_id) VALUES ($1,'plugin',$2) ON CONFLICT DO NOTHING`, id, p); err != nil {
+			if postgres.IsForeignKeyViolation(err) {
+				return apperr.Unprocessable("invalid_grant", "unknown plugin").With("pluginId", p)
 			}
 			return err
 		}
