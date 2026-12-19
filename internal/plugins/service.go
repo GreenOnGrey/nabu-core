@@ -49,7 +49,9 @@ type Service struct {
 	SetSource   func(ctx context.Context, item uuid.UUID, adapter *string, commSource *bool) error
 	// TranscribeMeeting calls the recogniser for a plugun meeting recording (FTR.NAB.MEM-0003 R3).
 	TranscribeMeeting func(ctx context.Context, audio io.Reader, filename, language, key string) (*asr.Transcript, error)
-	cache             toolCache
+	// CallSource invokes a source MCP tool of a catalog item with the user's access (FTR.NAB.MEM-0004 R4).
+	CallSource func(ctx context.Context, uid, itemID uuid.UUID, tool string, args json.RawMessage) (string, error)
+	cache      toolCache
 	// OnJobHook is called after a job run for tests/observability.
 	OnJobHook func(ctx context.Context, pluginID, kind string, ok bool)
 }
