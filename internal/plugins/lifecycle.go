@@ -48,6 +48,40 @@ func (s *Service) eventRoutes(r chi.Router) {
 		httpx.JSON(w, 200, map[string]any{"status": status, "purgeAfter": purgeAfter})
 		return nil
 	}))
+	r.Post("/users/emails", h(func(w http.ResponseWriter, r *http.Request) error {
+		var in struct {
+			UserIDs []uuid.UUID `json:"userIds"`
+		}
+		if err := httpx.Decode(r, &in); err != nil {
+			return err
+		}
+		if len(in.UserIDs) > 500 {
+			return apperr.Unprocessable("too_many_users", "at most 500 userIds are allowed")
+		}
+		emails := map[string]string{}
+		if len(in.UserIDs) == 0 {
+			httpx.JSON(w, http.StatusOK, map[string]any{"emails": emails})
+			return nil
+		}
+		rows, err := s.Pool.Query(r.Context(), `SELECT id, COALESCE(email,'') FROM users WHERE id = ANY($1)`, in.UserIDs)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id uuid.UUID
+			var email string
+			if err := rows.Scan(&id, &email); err != nil {
+				return err
+			}
+			emails[id.String()] = email
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		httpx.JSON(w, http.StatusOK, map[string]any{"emails": emails})
+		return nil
+	}))
 	r.Post("/agent-runs", h(func(w http.ResponseWriter, r *http.Request) error {
 		id := chi.URLParam(r, "id")
 		p, err := s.Get(r.Context(), id)
