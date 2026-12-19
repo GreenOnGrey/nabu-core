@@ -65,10 +65,14 @@ type ToolError struct{ Msg string }
 
 func (e *ToolError) Error() string { return e.Msg }
 
+// ToolProvider returns the dynamic tools of a session (plugins, FTR.NAB.PLG-0001 R5).
+type ToolProvider func(ctx context.Context, g Grant) []Tool
+
 // Server serves the tools.
 type Server struct {
-	tools  []Tool
-	signer *jwt.Signer
+	tools     []Tool
+	providers []ToolProvider
+	signer    *jwt.Signer
 	// Allowed reports whether the user may still use the agent (not blocked).
 	Allowed func(ctx context.Context, userID uuid.UUID) bool
 	// ChannelOf is the channel of the conversation's latest user message: the
@@ -79,9 +83,17 @@ type Server struct {
 	Hold func(ctx context.Context, g Grant, tool string, args json.RawMessage) (answer string, held bool)
 }
 
+func (s *Server) toolsFor(ctx context.Context, g Grant) []Tool {
+	out := append([]Tool(nil), s.tools...)
+	for _, p := range s.providers {
+		out = append(out, p(ctx, g)...)
+	}
+	return out
+}
+
 // Execute runs a tool for a grant (a confirmed call, tech §6).
 func (s *Server) Execute(ctx context.Context, g Grant, name string, args json.RawMessage) (string, bool, error) {
-	for _, t := range s.tools {
+	for _, t := range s.toolsFor(ctx, g) {
 		if t.Name == name && t.offered(ctx, g) {
 			out, err := t.Handler(ctx, g, args)
 			if err != nil {
@@ -98,6 +110,9 @@ func NewServer(signer *jwt.Signer) *Server { return &Server{signer: signer} }
 
 // Register adds tools.
 func (s *Server) Register(tools ...Tool) { s.tools = append(s.tools, tools...) }
+
+// RegisterProvider adds a source of dynamic tools (FTR.NAB.PLG-0001 R5).
+func (s *Server) RegisterProvider(p ToolProvider) { s.providers = append(s.providers, p) }
 
 // Tools lists the registered tools.
 func (s *Server) Tools() []Tool { return s.tools }
@@ -192,7 +207,7 @@ func (s *Server) dispatch(ctx context.Context, g Grant, req request) (any, *rpcE
 		return map[string]any{}, nil
 	case "tools/list":
 		list := []map[string]any{}
-		for _, t := range s.tools {
+		for _, t := range s.toolsFor(ctx, g) {
 			if !t.offered(ctx, g) {
 				continue
 			}
@@ -214,7 +229,7 @@ func (s *Server) dispatch(ctx context.Context, g Grant, req request) (any, *rpcE
 		if len(p.Arguments) == 0 {
 			p.Arguments = json.RawMessage("{}")
 		}
-		for _, t := range s.tools {
+		for _, t := range s.toolsFor(ctx, g) {
 			if t.Name != p.Name || !t.offered(ctx, g) {
 				continue
 			}

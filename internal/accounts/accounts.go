@@ -95,7 +95,10 @@ type Service struct {
 	// CloseSessions closes the agent sessions of a user with snapshots.
 	CloseSessions func(ctx context.Context, uid uuid.UUID) error
 	Groups        Groups
-	now           func() time.Time
+	// Lifecycle receives user.archived, user.restored and user.purged for plugins
+	// (FTR.NAB.PLG-0001 R8).
+	Lifecycle func(ctx context.Context, uid uuid.UUID, event string)
+	now       func() time.Time
 }
 
 func (s *Service) clock() time.Time {
@@ -262,6 +265,9 @@ func (s *Service) Archive(ctx context.Context, emails []string, opt ArchiveOptio
 		}
 		if r.Result == NotFound && s.purgedEmail(ctx, email) {
 			r.Result = Purged
+		}
+		if r.Result == Archived && s.Lifecycle != nil && r.UserID != nil {
+			s.Lifecycle(ctx, *r.UserID, "user.archived")
 		}
 		out = append(out, r)
 	}
@@ -593,6 +599,9 @@ func (s *Service) Restore(ctx context.Context, uid uuid.UUID, link *uuid.UUID, b
 	if res == Restored {
 		s.audit(ctx, "account.restore", uid, by.By(), by.ClientID, by.Initiator)
 		s.accessChanged(ctx)
+		if s.Lifecycle != nil {
+			s.Lifecycle(ctx, uid, "user.restored")
+		}
 	}
 	return res, nil
 }
@@ -655,6 +664,9 @@ func (s *Service) Purge(ctx context.Context) (int, error) {
 		for _, a := range list {
 			if err := s.DeleteUserData(ctx, a.id); err != nil {
 				return total, err
+			}
+			if s.Lifecycle != nil {
+				s.Lifecycle(ctx, a.id, "user.purged")
 			}
 			if _, err := s.Pool.Exec(ctx, `INSERT INTO purged_accounts (email) VALUES ($1) ON CONFLICT (email) DO UPDATE SET purged_at = now()`, a.email); err != nil {
 				return total, err

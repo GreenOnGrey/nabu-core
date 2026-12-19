@@ -218,6 +218,20 @@ type Config struct {
 	BootstrapLLMKey  string
 	BootstrapLLMURL  string
 	BootstrapLLMType string
+
+	// FTR.NAB.PLG-0001: installed plugins (the registry entry is put in by the installer).
+	Plugins              []PluginConfig
+	PluginsEnabled       bool
+	PluginGatewayTimeout time.Duration
+	PluginGatewayMaxBody int64
+}
+
+// PluginConfig is one installed plugin as the installer declares it.
+type PluginConfig struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	URL    string `json:"url"`
+	Secret string `json:"secret"`
 }
 
 // envAny reads the first of the variables that is set.
@@ -256,6 +270,19 @@ type BootstrapClient struct {
 	SecretSHA256 string   `json:"secretSha256"`
 	URL          string   `json:"url"`
 	Agents       []string `json:"agents"`
+}
+
+func (p *parser) plugins(k string) []PluginConfig {
+	v := strings.TrimSpace(os.Getenv(k))
+	if v == "" {
+		return nil
+	}
+	var out []PluginConfig
+	if err := json.Unmarshal([]byte(v), &out); err != nil {
+		p.errs = append(p.errs, fmt.Errorf("%s: a JSON array of {id, name, url, secret} is expected: %w", k, err))
+		return nil
+	}
+	return out
 }
 
 func (p *parser) bootstrapClients(k string) []BootstrapClient {
@@ -492,6 +519,8 @@ func Load() (*Config, error) {
 
 		BootstrapLLMKey: os.Getenv("BOOTSTRAP_LLM_API_KEY"), BootstrapLLMURL: env("BOOTSTRAP_LLM_BASE_URL", "https://api.deepseek.com"),
 		BootstrapLLMType: env("BOOTSTRAP_LLM_TYPE", "deepseek"),
+		Plugins:          p.plugins("PLUGINS"), PluginsEnabled: p.bool("PLUGINS_ENABLED", true),
+		PluginGatewayTimeout: p.dur("PLUGIN_GATEWAY_TIMEOUT", "30s"), PluginGatewayMaxBody: p.bytes("PLUGIN_GATEWAY_MAX_BODY", "1MiB"),
 	}
 	if len(c.SandboxPullSecrets) == 0 {
 		c.SandboxPullSecrets = []string{"ghcr-pull"}
