@@ -142,35 +142,11 @@ type Config struct {
 	AuditRetention    time.Duration
 	TopicArchiveAfter time.Duration
 
-	TaskTick        time.Duration
-	TaskRunTimeout  time.Duration
-	TaskMinInterval time.Duration
-	TaskMaxActive   int
-	TaskMaxFailures int
-	// FTR.NAB.CMN-0003 tech §12: the memory of communications.
-	MemoryGraphMaxNodes      int
-	MemoryGraphNodeEdges     int // FTR.NAB.MEM-0001 R24: links of a node in the answer of the graph
-	MemoryGraphMaxEdges      int // and links in all
-	MemoryCollectConcurrency int
-	MemoryBatchThreads       int
-	MemoryRunTimeout         time.Duration
-	MemoryBackfillDays       int
-	MemoryHousekeepingEvery  time.Duration
-	// FTR.NAB.MEM-0001 tech §10: the compaction of the records
-	MemoryCompactEnabled     bool
-	MemoryCompactEvery       time.Duration
-	MemoryCompactConcurrency int
-	MemoryCompactGroups      int
-	MemoryCompactTimeout     time.Duration
-	MemoryCompactMaxKey      int
-	MemoryBackfillPoolShare  float64
-	MemoryEmbedBatch         int
-	MemoryGmailOverlap       time.Duration
-	// FTR.NAB.ADM-0001 tech §6: the source VK WorkSpace.
-	MemoryVKOverlap   time.Duration
-	MemoryVKChatLimit int
-	// MemoryAgentAddr is the pool of the collector agent (agent-memory); empty — the common pool.
-	MemoryAgentAddr   string
+	TaskTick          time.Duration
+	TaskRunTimeout    time.Duration
+	TaskMinInterval   time.Duration
+	TaskMaxActive     int
+	TaskMaxFailures   int
 	TaskCatchupWindow time.Duration
 	DefaultTimezone   string
 	DefaultLanguage   string
@@ -477,22 +453,6 @@ func Load() (*Config, error) {
 
 		TaskTick: p.dur("TASK_TICK", "15s"), TaskRunTimeout: p.dur("TASK_RUN_TIMEOUT", "30m"),
 		TaskMinInterval: p.dur("TASK_MIN_INTERVAL", "15m"), TaskMaxActive: p.int("TASK_MAX_ACTIVE", 20),
-		MemoryGraphMaxNodes:      p.int("MEMORY_GRAPH_MAX_NODES", 150),
-		MemoryGraphNodeEdges:     p.int("MEMORY_GRAPH_NODE_EDGES", 8),
-		MemoryGraphMaxEdges:      p.int("MEMORY_GRAPH_MAX_EDGES", 600),
-		MemoryCollectConcurrency: p.int("MEMORY_COLLECT_CONCURRENCY", 40), MemoryBatchThreads: p.int("MEMORY_BATCH_THREADS", 8),
-		MemoryRunTimeout: p.dur("MEMORY_RUN_TIMEOUT", "20m"), MemoryBackfillDays: p.int("MEMORY_BACKFILL_DAYS", 30),
-		MemoryHousekeepingEvery:  p.dur("MEMORY_HOUSEKEEPING_EVERY", "10m"),
-		MemoryCompactEnabled:     p.bool("MEMORY_COMPACT_ENABLED", true),
-		MemoryCompactEvery:       p.dur("MEMORY_COMPACT_EVERY", "10m"),
-		MemoryCompactConcurrency: p.int("MEMORY_COMPACT_CONCURRENCY", 4),
-		MemoryCompactGroups:      p.int("MEMORY_COMPACT_GROUPS", 20),
-		MemoryCompactTimeout:     p.dur("MEMORY_COMPACT_TIMEOUT", "20m"),
-		MemoryCompactMaxKey:      p.int("MEMORY_COMPACT_MAX_KEY_MESSAGES", 20),
-		MemoryBackfillPoolShare:  p.float("MEMORY_BACKFILL_POOL_SHARE", 0.3), MemoryEmbedBatch: p.int("MEMORY_EMBED_BATCH", 64),
-		MemoryGmailOverlap: p.dur("MEMORY_GMAIL_OVERLAP", "24h"),
-		MemoryVKOverlap:    p.dur("MEMORY_VK_OVERLAP", "1h"), MemoryVKChatLimit: p.int("MEMORY_VK_CHAT_LIMIT", 1000),
-		MemoryAgentAddr: strings.TrimRight(os.Getenv("MEMORY_AGENT_ADDR"), "/"),
 		TaskMaxFailures: p.int("TASK_MAX_FAILURES", 3), TaskCatchupWindow: p.dur("TASK_CATCHUP_WINDOW", "1h"),
 		DefaultTimezone: env("DEFAULT_TIMEZONE", "Europe/Moscow"), DefaultLanguage: env("DEFAULT_LANGUAGE", "en"),
 

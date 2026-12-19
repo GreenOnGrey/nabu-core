@@ -178,10 +178,6 @@ func (e *Engine) groupRequest(ctx context.Context, u *users.User, ga *groups.Age
 	if err != nil {
 		return nil, err
 	}
-	mem, err := e.Memory.ForInstructions(ctx, u.ID)
-	if err != nil {
-		return nil, err
-	}
 	convStr := ""
 	if conv != uuid.Nil {
 		convStr = conv.String()
@@ -223,7 +219,7 @@ func (e *Engine) groupRequest(ctx context.Context, u *users.User, ga *groups.Age
 	if ga.Owner != nil {
 		ownerEmail = ga.Owner.Email
 	}
-	p := Persona{User: u, Agent: users.Agent{Name: ga.Name, Tone: ga.Tone}, Memory: mem, Spaces: e.Space.Enabled, Now: time.Now(), Catalog: titles,
+	p := Persona{User: u, Agent: users.Agent{Name: ga.Name, Tone: ga.Tone}, Spaces: e.Space.Enabled, Now: time.Now(), Catalog: titles,
 		Documents: cat.Documents,
 		Group:     &GroupInfo{Title: ga.ChatTitle, Channel: ga.Channel, Owner: ownerEmail}}
 	req.SystemAppend = p.Instructions()

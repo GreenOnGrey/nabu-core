@@ -70,45 +70,10 @@ var (
 	TaskRuns = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "nabu_task_runs_total", Help: "Scheduled task runs by result.",
 	}, []string{"result"})
-	// FTR.NAB.CMN-0003 arch §9: the memory of communications.
-	MemoryMaskedSecrets = prometheus.NewCounter(prometheus.CounterOpts{
-		Name: "nabu_memory_masked_secrets_total", Help: "Secrets masked in the notes and commitments the collector saved.",
-	})
-	MemoryDeniedTools = prometheus.NewCounter(prometheus.CounterOpts{
-		Name: "nabu_memory_denied_tools_total", Help: "Tool calls of collector runs refused by the built-in MCP or the MCP proxy.",
-	})
-	// FTR.NAB.CMN-0001 R28: every failed tool of a collector run by tool and reason (a refusal code, a class, or
-	// the kind of a transport failure).
-	MemoryToolErrors = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name: "nabu_memory_tool_errors_total", Help: "Failed tool calls of collector runs by tool and reason.",
-	}, []string{"tool", "reason"})
-	MemoryCollect = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name: "nabu_memory_collect_runs_total", Help: "Runs of the collection of communications by result.",
-	}, []string{"result"})
-	MemoryCollectSeconds = prometheus.NewHistogram(prometheus.HistogramOpts{
-		Name: "nabu_memory_collect_seconds", Help: "Duration of a run of the collector agent over a batch.",
-		Buckets: []float64{5, 15, 30, 60, 120, 300, 600},
-	})
-	MemoryEmbedPending = prometheus.NewGauge(prometheus.GaugeOpts{
-		Name: "nabu_memory_embed_pending", Help: "Notes waiting for a vector of the current model of embeddings.",
-	})
-	MemoryDigests = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name: "nabu_memory_digests_total", Help: "Digests of commitments by period and result.",
-	}, []string{"period", "result"})
-	MemorySearch = prometheus.NewHistogramVec(prometheus.HistogramOpts{
-		Name: "nabu_memory_search_seconds", Help: "Duration of the search, the table and the graph of communications.",
-		Buckets: []float64{.01, .025, .05, .1, .25, .5, 1, 2, 3, 5},
-	}, []string{"kind"})
 	// FTR.NAB.ADM-0001 arch §7: the OAuth of MCP and the source VK WorkSpace.
 	MCPOAuthRegister = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "nabu_mcp_oauth_register_total", Help: "Registrations of the client of Nabu at the authorization servers of MCP by result.",
 	}, []string{"result"})
-	MemoryVKTruncated = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name: "nabu_memory_vk_truncated_messages_total", Help: "Chats of VK Teams where a run of the collection stopped at the limit of messages.",
-	}, []string{"source"})
-	MemoryVKReadCursorFallback = prometheus.NewCounter(prometheus.CounterOpts{
-		Name: "nabu_memory_vk_read_cursor_fallback_total", Help: "Reads of a chat day of VK Teams by the collector without the cursor of the batch.",
-	})
 	ServiceRuns = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "nabu_service_agent_runs_total", Help: "Service agent runs by agent and result.",
 	}, []string{"agent", "result"})
@@ -196,8 +161,7 @@ func init() {
 		HTTPRequests, HTTPDuration, KafkaLag, KafkaDropped, AgentSessions, AgentProcessStarts, SubagentRuns, SubagentDuration, SubagentRejected, AgentStalls, LLMRequests, LLMErrors, LLMTokens, LLMCost,
 		Turns, WorkspaceConnections, WorkspaceCalls, Sandboxes, TaskRuns, ServiceRuns, ChannelMessages,
 		ChannelInbound, ChannelOutbound, EmailAuthRejected, IMAPConnected, VKTeamsPollLag, PendingConfirmations, Users, PurgeDeleted,
-		MemoryMaskedSecrets, MemoryDeniedTools, MemoryToolErrors, MemoryDigests, MemorySearch, MemoryCollect, MemoryCollectSeconds, MemoryEmbedPending,
-		MCPOAuthRegister, MemoryVKTruncated, MemoryVKReadCursorFallback)
+		MCPOAuthRegister)
 }
 
 // FTR.NAB.CMN-0006 tech §3.7: calls of tools of catalog MCP servers through

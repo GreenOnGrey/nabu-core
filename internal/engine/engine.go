@@ -28,11 +28,9 @@ import (
 	"github.com/GreenOnGrey/nabu-core/internal/catalog"
 	"github.com/GreenOnGrey/nabu-core/internal/channels"
 	"github.com/GreenOnGrey/nabu-core/internal/chat"
-	"github.com/GreenOnGrey/nabu-core/internal/comm"
 	"github.com/GreenOnGrey/nabu-core/internal/domain"
 	"github.com/GreenOnGrey/nabu-core/internal/groups"
 	"github.com/GreenOnGrey/nabu-core/internal/ledger"
-	"github.com/GreenOnGrey/nabu-core/internal/memory"
 	"github.com/GreenOnGrey/nabu-core/internal/models"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/agent"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/events"
@@ -77,30 +75,19 @@ type Config struct {
 
 // Engine runs agents.
 type Engine struct {
-	// levelsAt is when MemoryHousekeeping last wrote the snapshot of the records by level (FTR.NAB.MEM-0001 R26).
-	levelsAt time.Time
-	Cfg      Config
-	Pool     *pgxpool.Pool
-	Op       Operator
+	Cfg  Config
+	Pool *pgxpool.Pool
+	Op   Operator
 	// Pods gives the pod of an owner for a turn of a conversation or a task
 	// (FTR.NAB.CMN-0004); nil runs everything in Op.
-	Pods    *agentpods.Manager
-	Users   *users.Repo
-	Chat    *chat.Store
-	Models  *models.Service
-	Catalog *catalog.Service
-	Memory  *memory.Service
-	Tasks   *tasks.Service
-	// FTR.NAB.CMN-0003: the memory of communications — the store the digests
-	// read and the collector of "Collecting communications"; nil switches them off.
-	Comm      *comm.Service
-	Collector Collector
-	// MemoryOp is the pool of the collector agent (agent-memory, arch §3.4);
-	// nil runs it in Op.
-	MemoryOp   Operator
-	CollectCfg CollectConfig
-	Space      *space.Service
-	Sandboxes  *space.Sandboxes
+	Pods      *agentpods.Manager
+	Users     *users.Repo
+	Chat      *chat.Store
+	Models    *models.Service
+	Catalog   *catalog.Service
+	Tasks     *tasks.Service
+	Space     *space.Service
+	Sandboxes *space.Sandboxes
 	// Files waits for a file of the space in the working copy of the sandbox: a file
 	// of a message must be there before the turn starts (FTR.NAB.CMN-0001 SPC-09);
 	// nil — the turn does not wait.
@@ -122,9 +109,6 @@ type Engine struct {
 	Connected func(ctx context.Context, workspaceID string) bool
 
 	locks sync.Map // conversation → *sync.Mutex
-
-	backfillRunning atomic.Int32  // batches of first collections running now
-	BackfillWait    time.Duration // how long a history batch waits before it is queued again (5s)
 }
 
 const tokenTTL = 24 * time.Hour
@@ -173,10 +157,6 @@ func (e *Engine) personalRequest(ctx context.Context, u *users.User, conv uuid.U
 		conn, mid = &override.ConnectionID, &override.Model
 	}
 	model, key, err := e.Models.ResolveUser(ctx, u.ID, conn, mid) // FTR.NAB.CMN-0007 R8
-	if err != nil {
-		return nil, err
-	}
-	mem, err := e.Memory.ForInstructions(ctx, u.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -229,7 +209,7 @@ func (e *Engine) personalRequest(ctx context.Context, u *users.User, conv uuid.U
 			Note: "The working directory is the user's personal space in Nabu: files persist between conversations and the user sees them in the Space section. Paths are relative to its root. " + SpaceNote + e.Sandboxes.ProxyNote(ctx, u.ID), Root: space.SandboxRoot}
 	}
 	req.Subagents = e.Cfg.Subagents // FTR.NAB.CMN-0009 tech §2.1
-	p := Persona{User: u, Agent: ag, Memory: mem, Spaces: e.Space.Enabled, Now: time.Now(), Catalog: titles, Documents: cat.Documents}
+	p := Persona{User: u, Agent: ag, Spaces: e.Space.Enabled, Now: time.Now(), Catalog: titles, Documents: cat.Documents}
 	req.SystemAppend = p.Instructions()
 	if card != "" {
 		req.SystemAppend += "\n\n" + card

@@ -40,7 +40,7 @@ const (
 )
 
 // AllTopics lists every topic of Nabu.
-var AllTopics = []string{TopicInbound, TopicOutbound, TopicTaskRun, TopicRuns, TopicMemoryCollect, TopicMemoryMeeting}
+var AllTopics = []string{TopicInbound, TopicOutbound, TopicTaskRun, TopicRuns}
 
 // Publisher publishes keyed messages.
 type Publisher interface {

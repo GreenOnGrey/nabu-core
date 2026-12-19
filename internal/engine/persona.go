@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/GreenOnGrey/nabu-core/internal/domain"
-	"github.com/GreenOnGrey/nabu-core/internal/memory"
 	"github.com/GreenOnGrey/nabu-core/internal/users"
 )
 
@@ -29,7 +28,6 @@ var tones = map[string]string{
 type Persona struct {
 	User    *users.User
 	Agent   users.Agent
-	Memory  []memory.Record
 	Spaces  bool
 	Now     time.Time
 	Catalog []string // titles of the connected tools
@@ -44,10 +42,10 @@ type GroupInfo struct {
 	Title, Channel, Owner string
 }
 
-// Hash changes when the instructions must change: the profile or the memory.
+// Hash changes when the instructions must change: the profile and the tools.
 func (p Persona) Hash() string {
 	h := sha256.New()
-	fmt.Fprintf(h, "%s|%s|%s|%s|%s|%v|%v", p.Agent.Name, p.Agent.Tone, p.User.Timezone, p.User.Language, memory.Hash(p.Memory), p.Catalog, p.Documents)
+	fmt.Fprintf(h, "%s|%s|%s|%s|%v|%v", p.Agent.Name, p.Agent.Tone, p.User.Timezone, p.User.Language, p.Catalog, p.Documents)
 	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 
@@ -85,7 +83,6 @@ func (p Persona) Instructions() string {
 	if len(p.Catalog) > 0 {
 		b.WriteString("Tools the user connected: " + strings.Join(p.Catalog, "; ") + ". You act in these systems on behalf of the user, with the user's rights.\n")
 	}
-	b.WriteString(profileBlock(p))
 	// Repeated last: after long tool output in another language models drift
 	// from the rule given at the top (FTR.NAB.CMN-0001 tech, decision 22).
 	b.WriteString("\n" + LanguageRule + "\n")
@@ -121,33 +118,14 @@ func (p Persona) groupInstructions() string {
 	if len(p.Catalog) > 0 {
 		b.WriteString("Platform tools: " + strings.Join(p.Catalog, "; ") + ". They work with platform credentials, the same for every member.\n")
 	}
-	b.WriteString(strings.Replace(profileBlock(p), "The user's memory", "The memory of the group", 2))
-	return b.String()
-}
-
-func profileBlock(p Persona) string {
-	var b strings.Builder
-	if len(p.Memory) == 0 {
-		b.WriteString("\nThe user's memory is empty.\n")
-		return b.String()
-	}
-	b.WriteString("\nThe user's memory (facts saved earlier; use them, do not repeat them back unless asked):\n")
-	for _, r := range p.Memory {
-		pin := ""
-		if r.Pinned {
-			pin = " (pinned)"
-		}
-		fmt.Fprintf(&b, "- [%s]%s %s\n", r.ID, pin, oneLine(r.Text))
-	}
 	return b.String()
 }
 
 // Update is prepended to the next prompt of an open session when the
-// profile or the memory changed (memory deleted on the site stops being used
-// from the next message: MEM-02).
+// profile changed (CONV-01).
 func (p Persona) Update() string {
-	return "[Nabu: your profile or the user's memory changed. From now on your name is " + p.Agent.Name + " and your tone is " +
-		tones[p.Agent.Tone] + ". Forget memory records not listed below." + profileBlock(p) + "]"
+	return "[Nabu: your profile changed. From now on your name is " + p.Agent.Name + " and your tone is " +
+		tones[p.Agent.Tone] + ".]"
 }
 
 func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }

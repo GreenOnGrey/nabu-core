@@ -25,7 +25,6 @@ import (
 
 	"github.com/GreenOnGrey/nabu-core/internal/apperr"
 	"github.com/GreenOnGrey/nabu-core/internal/catalog"
-	"github.com/GreenOnGrey/nabu-core/internal/comm"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/agent"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/crypto"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/jwt"
@@ -499,61 +498,6 @@ func TestMCPProxyHoldAndMetrics(t *testing.T) {
 		t.Fatal("OBS-01: denied is counted")
 	}
 
-	// GML-09: an item marked as a source of communications needs the tools of
-	// its adapter among the allowed ones
-	pmode := "personal"
-	gi, err := cat.Save(ctx, nil, catalog.Input{Type: "mcp", Name: "gmail-src", Source: &catalog.Source{Kind: "url", URL: mcpSrv.URL},
-		Mode: &pmode, PersonalAuth: &catalog.PersonalAuth{Kind: "token"}, Published: ptr(true)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	gmailTools, _ := json.Marshal([]agent.MCPTool{{Name: "search_threads", ReadOnly: true}, {Name: "get_thread", ReadOnly: true}})
-	if _, err := pool.Exec(ctx, `UPDATE catalog_items SET tools = $2, allowed_tools = '["search_threads"]' WHERE id = $1`, gi.ID, gmailTools); err != nil {
-		t.Fatal(err)
-	}
-	cs := &comm.Service{Pool: pool}
-	adapter, yes := "gmail", true
-	if err := cs.SetSource(ctx, gi.ID, &adapter, &yes); !hasCode(err, "comm_source_tools_missing") {
-		t.Fatalf("GML-09: %v", err)
-	}
-	if _, err := pool.Exec(ctx, `UPDATE catalog_items SET allowed_tools = '["search_threads","get_thread"]' WHERE id = $1`, gi.ID); err != nil {
-		t.Fatal(err)
-	}
-	if err := cs.SetSource(ctx, gi.ID, &adapter, &yes); err != nil {
-		t.Fatalf("GML-09: allowed: %v", err)
-	}
-
-	// YML-13: a mailbox over imap-mcp is a source through the adapter "mail";
-	// the source is named by the item
-	title := "Яндекс Почта"
-	yi, err := cat.Save(ctx, nil, catalog.Input{Type: "mcp", Name: "yandex-mail-src", Title: &title, Source: &catalog.Source{Kind: "url", URL: mcpSrv.URL},
-		Mode: &pmode, PersonalAuth: &catalog.PersonalAuth{Kind: "oauth", AuthorizeURL: "https://oauth.yandex.ru/authorize",
-			TokenURL: "https://oauth.yandex.ru/token", ClientID: "c"}, Published: ptr(true)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	mailTools, _ := json.Marshal([]agent.MCPTool{{Name: "list_folders", ReadOnly: true}, {Name: "search_messages", ReadOnly: true},
-		{Name: "read_message", ReadOnly: true}, {Name: "read_thread", ReadOnly: true}})
-	if _, err := pool.Exec(ctx, `UPDATE catalog_items SET tools = $2 WHERE id = $1`, yi.ID, mailTools); err != nil {
-		t.Fatal(err)
-	}
-	mail := "mail"
-	if err := cs.SetSource(ctx, yi.ID, &mail, &yes); err != nil {
-		t.Fatalf("YML-13: %v", err)
-	}
-	srcs, err := cs.Sources(ctx, uid)
-	if err != nil {
-		t.Fatal(err)
-	}
-	found := false
-	for _, src := range srcs {
-		if src.ItemID == yi.ID {
-			found = src.Source == "mail" && src.Title == "Яндекс Почта"
-		}
-	}
-	if !found {
-		t.Fatalf("YML-13: sources %+v", srcs)
-	}
 }
 
 // proxyCalls sums nabu_mcp_proxy_calls_total of an item; tool and result

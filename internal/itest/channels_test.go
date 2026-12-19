@@ -444,7 +444,6 @@ func TestTelegramBotAndGroups(t *testing.T) {
 		t.Fatalf("owner: %v", err)
 	}
 	// GR-10: removed and added again by the same owner — the data return
-	_, _ = pool.Exec(ctx, `INSERT INTO memories (user_id, text, source) VALUES ($1,'Релизы по четвергам','agent')`, *ga.DataUserID)
 	wh.Handle(ctx, added(-500, 9001, "left"))
 	ga, _ = gs.ByChat(ctx, domain.ChannelTelegram, "-500")
 	if ga.Status != groups.Removed || ga.DataUntil == nil || time.Until(*ga.DataUntil) < 179*24*time.Hour {
@@ -453,10 +452,8 @@ func TestTelegramBotAndGroups(t *testing.T) {
 	dataUser := *ga.DataUserID
 	wh.Handle(ctx, added(-500, 9001, "member"))
 	ga, _ = gs.ByChat(ctx, domain.ChannelTelegram, "-500")
-	var n int
-	_ = pool.QueryRow(ctx, `SELECT count(*) FROM memories WHERE user_id = $1`, dataUser).Scan(&n)
-	if ga.Status != groups.Active || *ga.DataUserID != dataUser || n != 1 || ga.Name != "Платон" {
-		t.Fatalf("GR-10: %+v %d", ga, n)
+	if ga.Status != groups.Active || *ga.DataUserID != dataUser || ga.Name != "Платон" {
+		t.Fatalf("GR-10: %+v", ga)
 	}
 	// an agent switched off by an administrator stays off: neither a change of
 	// the bot's rights nor its return to the chat switches it on
@@ -492,6 +489,7 @@ func TestTelegramBotAndGroups(t *testing.T) {
 	if _, err := acc.Purge(ctx); err != nil {
 		t.Fatal(err)
 	}
+	var n int
 	_ = pool.QueryRow(ctx, `SELECT count(*) FROM users WHERE id = $1`, dataUser).Scan(&n)
 	if again, _ := gs.ByChat(ctx, domain.ChannelTelegram, "-500"); again != nil || n != 0 || len(s3.m) != 0 {
 		t.Fatalf("GR-11: %v %d %v", again, n, s3.m)
@@ -569,7 +567,6 @@ func TestAccounts(t *testing.T) {
 			t.Fatal("group")
 		}
 	}
-	_, _ = pool.Exec(ctx, `INSERT INTO memories (user_id, text, source) VALUES ($1,'Любит отчёты по понедельникам','agent')`, uid)
 	store := &chat.Store{Pool: pool}
 	main, _ := store.Main(ctx, uid)
 	if _, err := store.AddUser(ctx, main.ID, "привет", "web", nil, nil); err != nil {
@@ -637,11 +634,10 @@ func TestAccounts(t *testing.T) {
 	_ = pool.QueryRow(ctx, `SELECT count(*) FROM user_connections WHERE user_id = $1`, uid).Scan(&n)
 	_, bound, _ := keys.UserOf(ctx, 7001)
 	hasKey, _ := keys.HasKey(ctx, uid)
-	var mems, msgs int
-	_ = pool.QueryRow(ctx, `SELECT count(*) FROM memories WHERE user_id = $1`, uid).Scan(&mems)
+	var msgs int
 	_ = pool.QueryRow(ctx, `SELECT count(*) FROM messages WHERE conversation_id = $1`, main.ID).Scan(&msgs)
-	if tk.Status != "paused" || n != 0 || bound || hasKey || mems != 1 || msgs != 1 || len(s3.m) != 4 {
-		t.Fatalf("AR-01: %s %d %v %v %d %d %d", tk.Status, n, bound, hasKey, mems, msgs, len(s3.m))
+	if tk.Status != "paused" || n != 0 || bound || hasKey || msgs != 1 || len(s3.m) != 4 {
+		t.Fatalf("AR-01: %s %d %v %v %d %d", tk.Status, n, bound, hasKey, msgs, len(s3.m))
 	}
 	// AR-03: group agents go to the administrator
 	for _, a := range mustList(t, gs) {
@@ -689,7 +685,7 @@ func TestAccounts(t *testing.T) {
 	// AR-08: tasks stay paused; Telegram and personal accesses do not return
 	tk, _ = ts.Get(ctx, uid, task.ID)
 	_, bound, _ = keys.UserOf(ctx, 7001)
-	if tk.Status != "paused" || bound || mems != 1 {
+	if tk.Status != "paused" || bound || msgs != 1 {
 		t.Fatalf("AR-08: %s %v", tk.Status, bound)
 	}
 	if res, _ := acc.Restore(ctx, uid, nil, false, admin); res != accounts.AlreadyActive {

@@ -44,9 +44,6 @@ type Service struct {
 	// PostMessage posts a message on behalf of a plugin to the user's main conversation
 	// (FTR.NAB.MEM-0004 digest delivery).
 	PostMessage func(ctx context.Context, uid uuid.UUID, title, text string, card json.RawMessage) error
-	// ListSources/SetSource proxy the catalog sources of communications for plugins (FTR.NAB.MEM-0004 R9).
-	ListSources func(ctx context.Context) (any, error)
-	SetSource   func(ctx context.Context, item uuid.UUID, adapter *string, commSource *bool) error
 	// TranscribeMeeting calls the recogniser for a plugun meeting recording (FTR.NAB.MEM-0003 R3).
 	TranscribeMeeting func(ctx context.Context, audio io.Reader, filename, language, key string) (*asr.Transcript, error)
 	// CallSource invokes a source MCP tool of a catalog item with the user's access (FTR.NAB.MEM-0004 R4).
@@ -370,10 +367,9 @@ func (s *Service) Menu(ctx context.Context, uid uuid.UUID) ([]MenuItem, error) {
 		byID[p.ID] = p
 	}
 	items := map[string]MenuItem{
-		"chat":   {Key: "chat", Href: "/", LabelKey: "nav.chat", Kind: "core"},
-		"memory": {Key: "memory", Href: "/memory", LabelKey: "nav.memory", Kind: "core"},
-		"space":  {Key: "space", Href: "/space", LabelKey: "nav.space", Kind: "core"},
-		"tasks":  {Key: "tasks", Href: "/tasks", LabelKey: "nav.tasks", Kind: "core"},
+		"chat":  {Key: "chat", Href: "/", LabelKey: "nav.chat", Kind: "core"},
+		"space": {Key: "space", Href: "/space", LabelKey: "nav.space", Kind: "core"},
+		"tasks": {Key: "tasks", Href: "/tasks", LabelKey: "nav.tasks", Kind: "core"},
 	}
 	// The memory plugin previously occupied the second position; new plugin
 	// sections are appended in manifest order unless the administrator orders them.
@@ -407,8 +403,13 @@ func (s *Service) Menu(ctx context.Context, uid uuid.UUID) ([]MenuItem, error) {
 			seen[k] = true
 		}
 	}
-	for _, k := range []string{"chat", "memory", "space", "tasks"} {
-		if !seen[k] {
+	coreOrder := []string{"chat"}
+	if _, ok := items["plugin:memory:memory"]; ok {
+		coreOrder = append(coreOrder, "plugin:memory:memory")
+	}
+	coreOrder = append(coreOrder, "space", "tasks")
+	for _, k := range coreOrder {
+		if _, ok := items[k]; ok && !seen[k] {
 			ordered = append(ordered, k)
 			seen[k] = true
 		}
@@ -436,7 +437,6 @@ func (s *Service) MenuSettings(ctx context.Context) ([]MenuItem, error) {
 	}
 	items := []MenuItem{
 		{Key: "chat", Href: "/", LabelKey: "nav.chat", Kind: "core"},
-		{Key: "memory", Href: "/memory", LabelKey: "nav.memory", Kind: "core"},
 		{Key: "space", Href: "/space", LabelKey: "nav.space", Kind: "core"},
 		{Key: "tasks", Href: "/tasks", LabelKey: "nav.tasks", Kind: "core"},
 	}
@@ -466,9 +466,21 @@ func (s *Service) MenuSettings(ctx context.Context) ([]MenuItem, error) {
 			seen[k] = true
 		}
 	}
+	defaultKeys := []string{"chat"}
+	if _, ok := byKey["plugin:memory:memory"]; ok {
+		defaultKeys = append(defaultKeys, "plugin:memory:memory")
+	}
+	defaultKeys = append(defaultKeys, "space", "tasks")
+	for _, k := range defaultKeys {
+		if it, ok := byKey[k]; ok && !seen[k] {
+			out = append(out, it)
+			seen[k] = true
+		}
+	}
 	for _, it := range items {
 		if !seen[it.Key] {
 			out = append(out, it)
+			seen[it.Key] = true
 		}
 	}
 	return out, nil

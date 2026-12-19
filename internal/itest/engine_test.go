@@ -21,7 +21,6 @@ import (
 	"github.com/GreenOnGrey/nabu-core/internal/clients"
 	"github.com/GreenOnGrey/nabu-core/internal/engine"
 	"github.com/GreenOnGrey/nabu-core/internal/ledger"
-	"github.com/GreenOnGrey/nabu-core/internal/memory"
 	"github.com/GreenOnGrey/nabu-core/internal/models"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/agent"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/agent/fakellm"
@@ -93,7 +92,7 @@ func TestEngineWithPi(t *testing.T) {
 			return &fakellm.Reply{Text: "Nothing is done: the search keeps finding nothing."}
 		}
 		if strings.Contains(last, "keep searching") {
-			return &fakellm.Reply{ToolCalls: []fakellm.ToolCall{{Name: toolNamed(r, "memory_search"), Args: map[string]any{"query": "no-such-words"}}}}
+			return &fakellm.Reply{ToolCalls: []fakellm.ToolCall{{Name: toolNamed(r, "space_info"), Args: map[string]any{"query": "no-such-words"}}}}
 		}
 		if strings.Contains(last, "run of the scheduled task") {
 			if r.ToolResults() == 0 {
@@ -103,15 +102,6 @@ func TestEngineWithPi(t *testing.T) {
 				return &fakellm.Reply{Text: "no task_result tool: " + strings.Join(r.ToolNames(), ",")}
 			}
 			return &fakellm.Reply{Text: "done"}
-		}
-		if strings.Contains(last, "remember") && r.ToolResults() == 0 {
-			if n := toolNamed(r, "memory_save"); n != "" {
-				return &fakellm.Reply{ToolCalls: []fakellm.ToolCall{{Name: n, Args: map[string]any{"text": "Prefers green tea"}}}}
-			}
-			return &fakellm.Reply{Text: "no memory tool: " + strings.Join(r.ToolNames(), ",")}
-		}
-		if strings.Contains(last, "remember") {
-			return &fakellm.Reply{Text: "Saved to memory."}
 		}
 		return nil // echo
 	}}
@@ -139,14 +129,12 @@ func TestEngineWithPi(t *testing.T) {
 	if _, err := ms.PutPersonal(ctx, models.PersonalModels{Default: &models.Choice{ConnectionID: conn.ID, Model: "fake-1"}}); err != nil {
 		t.Fatal(err)
 	}
-	memSvc := &memory.Service{Pool: pool, Events: hub}
 	taskSvc := &tasks.Service{Pool: pool, Events: hub, Bus: b, Rules: tasks.Rules{MinInterval: 15 * time.Minute, MaxActive: 20},
 		Catchup: time.Hour, Tick: time.Second, MaxFailures: 3, DefaultTimezone: "UTC"}
 	spaceSvc := &space.Service{Pool: pool, S3: s3, Signer: signer, Events: hub, Quota: 1 << 20, MaxFile: 1 << 20}
 	store := &chat.Store{Pool: pool}
 
 	builtin := mcp.NewServer(signer)
-	builtin.Register(memSvc.Tools()...)
 	builtin.Register(spaceSvc.Tool())
 	builtin.Register(taskSvc.Tools()...)
 	builtin.ChannelOf = store.LastUserChannel
@@ -161,7 +149,7 @@ func TestEngineWithPi(t *testing.T) {
 			StallDetector: true, StallRepeatLimit: 5, StallErrorLimit: 5, StallWrapupTimeout: 30 * time.Second},
 		Pool: pool, Op: &agent.Client{BaseURL: osrv.URL, Token: "svc"}, Users: repo(), Chat: store, Models: ms,
 		Catalog: &catalog.Service{Pool: pool, Box: box, Signer: signer, InternalURL: isrv.URL, S3: s3},
-		Memory:  memSvc, Tasks: taskSvc, Space: spaceSvc, Services: svcSvc, Ledger: &ledger.Ledger{Pool: pool},
+		Tasks:   taskSvc, Space: spaceSvc, Services: svcSvc, Ledger: &ledger.Ledger{Pool: pool},
 		Signer: signer, S3: s3, Events: hub, Bus: b, Adapters: map[string]channels.Adapter{},
 		Registry: &channels.Registry{Pool: pool, Box: box}, Keys: &channels.Keys{Pool: pool, Pepper: key},
 	}
@@ -182,67 +170,6 @@ func TestEngineWithPi(t *testing.T) {
 		}
 		h, _ := store.History(ctx, main.ID, 1)
 		return &h[0]
-	}
-
-	// 1. MEM-01, AUD-01: the agent saves a fact with memory_save; the step is in the answer.
-	a := turn("please remember that I like green tea")
-	if a.Status != "done" || a.Text != "Saved to memory." {
-		t.Fatalf("answer %+v", a)
-	}
-	if len(a.ToolSteps) != 1 || a.ToolSteps[0].Server != "nabu" || a.ToolSteps[0].Tool != "memory_save" || a.ToolSteps[0].Status != "done" {
-		t.Fatalf("steps %+v", a.ToolSteps)
-	}
-	recs, _ := memSvc.ForInstructions(ctx, uid)
-	if len(recs) != 1 || recs[0].Source != "agent" || recs[0].Text != "Prefers green tea" {
-		t.Fatalf("memory %+v", recs)
-	}
-	var audits, usage int
-	_ = pool.QueryRow(ctx, `SELECT count(*) FROM audit WHERE user_id = $1 AND tool = 'memory_save' AND result = 'ok'`, uid).Scan(&audits)
-	_ = pool.QueryRow(ctx, `SELECT count(*) FROM usage WHERE user_id = $1`, uid).Scan(&usage)
-	if audits != 1 || usage == 0 {
-		t.Fatalf("audit %d usage %d", audits, usage)
-	}
-	// CONV-07: the snapshot of the session is in S3.
-	if _, ok := s3.m["sessions/"+main.ID.String()+".jsonl"]; !ok {
-		t.Fatal("no session snapshot")
-	}
-	ts := strings.Join(hub.types(), ",")
-	for _, want := range []string{"message.created", "message.delta", "tool.step", "message.done"} {
-		if !strings.Contains(ts, want) {
-			t.Fatalf("event %s missing: %s", want, ts)
-		}
-	}
-
-	// 2. MEM-02: memory changed on the site reaches the open session with the
-	// next message; a deleted record is no longer in the instructions.
-	lastPrompt := func() string {
-		mu.Lock()
-		defer mu.Unlock()
-		return prompts[len(prompts)-1]
-	}
-	if _, err := memSvc.Add(ctx, uid, "Works in Berlin", "user", false, nil); err != nil {
-		t.Fatal(err)
-	}
-	a = turn("where do I work")
-	if a.Status != "done" || !strings.HasPrefix(a.Text, "echo:") {
-		t.Fatalf("answer %+v", a)
-	}
-	if p := lastPrompt(); !strings.Contains(p, "memory changed") || !strings.Contains(p, "Works in Berlin") {
-		t.Fatalf("update not in the prompt: %q", p)
-	}
-	all, _ := memSvc.ForInstructions(ctx, uid)
-	for _, r := range all {
-		if r.Text == "Works in Berlin" {
-			_ = memSvc.Delete(ctx, uid, r.ID)
-		}
-	}
-	turn("and now")
-	if p := lastPrompt(); !strings.Contains(p, "memory changed") || strings.Contains(p, "Works in Berlin") {
-		t.Fatalf("deleted record still in the prompt: %q", p)
-	}
-	turn("again")
-	if p := lastPrompt(); strings.Contains(p, "memory changed") {
-		t.Fatalf("an unchanged memory is sent again: %q", p)
 	}
 
 	// 3. TSK-07: a task run is a separate session; only the result goes to the main conversation.

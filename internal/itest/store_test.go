@@ -30,7 +30,6 @@ import (
 	"github.com/GreenOnGrey/nabu-core/internal/config"
 	"github.com/GreenOnGrey/nabu-core/internal/engine"
 	"github.com/GreenOnGrey/nabu-core/internal/ledger"
-	"github.com/GreenOnGrey/nabu-core/internal/memory"
 	"github.com/GreenOnGrey/nabu-core/internal/models"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/agent"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/crypto"
@@ -212,33 +211,6 @@ func newUser(t *testing.T, email string) uuid.UUID {
 		t.Fatal(err)
 	}
 	return u.ID
-}
-
-// MEM-01, MEM-03, MEM-04
-func TestMemory(t *testing.T) {
-	ctx := context.Background()
-	m := &memory.Service{Pool: pool}
-	a, b := newUser(t, "m1@x.org"), newUser(t, "m2@x.org")
-	if _, err := m.Add(ctx, a, "Prefers reports on Mondays", "agent", false, nil); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := m.Add(ctx, b, "Reports go to CFO", "user", false, nil); err != nil {
-		t.Fatal(err)
-	}
-	l, err := m.List(ctx, a, "reports", httpx.Page{Limit: 10})
-	if err != nil || len(l.Items) != 1 || l.Items[0].Source != "agent" {
-		t.Fatalf("%+v %v", l, err)
-	}
-	if err := m.Clear(ctx, a, ""); err == nil {
-		t.Fatal("clear without confirmation")
-	}
-	if err := m.Clear(ctx, a, "all"); err != nil {
-		t.Fatal(err)
-	}
-	l, _ = m.List(ctx, a, "", httpx.Page{Limit: 10})
-	if len(l.Items) != 0 {
-		t.Fatal("not cleared")
-	}
 }
 
 // TSK-03, TSK-05, TSK-08, TSK-11, TSK-12
