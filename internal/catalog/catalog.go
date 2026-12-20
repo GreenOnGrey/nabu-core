@@ -32,6 +32,7 @@ import (
 	"github.com/GreenOnGrey/nabu-core/internal/platform/agent"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/crypto"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/events"
+	"github.com/GreenOnGrey/nabu-core/internal/platform/httpx"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/jwt"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/metrics"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/postgres"
@@ -102,7 +103,17 @@ type Item struct {
 	NewTools []string `json:"newTools"`
 	// CheckedAt is the time of the last successful check.
 	CheckedAt *time.Time `json:"checkedAt"`
-	Skills    []string   `json:"skills"`
+	// LastOkAt is the name of checkedAt in the usage report (FTR.NAB.CHAT-0005 R15).
+	LastOkAt *time.Time `json:"lastOkAt"`
+	// FTR.NAB.CHAT-0005 R13, R15: the current state of publication and the
+	// times of the last check (any outcome) and of the last successful one.
+	PublishedAt   *time.Time `json:"publishedAt"`
+	UnpublishedAt *time.Time `json:"unpublishedAt"`
+	// PublishedEstimated is true while the open publication interval was
+	// inferred at the rollout rather than observed (FTR.NAB.CHAT-0005 R13).
+	PublishedEstimated bool       `json:"publishedEstimated"`
+	LastCheckAt        *time.Time `json:"lastCheckAt"`
+	Skills             []string   `json:"skills"`
 	// Context is set for a context item: the paths, the exclusions,
 	// the declared connections and what the last synchronization measured.
 	Context   *ContextMeta `json:"context,omitempty"`
@@ -176,7 +187,9 @@ var nameRe = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
 
 const itemCols = `id, type, name, COALESCE(title,''), COALESCE(description,''), source, mode, personal_auth, personal_auth_secret_enc IS NOT NULL,
 	platform_auth_enc, read_only, exposure, published, status, status_reason, tools, skills, skills_snapshot, context_meta, synced_at, created_at,
-	allowed_tools, file_args, file_max_bytes, new_tools, checked_at, result_args, result_max_bytes, space_only_tools`
+	allowed_tools, file_args, file_max_bytes, new_tools, checked_at, result_args, result_max_bytes, space_only_tools,
+	published_at, unpublished_at, last_check_at,
+	coalesce((SELECT p.estimated FROM catalog_item_publications p WHERE p.item_id = catalog_items.id AND p.unpublished_at IS NULL), false)`
 
 func (s *Service) scan(row pgx.Row) (*Item, error) {
 	var it Item
@@ -185,7 +198,8 @@ func (s *Service) scan(row pgx.Row) (*Item, error) {
 	var platEnc []byte
 	if err := row.Scan(&it.ID, &it.Type, &it.Name, &it.Title, &it.Description, &src, &it.Mode, &pa, &hasSecret, &platEnc, &it.ReadOnly,
 		&it.Exposure, &it.Published, &it.Status, &it.StatusReason, &tools, &skills, &it.snapshot, &ctxMeta, &it.SyncedAt, &it.CreatedAt,
-		&allowed, &fileArgs, &it.FileMaxBytes, &newTools, &it.CheckedAt, &resultArgs, &it.ResultMaxBytes, &spaceOnly); err != nil {
+		&allowed, &fileArgs, &it.FileMaxBytes, &newTools, &it.CheckedAt, &resultArgs, &it.ResultMaxBytes, &spaceOnly,
+		&it.PublishedAt, &it.UnpublishedAt, &it.LastCheckAt, &it.PublishedEstimated); err != nil {
 		return nil, err
 	}
 	if len(allowed) > 0 {
@@ -210,6 +224,7 @@ func (s *Service) scan(row pgx.Row) (*Item, error) {
 		it.NewTools = []string{}
 	}
 	_ = json.Unmarshal(src, &it.Source)
+	it.LastOkAt = it.CheckedAt
 	if len(pa) > 0 {
 		it.PersonalAuth = &PersonalAuth{}
 		_ = json.Unmarshal(pa, it.PersonalAuth)
@@ -287,6 +302,20 @@ func (s *Service) Get(ctx context.Context, id uuid.UUID) (*Item, error) {
 		return nil, apperr.NotFound("not_found", "catalog item not found")
 	}
 	return it, err
+}
+
+// ItemIDByName resolves the name of an MCP server of a turn to the item of
+// the catalog; nil — the name is not in the catalog (FTR.NAB.CHAT-0005 R3).
+func (s *Service) ItemIDByName(ctx context.Context, name string) (*uuid.UUID, error) {
+	var id uuid.UUID
+	err := s.Pool.QueryRow(ctx, `SELECT id FROM catalog_items WHERE name = $1`, name).Scan(&id)
+	if postgres.IsNoRows(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &id, nil
 }
 
 // ByName loads an item by name or nil.
@@ -389,6 +418,16 @@ func (s *Service) Save(ctx context.Context, id *uuid.UUID, in Input) (*Item, err
 	var it *Item
 	var platEnc []byte
 	var paSecret []byte
+	wasPublished := false
+	oldMode := ""
+	if id != nil {
+		if cur, err := s.Get(ctx, *id); err == nil && cur != nil {
+			wasPublished = cur.Published
+			if cur.Mode != nil {
+				oldMode = *cur.Mode
+			}
+		}
+	}
 	if id == nil {
 		it = &Item{Type: in.Type, Name: strings.TrimSpace(in.Name), ReadOnly: true, Exposure: "deferred", FileMaxBytes: DefaultFileMaxBytes,
 			ResultMaxBytes: DefaultResultMaxBytes}
@@ -550,6 +589,47 @@ func (s *Service) Save(ctx context.Context, id *uuid.UUID, in Input) (*Item, err
 	if err != nil {
 		return nil, err
 	}
+	// FTR.NAB.CHAT-0005 R16: the change of the mode in the catalog card counts
+	// as a resolving action of «разобрано кандидатов» (admin_log catalog.update).
+	if id != nil {
+		newMode := ""
+		if it.Mode != nil {
+			newMode = *it.Mode
+		}
+		if newMode != oldMode {
+			actorID, actorEmail := (*uuid.UUID)(nil), "system"
+			if p := httpx.PrincipalFrom(ctx); p != nil {
+				if p.UserID != uuid.Nil {
+					uid := p.UserID
+					actorID = &uid
+				}
+				if p.Email != "" {
+					actorEmail = p.Email
+				}
+			}
+			before, _ := json.Marshal(map[string]any{"mode": oldMode})
+			after, _ := json.Marshal(map[string]any{"mode": newMode})
+			_, _ = s.Pool.Exec(ctx, `INSERT INTO admin_log (actor_id, actor_email, action, target, before, after)
+				VALUES ($1, $2, 'catalog.update', $3, $4, $5)`, actorID, actorEmail, "catalog_item:"+id.String(), before, after)
+		}
+	}
+	// FTR.NAB.CHAT-0005 R13: the intervals of publication follow the flag of the item
+	nowPublished := it.Published
+	if !wasPublished && nowPublished {
+		_, err = s.Pool.Exec(ctx, `UPDATE catalog_items SET published_at = now(), unpublished_at = NULL WHERE id = $1`, *id)
+		if err == nil {
+			_, err = s.Pool.Exec(ctx, `INSERT INTO catalog_item_publications (item_id, published_at) VALUES ($1, now())`, *id)
+		}
+	} else if wasPublished && !nowPublished {
+		_, err = s.Pool.Exec(ctx, `UPDATE catalog_items SET unpublished_at = now() WHERE id = $1`, *id)
+		if err == nil {
+			_, err = s.Pool.Exec(ctx, `UPDATE catalog_item_publications SET unpublished_at = now()
+				WHERE item_id = $1 AND unpublished_at IS NULL`, *id)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
 	if it.Mode != nil && *it.Mode == "personal" && it.PersonalAuth != nil && it.PersonalAuth.Kind == KindMCPOAuth &&
 		(it.PersonalAuth.ClientID == "" || it.Source.URL != prevURL || prevPA == nil || prevPA.Kind != KindMCPOAuth) {
 		// a new item, a new address or a new kind: discover and register (tech §3.1)
@@ -570,8 +650,21 @@ func (s *Service) Save(ctx context.Context, id *uuid.UUID, in Input) (*Item, err
 	return s.Get(ctx, *id)
 }
 
-// Delete removes an item and the connections of users.
+// Delete removes an item and the connections of users. FTR.NAB.CHAT-0005
+// R23: the open interval is closed and a tombstone keeps the name and the
+// date for the report; the aggregates outlive the item.
 func (s *Service) Delete(ctx context.Context, id uuid.UUID) error {
+	var name, title string
+	_ = s.Pool.QueryRow(ctx, `SELECT name, coalesce(title,'') FROM catalog_items WHERE id = $1`, id).Scan(&name, &title)
+	if _, err := s.Pool.Exec(ctx, `INSERT INTO catalog_item_tombstones (item_id, name, title, type, deleted_at)
+		SELECT id, name, coalesce(title,''), type, now() FROM catalog_items WHERE id = $1
+		ON CONFLICT (item_id) DO NOTHING`, id); err != nil {
+		return err
+	}
+	if _, err := s.Pool.Exec(ctx, `UPDATE catalog_item_publications SET unpublished_at = now()
+		WHERE item_id = $1 AND unpublished_at IS NULL`, id); err != nil {
+		return err
+	}
 	tag, err := s.Pool.Exec(ctx, `DELETE FROM catalog_items WHERE id = $1`, id)
 	if err != nil {
 		return err
@@ -579,8 +672,33 @@ func (s *Service) Delete(ctx context.Context, id uuid.UUID) error {
 	if tag.RowsAffected() == 0 {
 		return apperr.NotFound("not_found", "catalog item not found")
 	}
+	actorID, actorEmail := (*uuid.UUID)(nil), "system"
+	if p := httpx.PrincipalFrom(ctx); p != nil {
+		if p.UserID != uuid.Nil {
+			uid := p.UserID
+			actorID = &uid
+		}
+		if p.Email != "" {
+			actorEmail = p.Email
+		}
+	}
+	_, _ = s.Pool.Exec(ctx, `INSERT INTO admin_log (actor_id, actor_email, action, target, after)
+		VALUES ($1, $2, 'catalog.delete', $3, '{}'::jsonb)`, actorID, actorEmail, "catalog_item:"+id.String())
+	if s.Events != nil { // FTR.NAB.CHAT-0005 R31
+		s.Events.Publish(ctx, events.Event{Type: "catalog.changed", Data: map[string]any{
+			"action": "catalog.delete", "itemId": id.String(), "itemName": firstNonEmptyStr(title, name), "reason": ""}})
+	}
 	s.changed(ctx)
 	return nil
+}
+
+func firstNonEmptyStr(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 func (s *Service) changed(ctx context.Context) {
@@ -659,7 +777,8 @@ func (s *Service) Check(ctx context.Context, id uuid.UUID, email string, admin u
 	}
 	tools, _ := json.Marshal(res.Tools)
 	if status != "ok" {
-		_, err = s.Pool.Exec(ctx, `UPDATE catalog_items SET status = $2, status_reason = NULLIF($3,''), updated_at = now() WHERE id = $1`, id, status, reason)
+		_, err = s.Pool.Exec(ctx, `UPDATE catalog_items SET status = $2, status_reason = NULLIF($3,''), last_check_at = now(),
+			updated_at = now() WHERE id = $1`, id, status, reason)
 		if err != nil {
 			return nil, err
 		}
@@ -680,7 +799,8 @@ func (s *Service) Check(ctx context.Context, id uuid.UUID, email string, admin u
 	spaceOnly, _ := json.Marshal(nonNilS(it.SpaceOnlyTools))
 	nt, _ := json.Marshal(it.NewTools)
 	_, err = s.Pool.Exec(ctx, `UPDATE catalog_items SET status = 'ok', status_reason = NULL, tools = $2, allowed_tools = $3, read_only = $4, file_args = $5,
-		new_tools = $6, result_args = $7, space_only_tools = $8, checked_at = now(), updated_at = now(), list_error_at = NULL WHERE id = $1`,
+		new_tools = $6, result_args = $7, space_only_tools = $8, checked_at = now(), last_check_at = now(),
+		updated_at = now(), list_error_at = NULL WHERE id = $1`,
 		id, tools, allowed, it.ReadOnly, fileArgs, nt, resultArgs, spaceOnly)
 	if err != nil {
 		return nil, err
@@ -1133,6 +1253,55 @@ func (s *Service) ProxyToken(uid uuid.UUID, item uuid.UUID, ch, conv string, ttl
 	return s.Signer.Issue(jwt.Claims{Audience: jwt.AudMCP, Subject: "proxy:" + item.String(), User: uid.String(), Channel: ch, Conversation: conv}, ttl)
 }
 
+// UserConnection is a connected item of the user as GET /me/connections shows it.
+type UserConnection struct {
+	ID          uuid.UUID  `json:"id"`
+	ItemID      uuid.UUID  `json:"itemId"`
+	Type        string     `json:"type"`
+	Name        string     `json:"name"`
+	Title       string     `json:"title"`
+	Mode        *string    `json:"mode"`
+	ConnectedAt *time.Time `json:"connectedAt"`
+}
+
+// Connections lists the connected published items of the user's access
+// (FTR.NAB.CHAT-0005 R27, R32: an unpublished item is not shown).
+func (s *Service) Connections(ctx context.Context, uid uuid.UUID) ([]UserConnection, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT c.id, c.type, c.name, COALESCE(NULLIF(c.title,''), c.name), c.mode, u.connected_at
+		FROM catalog_items c JOIN user_connections u ON u.item_id = c.id AND u.user_id = $1
+		WHERE c.published ORDER BY c.type, COALESCE(NULLIF(c.title,''), c.name)`, uid)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []UserConnection{}
+	for rows.Next() {
+		var c UserConnection
+		if err := rows.Scan(&c.ID, &c.Type, &c.Name, &c.Title, &c.Mode, &c.ConnectedAt); err != nil {
+			return nil, err
+		}
+		c.ItemID = c.ID
+		out = append(out, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	g, err := s.granted(ctx, uid)
+	if err != nil {
+		return nil, err
+	}
+	if g != nil {
+		shown := out[:0]
+		for _, c := range out {
+			if g[c.ID] {
+				shown = append(shown, c)
+			}
+		}
+		out = shown
+	}
+	return out, nil
+}
+
 // ForSession resolves the user's connected items (CAT-01: connections take
 // effect in the next session).
 func (s *Service) ForSession(ctx context.Context, uid uuid.UUID, ch, conv string, ttl time.Duration) (*SessionMCP, error) {
@@ -1227,15 +1396,20 @@ func (s *Service) ForSession(ctx context.Context, uid uuid.UUID, ch, conv string
 }
 
 // ForServiceAgent resolves platform MCP items and skills by name for a
-// service agent (R15: only platform items).
-func (s *Service) ForServiceAgent(ctx context.Context, mcpNames, skillNames []string, runID string, ttl time.Duration) (*SessionMCP, error) {
+// service agent (R15: only platform items). Names of the configuration that
+// do not resolve to a published platform item are returned in unavailable:
+// the run must fail with catalog_item_unavailable naming the item instead of
+// running silently without it (FTR.NAB.CHAT-0005 R32, A13).
+func (s *Service) ForServiceAgent(ctx context.Context, mcpNames, skillNames []string, runID string, ttl time.Duration) (*SessionMCP, []string, error) {
 	out := &SessionMCP{Headers: map[string]map[string]string{}, SkillSnapshots: map[string]string{}}
+	unavailable := []string{}
 	for _, n := range mcpNames {
 		it, err := s.ByName(ctx, n)
 		if err != nil {
-			return nil, err
+			return nil, unavailable, err
 		}
 		if it == nil || it.Type != "mcp" || it.Mode == nil || *it.Mode != "platform" || !it.Published {
+			unavailable = append(unavailable, n)
 			continue
 		}
 		tok := s.Signer.Issue(jwt.Claims{Audience: jwt.AudMCP, Subject: "proxy:" + it.ID.String(), Run: runID, Channel: "run"}, ttl)
@@ -1244,22 +1418,24 @@ func (s *Service) ForServiceAgent(ctx context.Context, mcpNames, skillNames []st
 		out.Headers[it.Name] = map[string]string{"Authorization": "Bearer " + tok}
 	}
 	if len(skillNames) == 0 {
-		return out, nil
+		return out, unavailable, nil
 	}
-	rows, err := s.Pool.Query(ctx, `SELECT skills, skills_snapshot FROM catalog_items WHERE type = 'skill' AND skills_snapshot IS NOT NULL`)
+	rows, err := s.Pool.Query(ctx, `SELECT skills, skills_snapshot FROM catalog_items
+		WHERE type = 'skill' AND skills_snapshot IS NOT NULL AND published`)
 	if err != nil {
-		return nil, err
+		return nil, unavailable, err
 	}
 	defer rows.Close()
 	want := map[string]bool{}
 	for _, n := range skillNames {
 		want[n] = true
 	}
+	found := map[string]bool{}
 	for rows.Next() {
 		var skills []byte
 		var snap string
 		if err := rows.Scan(&skills, &snap); err != nil {
-			return nil, err
+			return nil, unavailable, err
 		}
 		var names []string
 		_ = json.Unmarshal(skills, &names)
@@ -1267,10 +1443,19 @@ func (s *Service) ForServiceAgent(ctx context.Context, mcpNames, skillNames []st
 			if want[n] {
 				out.Skills = append(out.Skills, n)
 				out.SkillSnapshots[n] = snap
+				found[n] = true
 			}
 		}
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, unavailable, err
+	}
+	for _, n := range skillNames {
+		if !found[n] {
+			unavailable = append(unavailable, n)
+		}
+	}
+	return out, unavailable, nil
 }
 
 // Bundle reads a skills snapshot from S3.
