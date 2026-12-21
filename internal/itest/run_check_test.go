@@ -157,6 +157,17 @@ func TestRunCheckWithPi(t *testing.T) {
 	}
 	handle := func(t *testing.T, id uuid.UUID) *services.Run {
 		t.Helper()
+		// The fake relay must be visible to Sandboxes.waitStart too.
+		connections := &space.RelayStore{Pool: pool}
+		wsID := services.WorkspaceID(id)
+		if err := connections.Register(ctx, wsID, "sandbox", "test-relay"); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := connections.Unregister(ctx, wsID, "test-relay"); err != nil {
+				t.Error(err)
+			}
+		}()
 		p, _ := json.Marshal(services.RunMessage{RunID: id})
 		if err := eng.HandleRun(ctx, nil, p); err != nil {
 			t.Fatal(err)
