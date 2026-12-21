@@ -268,12 +268,28 @@ func newCore(ctx context.Context, cfg *config.Config) (*core, error) {
 		}
 		return conv.ID, nil
 	}
-	c.plugins.ChatPost = func(ctx context.Context, uid, conv uuid.UUID, text, channel string, msgCtx json.RawMessage) (uuid.UUID, error) {
-		m, err := c.chatAPI.PostMessage(ctx, uid, &conv, chat.PostInput{Text: text, Channel: channel, Context: msgCtx})
+	c.plugins.ChatPost = func(ctx context.Context, pluginID string, uid, conv uuid.UUID, text, channel string, msgCtx json.RawMessage, modelConn, model, pluginKind string) (uuid.UUID, error) {
+		m, err := c.chatAPI.PostMessage(ctx, uid, &conv, chat.PostInput{Text: text, Channel: channel, Context: msgCtx,
+			ModelConnectionID: modelConn, Model: model, PluginID: pluginID, PluginKind: pluginKind})
 		if err != nil {
 			return uuid.Nil, err
 		}
 		return m.ID, nil
+	}
+	c.plugins.ChatCard = func(ctx context.Context, pluginID string, uid, conv uuid.UUID, cardID, cardKey string, payload json.RawMessage, text string) (*chat.Message, bool, error) {
+		m, created, err := c.chat.UpsertCard(ctx, uid, conv, cardID, cardKey, payload, text)
+		if err != nil {
+			return nil, false, err
+		}
+		card, _ := json.Marshal(map[string]any{"pluginId": pluginID, "cardId": cardID, "cardKey": cardKey, "payload": payload})
+		m.Card = card
+		typ := events.MessageDone
+		if created {
+			typ = events.MessageCreated
+		}
+		c.events.Publish(ctx, events.Event{Type: typ, UserID: &uid, Data: m})
+		c.events.Publish(ctx, events.Event{Type: events.MessageDone, UserID: &uid, Data: m})
+		return m, created, nil
 	}
 	c.plugins.ChatAnswer = func(ctx context.Context, uid, userMsgID uuid.UUID) (status, text, errClass, errText string, err error) {
 		_ = uid

@@ -34,10 +34,17 @@ type Manifest struct {
 
 // UIManifest declares the UI module and its menu sections.
 type UIManifest struct {
-	Entry         string    `json:"entry"`
-	UIKit         string    `json:"uiKit"`
-	Sections      []Section `json:"sections"`
-	AdminSections []Section `json:"adminSections"`
+	Entry         string         `json:"entry"`
+	UIKit         string         `json:"uiKit"`
+	Sections      []Section      `json:"sections"`
+	AdminSections []Section      `json:"adminSections"`
+	Cards         []CardRenderer `json:"cards,omitempty"`
+}
+
+// CardRenderer is a plugin chat card exported by the UI module (FTR.NAB.DSH-0002).
+type CardRenderer struct {
+	Key    string `json:"key"`
+	Export string `json:"export"`
 }
 
 // Section is one item of the top bar or the administration.

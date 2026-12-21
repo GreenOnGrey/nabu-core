@@ -138,6 +138,8 @@ type UsageRow struct {
 	ConnectionID            *uuid.UUID
 	// GroupAgentID: the cost of a group agent, not of its owner (GR-08).
 	GroupAgentID *uuid.UUID
+	// PluginID and PluginKind attribute usage initiated by a plugin (FTR.NAB.DSH-0002).
+	PluginID, PluginKind string
 	agent.Usage
 }
 
@@ -146,9 +148,9 @@ func (l *Ledger) Usage(ctx context.Context, u UsageRow) {
 	if u.IsZero() {
 		return
 	}
-	if _, err := l.Pool.Exec(context.WithoutCancel(ctx), `INSERT INTO usage (user_id, run_id, client_id, agent, connection_id, model, tokens_in, tokens_out, cache_read, cache_write, cost_usd, group_agent_id)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`, u.UserID, u.RunID, u.ClientID, nilIfEmpty(u.Agent), u.ConnectionID, nilIfEmpty(u.Model),
-		u.TokensIn, u.TokensOut, u.CacheRead, u.CacheWrite, u.CostUSD, u.GroupAgentID); err != nil {
+	if _, err := l.Pool.Exec(context.WithoutCancel(ctx), `INSERT INTO usage (user_id, run_id, client_id, agent, connection_id, model, tokens_in, tokens_out, cache_read, cache_write, cost_usd, group_agent_id, plugin_id, plugin_kind)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`, u.UserID, u.RunID, u.ClientID, nilIfEmpty(u.Agent), u.ConnectionID, nilIfEmpty(u.Model),
+		u.TokensIn, u.TokensOut, u.CacheRead, u.CacheWrite, u.CostUSD, u.GroupAgentID, nilIfEmpty(u.PluginID), nilIfEmpty(u.PluginKind)); err != nil {
 		slog.ErrorContext(ctx, "usage write failed", "err", err)
 	}
 }

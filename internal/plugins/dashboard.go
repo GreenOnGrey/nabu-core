@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -81,6 +82,11 @@ func (s *Service) dashboardRoutes(r chi.Router) {
 		var in struct {
 			Text    string          `json:"text"`
 			Context json.RawMessage `json:"context"`
+			Model   *struct {
+				ConnectionID string `json:"connectionId"`
+				Model        string `json:"model"`
+			} `json:"model"`
+			Purpose string `json:"purpose"`
 		}
 		if err := httpx.Decode(r, &in); err != nil {
 			return err
@@ -94,7 +100,11 @@ func (s *Service) dashboardRoutes(r chi.Router) {
 		if s.ChatPost == nil {
 			return apperr.Unavailable("chat_unavailable", "chat bridge is not configured")
 		}
-		id, err := s.ChatPost(r.Context(), uid, conv, in.Text, "web", in.Context)
+		modelConn, modelName := "", ""
+		if in.Model != nil {
+			modelConn, modelName = in.Model.ConnectionID, in.Model.Model
+		}
+		id, err := s.ChatPost(r.Context(), chi.URLParam(r, "id"), uid, conv, in.Text, "web", in.Context, modelConn, modelName, in.Purpose)
 		if err != nil {
 			return err
 		}
@@ -118,6 +128,64 @@ func (s *Service) dashboardRoutes(r chi.Router) {
 			return err
 		}
 		httpx.JSON(w, http.StatusOK, map[string]any{"status": status, "text": text, "errorClass": errClass, "errorText": errText})
+		return nil
+	}))
+	r.Get("/usage/daily", h(func(w http.ResponseWriter, r *http.Request) error {
+		from, err := time.Parse("2006-01-02", r.URL.Query().Get("from"))
+		if err != nil {
+			return apperr.Unprocessable("invalid_from", "from is YYYY-MM-DD")
+		}
+		to, err := time.Parse("2006-01-02", r.URL.Query().Get("to"))
+		if err != nil {
+			return apperr.Unprocessable("invalid_to", "to is YYYY-MM-DD")
+		}
+		rows, err := s.Pool.Query(r.Context(), `SELECT to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD'), user_id, COALESCE(plugin_kind,''), count(*)::int,
+			COALESCE(sum(tokens_in),0)::bigint, COALESCE(sum(tokens_out),0)::bigint, COALESCE(sum(cost_usd),0)::float8
+			FROM usage WHERE plugin_id=$1 AND created_at >= $2 AND created_at < $3 + interval '1 day'
+			GROUP BY 1,2,3 ORDER BY 1,2,3`, chi.URLParam(r, "id"), from, to)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		items := []map[string]any{}
+		for rows.Next() {
+			var day string
+			var uid uuid.UUID
+			var kind string
+			var calls, tin, tout int64
+			var cost float64
+			if err := rows.Scan(&day, &uid, &kind, &calls, &tin, &tout, &cost); err != nil {
+				return err
+			}
+			items = append(items, map[string]any{"day": day, "userId": uid, "kind": kind, "calls": calls,
+				"tokensIn": tin, "tokensOut": tout, "costUsd": cost})
+		}
+		httpx.JSON(w, 200, map[string]any{"items": items})
+		return nil
+	}))
+	r.Post("/cards", h(func(w http.ResponseWriter, r *http.Request) error {
+		var in struct {
+			UserID         uuid.UUID       `json:"userId"`
+			ConversationID uuid.UUID       `json:"conversationId"`
+			CardID         string          `json:"cardId"`
+			CardKey        string          `json:"cardKey"`
+			Text           string          `json:"text"`
+			Payload        json.RawMessage `json:"payload"`
+		}
+		if err := httpx.Decode(r, &in); err != nil {
+			return err
+		}
+		if in.UserID == uuid.Nil || in.ConversationID == uuid.Nil || in.CardID == "" || in.CardKey == "" || len(in.Payload) == 0 {
+			return apperr.Unprocessable("invalid_card", "userId, conversationId, cardId, cardKey and payload are required")
+		}
+		if s.ChatCard == nil {
+			return apperr.Unavailable("chat_unavailable", "chat card bridge is not configured")
+		}
+		m, created, err := s.ChatCard(r.Context(), chi.URLParam(r, "id"), in.UserID, in.ConversationID, in.CardID, in.CardKey, in.Payload, in.Text)
+		if err != nil {
+			return err
+		}
+		httpx.JSON(w, 200, map[string]any{"messageId": m.ID, "created": created})
 		return nil
 	}))
 	r.Get("/users/{userId}/profile", h(func(w http.ResponseWriter, r *http.Request) error {
