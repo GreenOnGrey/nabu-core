@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -24,6 +25,7 @@ type Job struct {
 	Kind      string          `json:"kind"`
 	UserID    *uuid.UUID      `json:"userId,omitempty"`
 	Schedule  *string         `json:"schedule,omitempty"`
+	Timezone  *string         `json:"timezone,omitempty"`
 	OnceAt    *time.Time      `json:"onceAt,omitempty"`
 	Payload   json.RawMessage `json:"payload,omitempty"`
 	State     string          `json:"state"`
@@ -65,13 +67,25 @@ func cronParser() cron.Parser {
 }
 
 func nextRun(schedule string, from time.Time) (time.Time, error) {
-	// cron.ParseStandard supports 5 fields; the parser is in tasks, use robfig directly.
+	return nextRunIn(schedule, from, "")
+}
+
+// nextRunIn evaluates a cron schedule in an IANA time zone (UTC when empty).
+func nextRunIn(schedule string, from time.Time, tz string) (time.Time, error) {
+	loc := time.UTC
+	if tz != "" {
+		l, err := time.LoadLocation(tz)
+		if err != nil {
+			return time.Time{}, err
+		}
+		loc = l
+	}
 	parser := cronParser()
 	sched, err := parser.Parse(schedule)
 	if err != nil {
 		return time.Time{}, err
 	}
-	return sched.Next(from), nil
+	return sched.Next(from.In(loc)), nil
 }
 
 func (s *Service) jobRoutes(r chi.Router) {
@@ -85,6 +99,7 @@ func (s *Service) jobRoutes(r chi.Router) {
 		var in struct {
 			Kind     string          `json:"kind"`
 			Schedule *string         `json:"schedule"`
+			Timezone *string         `json:"timezone"`
 			OnceAt   *time.Time      `json:"onceAt"`
 			Payload  json.RawMessage `json:"payload"`
 			UserID   *uuid.UUID      `json:"userId"`
@@ -98,8 +113,17 @@ func (s *Service) jobRoutes(r chi.Router) {
 		}
 		_ = jk
 		var next *time.Time
+		tz := ""
+		if in.Timezone != nil {
+			tz = strings.TrimSpace(*in.Timezone)
+		}
+		if tz != "" {
+			if _, err := time.LoadLocation(tz); err != nil {
+				return apperr.Unprocessable("invalid_timezone", "unknown time zone").With("timezone", tz)
+			}
+		}
 		if in.Schedule != nil && *in.Schedule != "" {
-			t, err := nextRun(*in.Schedule, time.Now())
+			t, err := nextRunIn(*in.Schedule, time.Now(), tz)
 			if err != nil {
 				return apperr.Unprocessable("invalid_schedule", "invalid cron schedule").With("schedule", *in.Schedule)
 			}
@@ -113,9 +137,13 @@ func (s *Service) jobRoutes(r chi.Router) {
 			in.Payload = json.RawMessage("{}")
 		}
 		var j Job
-		err = s.Pool.QueryRow(r.Context(), `INSERT INTO plugin_jobs (plugin_id, kind, user_id, schedule, once_at, payload, next_run_at)
-			VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id, plugin_id, kind, user_id, schedule, once_at, payload, state, pause_kind, next_run_at, created_at, updated_at`,
-			id, in.Kind, in.UserID, in.Schedule, in.OnceAt, string(in.Payload), next).Scan(&j.ID, &j.PluginID, &j.Kind, &j.UserID, &j.Schedule, &j.OnceAt, &j.Payload, &j.State, &j.PauseKind, &j.NextRunAt, &j.CreatedAt, &j.UpdatedAt)
+		nullableTZ := any(nil)
+		if tz != "" {
+			nullableTZ = tz
+		}
+		err = s.Pool.QueryRow(r.Context(), `INSERT INTO plugin_jobs (plugin_id, kind, user_id, schedule, timezone, once_at, payload, next_run_at)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id, plugin_id, kind, user_id, schedule, timezone, once_at, payload, state, pause_kind, next_run_at, created_at, updated_at`,
+			id, in.Kind, in.UserID, in.Schedule, nullableTZ, in.OnceAt, string(in.Payload), next).Scan(&j.ID, &j.PluginID, &j.Kind, &j.UserID, &j.Schedule, &j.Timezone, &j.OnceAt, &j.Payload, &j.State, &j.PauseKind, &j.NextRunAt, &j.CreatedAt, &j.UpdatedAt)
 		if err != nil {
 			return err
 		}
@@ -128,9 +156,9 @@ func (s *Service) jobRoutes(r chi.Router) {
 			return apperr.NotFound("plugin_job_unknown", "job not found")
 		}
 		var j Job
-		err = s.Pool.QueryRow(r.Context(), `SELECT id, plugin_id, kind, user_id, schedule, once_at, payload, state, pause_kind, next_run_at, created_at, updated_at
+		err = s.Pool.QueryRow(r.Context(), `SELECT id, plugin_id, kind, user_id, schedule, timezone, once_at, payload, state, pause_kind, next_run_at, created_at, updated_at
 			FROM plugin_jobs WHERE id=$1 AND plugin_id=$2`, jobID, chi.URLParam(r, "id")).Scan(
-			&j.ID, &j.PluginID, &j.Kind, &j.UserID, &j.Schedule, &j.OnceAt, &j.Payload, &j.State, &j.PauseKind, &j.NextRunAt, &j.CreatedAt, &j.UpdatedAt)
+			&j.ID, &j.PluginID, &j.Kind, &j.UserID, &j.Schedule, &j.Timezone, &j.OnceAt, &j.Payload, &j.State, &j.PauseKind, &j.NextRunAt, &j.CreatedAt, &j.UpdatedAt)
 		if postgres.IsNoRows(err) {
 			return apperr.NotFound("plugin_job_unknown", "job not found")
 		}
@@ -147,6 +175,7 @@ func (s *Service) jobRoutes(r chi.Router) {
 		}
 		var in struct {
 			Schedule *string          `json:"schedule"`
+			Timezone *string          `json:"timezone"`
 			OnceAt   *time.Time       `json:"onceAt"`
 			Payload  *json.RawMessage `json:"payload"`
 			State    *string          `json:"state"`
@@ -154,9 +183,18 @@ func (s *Service) jobRoutes(r chi.Router) {
 		if err := httpx.Decode(r, &in); err != nil {
 			return err
 		}
+		var tz string
+		if in.Timezone != nil {
+			tz = strings.TrimSpace(*in.Timezone)
+			if tz != "" {
+				if _, err := time.LoadLocation(tz); err != nil {
+					return apperr.Unprocessable("invalid_timezone", "unknown time zone")
+				}
+			}
+		}
 		var next *time.Time
 		if in.Schedule != nil && *in.Schedule != "" {
-			t, err := nextRun(*in.Schedule, time.Now())
+			t, err := nextRunIn(*in.Schedule, time.Now(), tz)
 			if err != nil {
 				return apperr.Unprocessable("invalid_schedule", "invalid cron schedule")
 			}
@@ -167,9 +205,10 @@ func (s *Service) jobRoutes(r chi.Router) {
 		tag, err := s.Pool.Exec(r.Context(), `UPDATE plugin_jobs SET
 			schedule = COALESCE($3, schedule), once_at = COALESCE($4, once_at),
 			payload = COALESCE($5::jsonb, payload), state = COALESCE($6, state),
+			timezone = COALESCE($8, timezone),
 			next_run_at = CASE WHEN $7::timestamptz IS NOT NULL THEN $7::timestamptz ELSE next_run_at END,
 			updated_at = now() WHERE id=$1 AND plugin_id=$2`,
-			jobID, chi.URLParam(r, "id"), in.Schedule, in.OnceAt, payloadArg(in.Payload), in.State, next)
+			jobID, chi.URLParam(r, "id"), in.Schedule, in.OnceAt, payloadArg(in.Payload), in.State, next, in.Timezone)
 		if err != nil {
 			return err
 		}
@@ -209,7 +248,7 @@ func (s *Service) TickJobs(ctx context.Context) {
 	if !s.Enabled {
 		return
 	}
-	rows, err := s.Pool.Query(ctx, `SELECT j.id, j.plugin_id, j.kind, j.user_id, j.payload, j.schedule, j.once_at, j.state, j.pause_kind, j.next_run_at, j.created_at, j.updated_at
+	rows, err := s.Pool.Query(ctx, `SELECT j.id, j.plugin_id, j.kind, j.user_id, j.payload, j.schedule, j.timezone, j.once_at, j.state, j.pause_kind, j.next_run_at, j.created_at, j.updated_at
 		FROM plugin_jobs j JOIN plugins p ON p.id = j.plugin_id
 		WHERE j.state = 'active' AND j.next_run_at IS NOT NULL AND j.next_run_at <= now() AND p.enabled
 		ORDER BY j.next_run_at LIMIT 20`)
@@ -220,7 +259,7 @@ func (s *Service) TickJobs(ctx context.Context) {
 	var jobs []Job
 	for rows.Next() {
 		var j Job
-		if err := rows.Scan(&j.ID, &j.PluginID, &j.Kind, &j.UserID, &j.Payload, &j.Schedule, &j.OnceAt, &j.State, &j.PauseKind, &j.NextRunAt, &j.CreatedAt, &j.UpdatedAt); err != nil {
+		if err := rows.Scan(&j.ID, &j.PluginID, &j.Kind, &j.UserID, &j.Payload, &j.Schedule, &j.Timezone, &j.OnceAt, &j.State, &j.PauseKind, &j.NextRunAt, &j.CreatedAt, &j.UpdatedAt); err != nil {
 			rows.Close()
 			return
 		}
@@ -267,7 +306,11 @@ func (s *Service) runJob(ctx context.Context, j Job) {
 	}
 	// Mark due time ahead to avoid parallel duplicate ticks.
 	if j.Schedule != nil && *j.Schedule != "" {
-		if next, err := nextRun(*j.Schedule, time.Now()); err == nil {
+		tz := ""
+		if j.Timezone != nil {
+			tz = *j.Timezone
+		}
+		if next, err := nextRunIn(*j.Schedule, time.Now(), tz); err == nil {
 			_, _ = s.Pool.Exec(ctx, `UPDATE plugin_jobs SET next_run_at=$2, updated_at=now() WHERE id=$1`, j.ID, next)
 		}
 	} else {
