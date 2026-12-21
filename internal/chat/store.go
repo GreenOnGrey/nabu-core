@@ -161,6 +161,28 @@ func (s *Store) List(ctx context.Context, uid uuid.UUID, archived bool) ([]Conve
 	return out, rows.Err()
 }
 
+// CreateKindConversation creates a conversation of an internal kind (task is
+// hidden from the user's topic list; FTR.NAB.DSH-0002 plugin runs/chat).
+func (s *Store) CreateKindConversation(ctx context.Context, uid uuid.UUID, kind, title string) (*Conversation, error) {
+	if kind != "task" {
+		return nil, apperr.Unprocessable("invalid_kind", "unsupported conversation kind")
+	}
+	return scanConv(s.Pool.QueryRow(ctx, `INSERT INTO conversations (user_id, kind, title) VALUES ($1,$2,$3) RETURNING `+convCols, uid, kind, title))
+}
+
+// AnswerFor returns the assistant answer of a user message (or nil while none
+// has been created yet).
+func (s *Store) AnswerFor(ctx context.Context, userMsgID uuid.UUID) (*Message, error) {
+	m, err := scanMsg(s.Pool.QueryRow(ctx, `SELECT `+msgCols+` FROM messages WHERE reply_to=$1 AND role='assistant' ORDER BY created_at DESC LIMIT 1`, userMsgID))
+	if err != nil {
+		if postgres.IsNoRows(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return m, nil
+}
+
 // CreateTopic creates a topic (R5).
 func (s *Store) CreateTopic(ctx context.Context, uid uuid.UUID, title string) (*Conversation, error) {
 	return scanConv(s.Pool.QueryRow(ctx, `INSERT INTO conversations (user_id, kind, title) VALUES ($1,'topic',$2) RETURNING `+convCols, uid, title))

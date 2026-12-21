@@ -1,7 +1,9 @@
 package plugins
 
 import (
+	"encoding/json"
 	"net/http"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -40,6 +42,82 @@ func (s *Service) dashboardRoutes(r chi.Router) {
 			return err
 		}
 		httpx.JSON(w, 200, map[string]any{"groups": groups})
+		return nil
+	}))
+	r.Post("/chat/users/{userId}/conversations", h(func(w http.ResponseWriter, r *http.Request) error {
+		uid, err := uuid.Parse(chi.URLParam(r, "userId"))
+		if err != nil {
+			return apperr.Unprocessable("invalid_user", "userId must be a UUID")
+		}
+		var in struct {
+			Title string `json:"title"`
+		}
+		if err := httpx.Decode(r, &in); err != nil {
+			return err
+		}
+		in.Title = strings.TrimSpace(in.Title)
+		if in.Title == "" {
+			in.Title = "Dashboard chat"
+		}
+		if s.ChatCreate == nil {
+			return apperr.Unavailable("chat_unavailable", "chat bridge is not configured")
+		}
+		id, err := s.ChatCreate(r.Context(), uid, in.Title)
+		if err != nil {
+			return err
+		}
+		httpx.JSON(w, http.StatusCreated, map[string]any{"id": id, "title": in.Title})
+		return nil
+	}))
+	r.Post("/chat/users/{userId}/conversations/{conversationId}/messages", h(func(w http.ResponseWriter, r *http.Request) error {
+		uid, err := uuid.Parse(chi.URLParam(r, "userId"))
+		if err != nil {
+			return apperr.Unprocessable("invalid_user", "userId must be a UUID")
+		}
+		conv, err := uuid.Parse(chi.URLParam(r, "conversationId"))
+		if err != nil {
+			return apperr.Unprocessable("invalid_conversation", "conversationId must be a UUID")
+		}
+		var in struct {
+			Text    string          `json:"text"`
+			Context json.RawMessage `json:"context"`
+		}
+		if err := httpx.Decode(r, &in); err != nil {
+			return err
+		}
+		if strings.TrimSpace(in.Text) == "" {
+			return apperr.Unprocessable("invalid_text", "text is required")
+		}
+		if len(in.Context) > 16<<10 {
+			return apperr.Unprocessable("context_too_large", "context is larger than 16 KB")
+		}
+		if s.ChatPost == nil {
+			return apperr.Unavailable("chat_unavailable", "chat bridge is not configured")
+		}
+		id, err := s.ChatPost(r.Context(), uid, conv, in.Text, "web", in.Context)
+		if err != nil {
+			return err
+		}
+		httpx.JSON(w, http.StatusAccepted, map[string]any{"messageId": id})
+		return nil
+	}))
+	r.Get("/chat/users/{userId}/messages/{messageId}/answer", h(func(w http.ResponseWriter, r *http.Request) error {
+		uid, err := uuid.Parse(chi.URLParam(r, "userId"))
+		if err != nil {
+			return apperr.Unprocessable("invalid_user", "userId must be a UUID")
+		}
+		msg, err := uuid.Parse(chi.URLParam(r, "messageId"))
+		if err != nil {
+			return apperr.Unprocessable("invalid_message", "messageId must be a UUID")
+		}
+		if s.ChatAnswer == nil {
+			return apperr.Unavailable("chat_unavailable", "chat bridge is not configured")
+		}
+		status, text, errClass, errText, err := s.ChatAnswer(r.Context(), uid, msg)
+		if err != nil {
+			return err
+		}
+		httpx.JSON(w, http.StatusOK, map[string]any{"status": status, "text": text, "errorClass": errClass, "errorText": errText})
 		return nil
 	}))
 	r.Get("/users/{userId}/profile", h(func(w http.ResponseWriter, r *http.Request) error {
