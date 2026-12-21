@@ -66,10 +66,6 @@ func cronParser() cron.Parser {
 	return cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow)
 }
 
-func nextRun(schedule string, from time.Time) (time.Time, error) {
-	return nextRunIn(schedule, from, "")
-}
-
 // nextRunIn evaluates a cron schedule in an IANA time zone (UTC when empty).
 func nextRunIn(schedule string, from time.Time, tz string) (time.Time, error) {
 	loc := time.UTC
