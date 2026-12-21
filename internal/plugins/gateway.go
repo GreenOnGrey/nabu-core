@@ -172,6 +172,7 @@ func (s *Service) InternalRoutes(r chi.Router) {
 		s.sourceToolRoutes(r)
 		s.meetingRoutes(r)
 		s.serviceAgentRoutes(r)
+		s.dashboardRoutes(r)
 	})
 }
 

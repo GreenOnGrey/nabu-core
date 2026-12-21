@@ -48,6 +48,10 @@ type Service struct {
 	TranscribeMeeting func(ctx context.Context, audio io.Reader, filename, language, key string) (*asr.Transcript, error)
 	// CallSource invokes a source MCP tool of a catalog item with the user's access (FTR.NAB.MEM-0004 R4).
 	CallSource func(ctx context.Context, uid, itemID uuid.UUID, tool string, args json.RawMessage) (string, error)
+	// FTR.NAB.DSH-0002: internal chat bridge for plugins.
+	ChatCreate func(ctx context.Context, uid uuid.UUID, title string) (uuid.UUID, error)
+	ChatPost   func(ctx context.Context, uid, conv uuid.UUID, text, channel string, msgCtx json.RawMessage) (uuid.UUID, error)
+	ChatAnswer func(ctx context.Context, uid, userMsgID uuid.UUID) (status, text, errClass, errText string, err error)
 	cache      toolCache
 	// OnJobHook is called after a job run for tests/observability.
 	OnJobHook func(ctx context.Context, pluginID, kind string, ok bool)

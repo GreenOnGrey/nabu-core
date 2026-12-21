@@ -260,6 +260,36 @@ func newCore(ctx context.Context, cfg *config.Config) (*core, error) {
 	c.chatAPI.Skills = func(ctx context.Context, uid uuid.UUID) ([]chat.Skill, error) {
 		return ChatSkills(ctx, c.catalog, c.groups, c.space, uid)
 	}
+	// FTR.NAB.DSH-0002: internal chat bridge for the dashboards plugin.
+	c.plugins.ChatCreate = func(ctx context.Context, uid uuid.UUID, title string) (uuid.UUID, error) {
+		conv, err := c.chat.CreateKindConversation(ctx, uid, "task", title)
+		if err != nil {
+			return uuid.Nil, err
+		}
+		return conv.ID, nil
+	}
+	c.plugins.ChatPost = func(ctx context.Context, uid, conv uuid.UUID, text, channel string, msgCtx json.RawMessage) (uuid.UUID, error) {
+		m, err := c.chatAPI.PostMessage(ctx, uid, &conv, chat.PostInput{Text: text, Channel: channel, Context: msgCtx})
+		if err != nil {
+			return uuid.Nil, err
+		}
+		return m.ID, nil
+	}
+	c.plugins.ChatAnswer = func(ctx context.Context, uid, userMsgID uuid.UUID) (status, text, errClass, errText string, err error) {
+		_ = uid
+		m, err := c.chat.AnswerFor(ctx, userMsgID)
+		if err != nil {
+			return "", "", "", "", err
+		}
+		if m == nil {
+			return "running", "", "", "", nil
+		}
+		status = m.Status
+		if status == "pending" || status == "streaming" {
+			status = "running"
+		}
+		return status, m.Text, derefString(m.ErrorClass), derefString(m.ErrorText), nil
+	}
 	c.accounts = &accounts.Service{Pool: pool, S3: s3, Events: pub, Ledger: c.ledger}
 	c.accounts.Lifecycle = func(ctx context.Context, uid uuid.UUID, event string) {
 		c.plugins.EmitUser(ctx, uid, event)
@@ -1266,4 +1296,11 @@ func pingEmbeddings(ctx context.Context, baseURL, key, model string) error {
 		return fmt.Errorf("embeddings: empty answer")
 	}
 	return nil
+}
+
+func derefString(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
 }
