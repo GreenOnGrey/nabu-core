@@ -124,6 +124,21 @@ type remoteFile struct {
 	SHA256 string `json:"sha256"`
 }
 
+// errObjectMissing is the answer of the api for a manifest entry whose object
+// is gone (SPC-02): the sandbox skips such an entry and drops it from the space.
+var errObjectMissing = errors.New("space object is missing")
+
+// apiError is a non-2xx answer of the internal spaces api.
+type apiError struct {
+	Method, Op string
+	Status     int
+	Body       string
+}
+
+func (e *apiError) Error() string {
+	return fmt.Sprintf("%s %s: %d %s", e.Method, e.Op, e.Status, e.Body)
+}
+
 func (s *Sandbox) api(ctx context.Context, method, op, p string, body io.Reader, hdr map[string]string) (*http.Response, error) {
 	u := s.cfg.APIURL + "/internal/v1/spaces/" + s.cfg.UserID + "/" + op
 	if p != "" {
@@ -150,7 +165,7 @@ func (s *Sandbox) api(ctx context.Context, method, op, p string, body io.Reader,
 	if resp.StatusCode/100 != 2 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		resp.Body.Close()
-		return nil, fmt.Errorf("%s %s: %d %s", method, op, resp.StatusCode, strings.TrimSpace(string(b)))
+		return nil, &apiError{Method: method, Op: op, Status: resp.StatusCode, Body: strings.TrimSpace(string(b))}
 	}
 	return resp, nil
 }
@@ -168,6 +183,10 @@ func (s *Sandbox) manifest(ctx context.Context) ([]remoteFile, error) {
 func (s *Sandbox) download(ctx context.Context, f remoteFile) error {
 	resp, err := s.api(ctx, http.MethodGet, "objects", f.Path, nil, nil)
 	if err != nil {
+		var ae *apiError
+		if errors.As(err, &ae) && ae.Status == http.StatusNotFound {
+			return fmt.Errorf("%w: %v", errObjectMissing, err)
+		}
 		return err
 	}
 	defer resp.Body.Close()
@@ -201,7 +220,9 @@ func (s *Sandbox) download(ctx context.Context, f remoteFile) error {
 	return nil
 }
 
-// Restore downloads every file of the manifest (SPC-02).
+// Restore downloads every file of the manifest (SPC-02). A manifest entry
+// whose object is missing in S3 is stale: it is skipped and removed from the
+// space, instead of blocking the start of the sandbox forever.
 func (s *Sandbox) Restore(ctx context.Context) error {
 	m, err := s.manifest(ctx)
 	if err != nil {
@@ -212,11 +233,27 @@ func (s *Sandbox) Restore(ctx context.Context) error {
 			continue
 		}
 		if err := s.download(ctx, f); err != nil {
+			if errors.Is(err, errObjectMissing) {
+				slog.Warn("space object is missing, skipped", "path", f.Path, "err", err)
+				s.dropStale(ctx, f.Path)
+				continue
+			}
 			return fmt.Errorf("restore %s: %w", f.Path, err)
 		}
 	}
 	slog.Info("space restored", "files", len(m))
 	return nil
+}
+
+// dropStale deletes the manifest row of a missing object so the next manifest
+// no longer names it. A failure is logged and left for the next sync to retry.
+func (s *Sandbox) dropStale(ctx context.Context, p string) {
+	resp, err := s.api(ctx, http.MethodDelete, "objects", p, nil, nil)
+	if err != nil {
+		slog.Warn("drop stale space entry", "path", p, "err", err)
+		return
+	}
+	resp.Body.Close()
 }
 
 // scan lists the local files with size and modification time.
@@ -392,6 +429,9 @@ func (s *Sandbox) pull(ctx context.Context, local map[string]entry) error {
 		}
 		if err := s.download(ctx, f); err != nil {
 			slog.Warn("pull", "path", f.Path, "err", err)
+			if errors.Is(err, errObjectMissing) {
+				s.dropStale(ctx, f.Path)
+			}
 		}
 	}
 	s.mu.Lock()
