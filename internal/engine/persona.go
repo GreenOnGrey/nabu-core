@@ -33,8 +33,25 @@ type Persona struct {
 	Catalog []string // titles of the connected tools
 	// Documents: the service of documents is among the tools (FTR.NAB.CHAT-0003 R17).
 	Documents bool
+	// Plugins are the prompts of the enabled plugins granted to the user (FTR.NAB.PLG-0001).
+	Plugins []string
 	// Group is set for a group agent (FTR.NAB.CMN-0002 R16).
 	Group *GroupInfo
+}
+
+func pluginPromptLines(prompts []string) string {
+	var b strings.Builder
+	for _, raw := range prompts {
+		prompt := strings.TrimSpace(raw)
+		if prompt == "" {
+			continue
+		}
+		b.WriteString(prompt)
+		if !strings.HasSuffix(prompt, "\n") {
+			b.WriteString("\n")
+		}
+	}
+	return b.String()
 }
 
 // GroupInfo describes the chat of a group agent.
@@ -45,7 +62,7 @@ type GroupInfo struct {
 // Hash changes when the instructions must change: the profile and the tools.
 func (p Persona) Hash() string {
 	h := sha256.New()
-	fmt.Fprintf(h, "%s|%s|%s|%s|%v|%v", p.Agent.Name, p.Agent.Tone, p.User.Timezone, p.User.Language, p.Catalog, p.Documents)
+	fmt.Fprintf(h, "%s|%s|%s|%s|%v|%v|%v", p.Agent.Name, p.Agent.Tone, p.User.Timezone, p.User.Language, p.Catalog, p.Documents, p.Plugins)
 	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 
@@ -82,6 +99,10 @@ func (p Persona) Instructions() string {
 	}
 	if len(p.Catalog) > 0 {
 		b.WriteString("Tools the user connected: " + strings.Join(p.Catalog, "; ") + ". You act in these systems on behalf of the user, with the user's rights.\n")
+	}
+	if block := pluginPromptLines(p.Plugins); block != "" {
+		b.WriteString("\nInstructions of active plugins (use their tools as described):\n")
+		b.WriteString(block)
 	}
 	// Repeated last: after long tool output in another language models drift
 	// from the rule given at the top (FTR.NAB.CMN-0001 tech, decision 22).
@@ -124,8 +145,14 @@ func (p Persona) groupInstructions() string {
 // Update is prepended to the next prompt of an open session when the
 // profile changed (CONV-01).
 func (p Persona) Update() string {
-	return "[Nabu: your profile changed. From now on your name is " + p.Agent.Name + " and your tone is " +
+	msg := "[Nabu: your profile changed. From now on your name is " + p.Agent.Name + " and your tone is " +
 		tones[p.Agent.Tone] + ".]"
+	if block := pluginPromptLines(p.Plugins); block != "" {
+		msg += "\n\nInstructions of active plugins (the set of plugins may have changed; follow only these):\n" + block
+	} else {
+		msg += "\n\nNo plugin instructions are active now."
+	}
+	return msg
 }
 
 // channelRules are the rules of the channel of a message (R9).

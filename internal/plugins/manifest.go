@@ -30,6 +30,9 @@ type Manifest struct {
 	ServiceAgents  []string    `json:"serviceAgents,omitempty"`
 	Lifecycle      Lifecycle   `json:"lifecycle"`
 	Capabilities   []string    `json:"capabilities,omitempty"`
+	// AgentPrompt is added to the system prompt of a personal agent while the
+	// plugin is enabled and granted to the user (FTR.NAB.PLG-0001).
+	AgentPrompt string `json:"agentPrompt,omitempty"`
 }
 
 // UIManifest declares the UI module and its menu sections.
@@ -107,6 +110,9 @@ func (m Manifest) Validate(wantID string) error {
 	}
 	if m.MCP.URL != "" && strings.Contains(m.MCP.URL, "://") {
 		return errors.New("mcp.url must be a relative path")
+	}
+	if len(strings.TrimSpace(m.AgentPrompt)) > 8<<10 {
+		return errors.New("agentPrompt is longer than 8 KiB")
 	}
 	return nil
 }

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -346,6 +347,37 @@ func (s *Service) Available(ctx context.Context, uid uuid.UUID) ([]PublicPlugin,
 		out = append(out, PublicPlugin{ID: p.ID, Name: p.Name, Version: p.Version, UI: p.Manifest.UI})
 	}
 	return out, nil
+}
+
+// AgentPrompts returns the system prompts of the enabled plugins granted to
+// the user (FTR.NAB.PLG-0001): they are added to the instructions of the
+// personal agent while the plugin is active.
+func (s *Service) AgentPrompts(ctx context.Context, uid uuid.UUID) []string {
+	var granted map[string]bool
+	if s.Access != nil {
+		ps, err := s.Access.Plugins(ctx, uid)
+		if err != nil {
+			return nil
+		}
+		granted = ps
+	}
+	list, err := s.List(ctx)
+	if err != nil {
+		return nil
+	}
+	out := []string{}
+	for _, p := range list {
+		if !p.Enabled || p.Status == "incompatible" {
+			continue
+		}
+		if granted != nil && !granted[p.ID] {
+			continue
+		}
+		if prompt := strings.TrimSpace(p.Manifest.AgentPrompt); prompt != "" {
+			out = append(out, prompt)
+		}
+	}
+	return out
 }
 
 // AdminSections returns the admin sections of enabled plugins in plugin order.
