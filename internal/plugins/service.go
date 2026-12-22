@@ -2,6 +2,8 @@ package plugins
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -73,6 +75,7 @@ type Plugin struct {
 	AdminPath     *string         `json:"adminPath"`
 	AdminLabelKey string          `json:"adminLabelKey,omitempty"`
 	UIEntry       string          `json:"uiEntry"`
+	Revision      string          `json:"revision,omitempty"`
 	Manifest      Manifest        `json:"-"`
 	RawManifest   json.RawMessage `json:"-"`
 	Endpoint      string          `json:"-"`
@@ -81,10 +84,11 @@ type Plugin struct {
 
 // PublicPlugin is a plugin visible to a user.
 type PublicPlugin struct {
-	ID      string     `json:"id"`
-	Name    string     `json:"name"`
-	Version string     `json:"version"`
-	UI      UIManifest `json:"ui"`
+	ID       string     `json:"id"`
+	Name     string     `json:"name"`
+	Version  string     `json:"version"`
+	Revision string     `json:"revision,omitempty"`
+	UI       UIManifest `json:"ui"`
 }
 
 // MenuItem is an item of the top bar (FTR.NAB.PLG-0001 R3).
@@ -198,6 +202,7 @@ func scanPlugin(row pgx.Row) (*Plugin, error) {
 		return nil, err
 	}
 	p.RawManifest = raw
+	p.Revision = manifestRevision(raw)
 	_ = json.Unmarshal(raw, &p.Manifest)
 	if p.APIVersion == "" {
 		p.APIVersion = "1"
@@ -215,6 +220,55 @@ func scanPlugin(row pgx.Row) (*Plugin, error) {
 		p.AdminLabelKey = p.Manifest.UI.AdminSections[0].LabelKey
 	}
 	return &p, nil
+}
+
+func manifestRevision(raw []byte) string {
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:6])
+}
+
+// Refresh re-reads the manifest of an already running plugin and updates its
+// registry entry without restarting the core. It does not deploy a new image.
+func (s *Service) Refresh(ctx context.Context, id string) (*Plugin, error) {
+	var install *Install
+	for i := range s.Installs {
+		if s.Installs[i].ID == id {
+			install = &s.Installs[i]
+			break
+		}
+	}
+	if install == nil {
+		return nil, apperr.NotFound("plugin_not_found", "plugin not found").With("plugin", id)
+	}
+	previousVersion := ""
+	if prev, err := s.Get(ctx, id); err == nil && prev != nil {
+		previousVersion = prev.Version
+	}
+	m, err := FetchManifest(ctx, s.client(), install.URL, id, s.maxBody())
+	if err != nil {
+		return nil, apperr.Unavailable("plugin_manifest_unavailable", "could not read plugin manifest: "+err.Error()).With("plugin", id)
+	}
+	if err := m.Validate(id); err != nil {
+		return nil, apperr.Unprocessable("invalid_plugin_manifest", err.Error()).With("plugin", id)
+	}
+	raw, _ := json.Marshal(m)
+	if err := s.upsert(ctx, *install, m, string(raw)); err != nil {
+		return nil, err
+	}
+	s.cache.mu.Lock()
+	delete(s.cache.expires, id)
+	delete(s.cache.tools, id)
+	s.cache.mu.Unlock()
+	p, err := s.Get(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if s.Events != nil {
+		s.Events.Publish(ctx, events.Event{Type: "plugins.changed", Data: map[string]any{
+			"plugin": id, "version": p.Version, "revision": p.Revision, "previousVersion": previousVersion,
+		}})
+	}
+	return p, nil
 }
 
 // List lists installed plugins.
@@ -344,7 +398,7 @@ func (s *Service) Available(ctx context.Context, uid uuid.UUID) ([]PublicPlugin,
 		if len(p.Manifest.UI.Sections) == 0 {
 			continue
 		}
-		out = append(out, PublicPlugin{ID: p.ID, Name: p.Name, Version: p.Version, UI: p.Manifest.UI})
+		out = append(out, PublicPlugin{ID: p.ID, Name: p.Name, Version: p.Version, Revision: p.Revision, UI: p.Manifest.UI})
 	}
 	return out, nil
 }
@@ -561,6 +615,22 @@ func (s *Service) AdminRoutes(r chi.Router) {
 			return err
 		}
 		httpx.JSON(w, 200, map[string]any{"items": list})
+		return nil
+	}))
+	r.Post("/plugins/{id}/refresh", h(func(w http.ResponseWriter, r *http.Request) error {
+		id := chi.URLParam(r, "id")
+		actor, _ := httpx.MustPrincipal(r)
+		p, err := s.Refresh(r.Context(), id)
+		if err != nil {
+			if actor != nil {
+				s.auditEvent(r.Context(), id, &actor.UserID, true, "plugin.refresh", nil, nil, errorStatus(err), err.Error())
+			}
+			return err
+		}
+		if actor != nil {
+			s.auditEvent(r.Context(), id, &actor.UserID, true, "plugin.refresh", nil, map[string]any{"version": p.Version, "revision": p.Revision}, 200, "")
+		}
+		httpx.JSON(w, 200, p)
 		return nil
 	}))
 	r.Patch("/plugins/{id}", h(func(w http.ResponseWriter, r *http.Request) error {

@@ -216,7 +216,7 @@ func (s *Service) dashboardRoutes(r chi.Router) {
 	r.Post("/cards", h(func(w http.ResponseWriter, r *http.Request) error {
 		var in struct {
 			UserID         uuid.UUID       `json:"userId"`
-			ConversationID uuid.UUID       `json:"conversationId"`
+			ConversationID *uuid.UUID      `json:"conversationId"`
 			CardID         string          `json:"cardId"`
 			CardKey        string          `json:"cardKey"`
 			Text           string          `json:"text"`
@@ -225,17 +225,35 @@ func (s *Service) dashboardRoutes(r chi.Router) {
 		if err := httpx.Decode(r, &in); err != nil {
 			return err
 		}
-		if in.UserID == uuid.Nil || in.ConversationID == uuid.Nil || in.CardID == "" || in.CardKey == "" || len(in.Payload) == 0 {
-			return apperr.Unprocessable("invalid_card", "userId, conversationId, cardId, cardKey and payload are required")
+		if in.UserID == uuid.Nil || in.CardID == "" || in.CardKey == "" || len(in.Payload) == 0 {
+			return apperr.Unprocessable("invalid_card", "userId, cardId, cardKey and payload are required")
 		}
 		if s.Chat == nil {
 			return apperr.Unavailable("chat_unavailable", "chat card bridge is not configured")
 		}
-		m, created, err := s.Chat.UpsertPluginCard(r.Context(), chi.URLParam(r, "id"), in.UserID, in.ConversationID, in.CardID, in.CardKey, in.Payload, in.Text)
+		pluginID := chi.URLParam(r, "id")
+		if in.ConversationID == nil || *in.ConversationID == uuid.Nil {
+			ms, err := s.Chat.UpdatePluginCardsByCardID(r.Context(), pluginID, in.UserID, in.CardID, in.CardKey, in.Payload, in.Text)
+			if err != nil {
+				return err
+			}
+			items := make([]map[string]any, 0, len(ms))
+			for i := range ms {
+				items = append(items, map[string]any{"messageId": ms[i].ID, "conversationId": ms[i].ConversationID})
+			}
+			resp := map[string]any{"items": items, "updated": len(items), "created": false}
+			if len(ms) > 0 {
+				resp["messageId"] = ms[0].ID
+				resp["conversationId"] = ms[0].ConversationID
+			}
+			httpx.JSON(w, 200, resp)
+			return nil
+		}
+		m, created, err := s.Chat.UpsertPluginCard(r.Context(), pluginID, in.UserID, *in.ConversationID, in.CardID, in.CardKey, in.Payload, in.Text)
 		if err != nil {
 			return err
 		}
-		httpx.JSON(w, 200, map[string]any{"messageId": m.ID, "created": created})
+		httpx.JSON(w, 200, map[string]any{"messageId": m.ID, "conversationId": m.ConversationID, "created": created})
 		return nil
 	}))
 	r.Get("/users/{userId}/profile", h(func(w http.ResponseWriter, r *http.Request) error {

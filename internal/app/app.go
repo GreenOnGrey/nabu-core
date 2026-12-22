@@ -655,6 +655,7 @@ func RunAPI(ctx context.Context, cfg *config.Config, version string) error {
 	c.clients.TokenRoute(r)
 	r.Route("/api/v1", func(r chi.Router) {
 		r.With(authH.Authenticate).Get("/config", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "no-store")
 			cfg := pubCfg
 			cfg.VoiceStream = c.chatAPI.Dictation(r.Context())
 			cfg.Channels = map[string]bool{}

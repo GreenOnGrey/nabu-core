@@ -56,3 +56,20 @@ func (a *API) UpsertPluginCard(ctx context.Context, pluginID string, uid, conv u
 	a.Events.Publish(ctx, events.Event{Type: events.MessageDone, UserID: &uid, Data: m})
 	return m, created, nil
 }
+
+// UpdatePluginCardsByCardID updates existing plugin cards of the user by cardId
+// without a conversation binding and publishes message.done for each.
+func (a *API) UpdatePluginCardsByCardID(ctx context.Context, pluginID string, uid uuid.UUID, cardID, cardKey string, payload json.RawMessage, text string) ([]Message, error) {
+	ms, err := a.Store.UpdateCardsByCardID(ctx, uid, pluginID, cardID, cardKey, payload, text)
+	if err != nil {
+		return nil, err
+	}
+	card := cardJSON(pluginID, cardID, cardKey, payload)
+	for i := range ms {
+		m := ms[i]
+		m.Card = card
+		a.Events.Publish(ctx, events.Event{Type: events.MessageDone, UserID: &uid, Data: m})
+		ms[i] = m
+	}
+	return ms, nil
+}
