@@ -184,7 +184,7 @@ func (s *Store) CreateKindConversation(ctx context.Context, uid uuid.UUID, kind,
 // AnswerFor returns the assistant answer of a user message (or nil while none
 // has been created yet).
 func (s *Store) AnswerFor(ctx context.Context, userMsgID uuid.UUID) (*Message, error) {
-	m, err := scanMsg(s.Pool.QueryRow(ctx, `SELECT `+msgCols+` FROM messages WHERE reply_to=$1 AND role='assistant' ORDER BY created_at DESC LIMIT 1`, userMsgID))
+	m, err := scanMsg(s.Pool.QueryRow(ctx, `SELECT `+msgCols+` FROM messages m WHERE m.reply_to=$1 AND m.role='assistant' ORDER BY m.created_at DESC LIMIT 1`, userMsgID))
 	if err != nil {
 		if postgres.IsNoRows(err) {
 			return nil, nil
