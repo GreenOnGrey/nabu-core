@@ -571,12 +571,28 @@ func (s *Store) SetModel(ctx context.Context, id uuid.UUID, model string) {
 // user (FTR.NAB.DSH-0002 plugin chat cards). The card key is cardId inside the
 // conversation; the message is updated in place on repeat.
 func (s *Store) UpsertCard(ctx context.Context, uid, conv uuid.UUID, cardID, cardKey string, payload json.RawMessage, text string) (*Message, bool, error) {
-	if _, err := s.Get(ctx, uid, conv); err != nil {
+	return s.upsertCard(ctx, uid, conv, false, cardID, cardKey, payload, text)
+}
+
+// UpsertCardIncludingTask is UpsertCard for the hidden task conversations of
+// the plugin bridge (FTR.NAB.DSH-0002).
+func (s *Store) UpsertCardIncludingTask(ctx context.Context, uid, conv uuid.UUID, cardID, cardKey string, payload json.RawMessage, text string) (*Message, bool, error) {
+	return s.upsertCard(ctx, uid, conv, true, cardID, cardKey, payload, text)
+}
+
+func (s *Store) upsertCard(ctx context.Context, uid, conv uuid.UUID, includeTask bool, cardID, cardKey string, payload json.RawMessage, text string) (*Message, bool, error) {
+	var err error
+	if includeTask {
+		_, err = s.GetIncludingTask(ctx, uid, conv)
+	} else {
+		_, err = s.Get(ctx, uid, conv)
+	}
+	if err != nil {
 		return nil, false, err
 	}
 	card, _ := json.Marshal(map[string]any{"pluginId": "", "cardId": cardID, "cardKey": cardKey, "payload": payload})
 	var existing uuid.UUID
-	err := s.Pool.QueryRow(ctx, `SELECT id FROM messages WHERE conversation_id=$1 AND card->>'cardId'=$2 ORDER BY created_at DESC LIMIT 1`, conv, cardID).Scan(&existing)
+	err = s.Pool.QueryRow(ctx, `SELECT id FROM messages WHERE conversation_id=$1 AND card->>'cardId'=$2 ORDER BY created_at DESC LIMIT 1`, conv, cardID).Scan(&existing)
 	if err == nil {
 		if _, err := s.Pool.Exec(ctx, `UPDATE messages SET card=$2, text=COALESCE(NULLIF($3,''), text) WHERE id=$1`, existing, []byte(card), text); err != nil {
 			return nil, false, err

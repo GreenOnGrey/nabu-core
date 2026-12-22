@@ -260,63 +260,7 @@ func newCore(ctx context.Context, cfg *config.Config) (*core, error) {
 	c.chatAPI.Skills = func(ctx context.Context, uid uuid.UUID) ([]chat.Skill, error) {
 		return ChatSkills(ctx, c.catalog, c.groups, c.space, uid)
 	}
-	// FTR.NAB.DSH-0002: internal chat bridge for the dashboards plugin.
-	c.plugins.ChatCreate = func(ctx context.Context, uid uuid.UUID, title string) (uuid.UUID, error) {
-		conv, err := c.chat.CreateKindConversation(ctx, uid, "task", title)
-		if err != nil {
-			return uuid.Nil, err
-		}
-		return conv.ID, nil
-	}
-	c.plugins.ChatPost = func(ctx context.Context, pluginID string, uid, conv uuid.UUID, text, channel string, msgCtx json.RawMessage, attachmentIDs []uuid.UUID, voice bool, modelConn, model, pluginKind string) (uuid.UUID, error) {
-		m, err := c.chatAPI.PostMessage(ctx, uid, &conv, chat.PostInput{Text: text, Channel: channel, Context: msgCtx,
-			Attachments: attachmentIDs, Voice: voice, ModelConnectionID: modelConn, Model: model, PluginID: pluginID, PluginKind: pluginKind, AllowTask: true})
-		if err != nil {
-			return uuid.Nil, err
-		}
-		return m.ID, nil
-	}
-	c.plugins.UserReadOnlyMCP = func(ctx context.Context, uid uuid.UUID, runID string, ttl time.Duration) ([]services.CallerMCP, error) {
-		servers, headers, err := c.catalog.ForUserReadOnly(ctx, uid, runID, ttl)
-		if err != nil {
-			return nil, err
-		}
-		out := make([]services.CallerMCP, 0, len(servers))
-		for _, srv := range servers {
-			out = append(out, services.CallerMCP{Name: srv.Name, URL: srv.URL, Headers: headers[srv.Name]})
-		}
-		return out, nil
-	}
-	c.plugins.ChatCard = func(ctx context.Context, pluginID string, uid, conv uuid.UUID, cardID, cardKey string, payload json.RawMessage, text string) (*chat.Message, bool, error) {
-		m, created, err := c.chat.UpsertCard(ctx, uid, conv, cardID, cardKey, payload, text)
-		if err != nil {
-			return nil, false, err
-		}
-		card, _ := json.Marshal(map[string]any{"pluginId": pluginID, "cardId": cardID, "cardKey": cardKey, "payload": payload})
-		m.Card = card
-		typ := events.MessageDone
-		if created {
-			typ = events.MessageCreated
-		}
-		c.events.Publish(ctx, events.Event{Type: typ, UserID: &uid, Data: m})
-		c.events.Publish(ctx, events.Event{Type: events.MessageDone, UserID: &uid, Data: m})
-		return m, created, nil
-	}
-	c.plugins.ChatAnswer = func(ctx context.Context, uid, userMsgID uuid.UUID) (status, text, errClass, errText string, err error) {
-		_ = uid
-		m, err := c.chat.AnswerFor(ctx, userMsgID)
-		if err != nil {
-			return "", "", "", "", err
-		}
-		if m == nil {
-			return "running", "", "", "", nil
-		}
-		status = m.Status
-		if status == "pending" || status == "streaming" {
-			status = "running"
-		}
-		return status, m.Text, derefString(m.ErrorClass), derefString(m.ErrorText), nil
-	}
+	c.plugins.Chat = c.chatAPI
 	c.accounts = &accounts.Service{Pool: pool, S3: s3, Events: pub, Ledger: c.ledger}
 	c.accounts.Lifecycle = func(ctx context.Context, uid uuid.UUID, event string) {
 		c.plugins.EmitUser(ctx, uid, event)
@@ -1323,11 +1267,4 @@ func pingEmbeddings(ctx context.Context, baseURL, key, model string) error {
 		return fmt.Errorf("embeddings: empty answer")
 	}
 	return nil
-}
-
-func derefString(p *string) string {
-	if p == nil {
-		return ""
-	}
-	return *p
 }

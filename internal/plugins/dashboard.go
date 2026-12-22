@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/GreenOnGrey/nabu-core/internal/apperr"
+	"github.com/GreenOnGrey/nabu-core/internal/chat"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/httpx"
 )
 
@@ -60,14 +61,37 @@ func (s *Service) dashboardRoutes(r chi.Router) {
 		if in.Title == "" {
 			in.Title = "Dashboard chat"
 		}
-		if s.ChatCreate == nil {
+		if s.Chat == nil {
 			return apperr.Unavailable("chat_unavailable", "chat bridge is not configured")
 		}
-		id, err := s.ChatCreate(r.Context(), uid, in.Title)
+		conv, err := s.Chat.CreateHiddenConversation(r.Context(), uid, in.Title)
 		if err != nil {
 			return err
 		}
-		httpx.JSON(w, http.StatusCreated, map[string]any{"id": id, "title": in.Title})
+		httpx.JSON(w, http.StatusCreated, map[string]any{"id": conv.ID, "title": in.Title})
+		return nil
+	}))
+	r.Get("/chat/users/{userId}/conversations/{conversationId}/messages", h(func(w http.ResponseWriter, r *http.Request) error {
+		uid, err := uuid.Parse(chi.URLParam(r, "userId"))
+		if err != nil {
+			return apperr.Unprocessable("invalid_user", "userId must be a UUID")
+		}
+		conv, err := uuid.Parse(chi.URLParam(r, "conversationId"))
+		if err != nil {
+			return apperr.Unprocessable("invalid_conversation", "conversationId must be a UUID")
+		}
+		page, err := httpx.ParsePage(r)
+		if err != nil {
+			return err
+		}
+		if s.Chat == nil {
+			return apperr.Unavailable("chat_unavailable", "chat bridge is not configured")
+		}
+		list, err := s.Chat.HiddenMessages(r.Context(), uid, conv, page)
+		if err != nil {
+			return err
+		}
+		httpx.JSON(w, http.StatusOK, list)
 		return nil
 	}))
 	r.Post("/chat/users/{userId}/conversations/{conversationId}/messages", h(func(w http.ResponseWriter, r *http.Request) error {
@@ -99,7 +123,7 @@ func (s *Service) dashboardRoutes(r chi.Router) {
 		if len(in.Context) > 16<<10 {
 			return apperr.Unprocessable("context_too_large", "context is larger than 16 KB")
 		}
-		if s.ChatPost == nil {
+		if s.Chat == nil {
 			return apperr.Unavailable("chat_unavailable", "chat bridge is not configured")
 		}
 		attachmentIDs := make([]uuid.UUID, 0, len(in.AttachmentIDs))
@@ -114,11 +138,19 @@ func (s *Service) dashboardRoutes(r chi.Router) {
 		if in.Model != nil {
 			modelConn, modelName = in.Model.ConnectionID, in.Model.Model
 		}
-		id, err := s.ChatPost(r.Context(), chi.URLParam(r, "id"), uid, conv, in.Text, "web", in.Context, attachmentIDs, in.Voice, modelConn, modelName, in.Purpose)
+		kind := strings.TrimSpace(in.Purpose)
+		if kind == "" {
+			kind = "chat"
+		}
+		m, err := s.Chat.PostMessage(r.Context(), uid, &conv, chat.PostInput{
+			Text: in.Text, Channel: "web", Context: in.Context, Attachments: attachmentIDs, Voice: in.Voice,
+			ModelConnectionID: modelConn, Model: modelName,
+			PluginID: chi.URLParam(r, "id"), PluginKind: kind, AllowTask: true,
+		})
 		if err != nil {
 			return err
 		}
-		httpx.JSON(w, http.StatusAccepted, map[string]any{"messageId": id})
+		httpx.JSON(w, http.StatusAccepted, map[string]any{"messageId": m.ID, "message": m})
 		return nil
 	}))
 	r.Get("/chat/users/{userId}/messages/{messageId}/answer", h(func(w http.ResponseWriter, r *http.Request) error {
@@ -130,14 +162,22 @@ func (s *Service) dashboardRoutes(r chi.Router) {
 		if err != nil {
 			return apperr.Unprocessable("invalid_message", "messageId must be a UUID")
 		}
-		if s.ChatAnswer == nil {
+		if s.Chat == nil {
 			return apperr.Unavailable("chat_unavailable", "chat bridge is not configured")
 		}
-		status, text, errClass, errText, err := s.ChatAnswer(r.Context(), uid, msg)
+		m, err := s.Chat.AnswerForUser(r.Context(), uid, msg)
 		if err != nil {
 			return err
 		}
-		httpx.JSON(w, http.StatusOK, map[string]any{"status": status, "text": text, "errorClass": errClass, "errorText": errText})
+		if m == nil {
+			httpx.JSON(w, http.StatusOK, map[string]any{"status": "running"})
+			return nil
+		}
+		status := m.Status
+		if status == "pending" || status == "streaming" {
+			status = "running"
+		}
+		httpx.JSON(w, http.StatusOK, map[string]any{"status": status, "text": m.Text, "errorClass": m.ErrorClass, "errorText": m.ErrorText})
 		return nil
 	}))
 	r.Get("/usage/daily", h(func(w http.ResponseWriter, r *http.Request) error {
@@ -188,10 +228,10 @@ func (s *Service) dashboardRoutes(r chi.Router) {
 		if in.UserID == uuid.Nil || in.ConversationID == uuid.Nil || in.CardID == "" || in.CardKey == "" || len(in.Payload) == 0 {
 			return apperr.Unprocessable("invalid_card", "userId, conversationId, cardId, cardKey and payload are required")
 		}
-		if s.ChatCard == nil {
+		if s.Chat == nil {
 			return apperr.Unavailable("chat_unavailable", "chat card bridge is not configured")
 		}
-		m, created, err := s.ChatCard(r.Context(), chi.URLParam(r, "id"), in.UserID, in.ConversationID, in.CardID, in.CardKey, in.Payload, in.Text)
+		m, created, err := s.Chat.UpsertPluginCard(r.Context(), chi.URLParam(r, "id"), in.UserID, in.ConversationID, in.CardID, in.CardKey, in.Payload, in.Text)
 		if err != nil {
 			return err
 		}

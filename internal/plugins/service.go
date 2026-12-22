@@ -49,11 +49,9 @@ type Service struct {
 	TranscribeMeeting func(ctx context.Context, audio io.Reader, filename, language, key string) (*asr.Transcript, error)
 	// CallSource invokes a source MCP tool of a catalog item with the user's access (FTR.NAB.MEM-0004 R4).
 	CallSource func(ctx context.Context, uid, itemID uuid.UUID, tool string, args json.RawMessage) (string, error)
-	// FTR.NAB.DSH-0002: internal chat bridge for plugins.
-	ChatCreate func(ctx context.Context, uid uuid.UUID, title string) (uuid.UUID, error)
-	ChatPost   func(ctx context.Context, pluginID string, uid, conv uuid.UUID, text, channel string, msgCtx json.RawMessage, attachmentIDs []uuid.UUID, voice bool, modelConn, model, pluginKind string) (uuid.UUID, error)
-	ChatAnswer func(ctx context.Context, uid, userMsgID uuid.UUID) (status, text, errClass, errText string, err error)
-	ChatCard   func(ctx context.Context, pluginID string, uid, conv uuid.UUID, cardID, cardKey string, payload json.RawMessage, text string) (*chat.Message, bool, error)
+	// Chat is the conversation layer shared by the site, delegated clients and
+	// the internal plugin bridge (FTR.NAB.DSH-0002).
+	Chat *chat.API
 	// UserReadOnlyMCP returns the owner's read-only MCP servers for a service-agent run.
 	UserReadOnlyMCP func(ctx context.Context, uid uuid.UUID, runID string, ttl time.Duration) ([]services.CallerMCP, error)
 	cache           toolCache
