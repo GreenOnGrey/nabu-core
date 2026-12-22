@@ -276,6 +276,17 @@ func newCore(ctx context.Context, cfg *config.Config) (*core, error) {
 		}
 		return m.ID, nil
 	}
+	c.plugins.UserReadOnlyMCP = func(ctx context.Context, uid uuid.UUID, runID string, ttl time.Duration) ([]services.CallerMCP, error) {
+		servers, headers, err := c.catalog.ForUserReadOnly(ctx, uid, runID, ttl)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]services.CallerMCP, 0, len(servers))
+		for _, srv := range servers {
+			out = append(out, services.CallerMCP{Name: srv.Name, URL: srv.URL, Headers: headers[srv.Name]})
+		}
+		return out, nil
+	}
 	c.plugins.ChatCard = func(ctx context.Context, pluginID string, uid, conv uuid.UUID, cardID, cardKey string, payload json.RawMessage, text string) (*chat.Message, bool, error) {
 		m, created, err := c.chat.UpsertCard(ctx, uid, conv, cardID, cardKey, payload, text)
 		if err != nil {

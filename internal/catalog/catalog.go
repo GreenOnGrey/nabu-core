@@ -1226,6 +1226,43 @@ func (s *Service) ForSession(ctx context.Context, uid uuid.UUID, ch, conv string
 	return out, rows.Err()
 }
 
+// ForUserReadOnly lists the read-only MCP servers available to a user for a
+// plugin service-agent run (FTR.NAB.DSH-0002 R8). Personal credentials are
+// resolved in the core proxy per call; only whole items marked read-only are used.
+func (s *Service) ForUserReadOnly(ctx context.Context, uid uuid.UUID, runID string, ttl time.Duration) ([]agent.MCPServer, map[string]map[string]string, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT c.id, c.name, COALESCE(c.title,''), COALESCE(c.description,''), c.exposure
+		FROM catalog_items c JOIN user_connections u ON u.item_id = c.id AND u.user_id = $1
+		WHERE c.published AND c.type = 'mcp' AND c.read_only ORDER BY c.name`, uid)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	g, err := s.granted(ctx, uid)
+	if err != nil {
+		return nil, nil, err
+	}
+	var servers []agent.MCPServer
+	headers := map[string]map[string]string{}
+	for rows.Next() {
+		var id uuid.UUID
+		var name, title, desc, exposure string
+		if err := rows.Scan(&id, &name, &title, &desc, &exposure); err != nil {
+			return nil, nil, err
+		}
+		if g != nil && !g[id] {
+			continue
+		}
+		d := title
+		if desc != "" {
+			d = strings.TrimSpace(title + ": " + desc)
+		}
+		servers = append(servers, agent.MCPServer{Name: name, URL: s.InternalURL + "/internal/v1/mcp-proxy/" + id.String(),
+			HeaderNames: []string{"Authorization"}, Exposure: exposure, Description: d})
+		headers[name] = map[string]string{"Authorization": "Bearer " + s.ProxyToken(uid, id, "service", runID, ttl)}
+	}
+	return servers, headers, rows.Err()
+}
+
 // ForServiceAgent resolves platform MCP items and skills by name for a
 // service agent (R15: only platform items).
 func (s *Service) ForServiceAgent(ctx context.Context, mcpNames, skillNames []string, runID string, ttl time.Duration) (*SessionMCP, error) {

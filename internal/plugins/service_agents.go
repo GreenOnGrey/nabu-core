@@ -39,6 +39,7 @@ func (s *Service) serviceAgentRoutes(r chi.Router) {
 			ConnectionID string `json:"connectionId"`
 			Model        string `json:"model"`
 			Thinking     string `json:"thinking"`
+			TimeoutSec   int    `json:"timeoutSec"`
 		}
 		if err := httpx.Decode(r, &in); err != nil {
 			return err
@@ -61,8 +62,10 @@ func (s *Service) serviceAgentRoutes(r chi.Router) {
 		}
 		raw, _ := json.Marshal(model)
 		tag, err := s.Pool.Exec(r.Context(), `UPDATE service_agents
-			SET config = jsonb_set(COALESCE(config, '{}'::jsonb), '{model}', $2::jsonb), updated_at = now()
-			WHERE name = $1`, name, string(raw))
+			SET config = jsonb_set(jsonb_set(COALESCE(config, '{}'::jsonb), '{model}', $2::jsonb),
+				'{limits,timeoutSec}', to_jsonb(CASE WHEN $3 > 0 THEN $3 ELSE COALESCE((config->'limits'->>'timeoutSec')::int, 300) END)),
+				updated_at = now()
+			WHERE name = $1`, name, string(raw), in.TimeoutSec)
 		if err != nil {
 			return err
 		}

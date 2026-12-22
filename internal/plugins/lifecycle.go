@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -131,7 +132,17 @@ func (s *Service) eventRoutes(r chi.Router) {
 			_ = s.Pool.QueryRow(r.Context(), `SELECT COALESCE(email,'') FROM users WHERE id=$1`, *in.UserID).Scan(&initiator)
 		}
 		cl := &httpx.Client{ID: clientID, Name: "plugin:" + p.ID, Agents: p.Manifest.ServiceAgents, CanDelegate: true}
-		started, err := s.Services.Start(r.Context(), cl, in.Agent, services.RunInput{Input: inputText, Initiator: initiator, IdempotencyKey: in.IdempotencyKey})
+		var callerMCP []services.CallerMCP
+		if p.Manifest.MCP.URL != "" && p.Endpoint != "" {
+			callerMCP = append(callerMCP, services.CallerMCP{Name: "dashboards", URL: strings.TrimRight(p.Endpoint, "/") + p.Manifest.MCP.URL,
+				Headers: map[string]string{"Authorization": "Bearer " + s.tokenConv(p.ID, *in.UserID, "service", uuid.Nil)}})
+		}
+		if in.UserID != nil && s.UserReadOnlyMCP != nil {
+			if servers, serr := s.UserReadOnlyMCP(r.Context(), *in.UserID, s.token(p.ID, *in.UserID, "service"), 10*time.Minute); serr == nil {
+				callerMCP = append(callerMCP, servers...)
+			}
+		}
+		started, err := s.Services.Start(r.Context(), cl, in.Agent, services.RunInput{Input: inputText, Initiator: initiator, IdempotencyKey: in.IdempotencyKey, CallerMCP: callerMCP})
 		if err != nil {
 			status := 400
 			if e, ok := apperr.As(err); ok {

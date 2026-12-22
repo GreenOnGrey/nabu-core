@@ -573,6 +573,10 @@ func (e *Engine) serviceTurn(ctx context.Context, runID uuid.UUID, ag *services.
 		audit: ledger.Entry{AgentKind: "service", Agent: ag.Name, ClientID: &cid, InitiatorEmail: initiator, Channel: "client:" + clientName}}
 	connID, _ := uuid.Parse(model.ConnectionID)
 	col.usage = ledger.UsageRow{RunID: &runID, ClientID: &cid, Agent: ag.Name, Model: model.ModelID, ConnectionID: &connID}
+	if strings.HasPrefix(clientName, "plugin:") {
+		col.usage.PluginID = strings.TrimPrefix(clientName, "plugin:")
+		col.usage.PluginKind = "refresh"
+	}
 	col.costUnknown = !e.Models.PriceKnown(ctx, connID, model.ModelID)
 	e.watchStall(col, "service")
 	col.abort = func() { _ = e.Op.Abort(context.WithoutCancel(ctx), resp.SessionID) }
