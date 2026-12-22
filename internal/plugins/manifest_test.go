@@ -1,6 +1,9 @@
 package plugins
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestManifestValidate(t *testing.T) {
 	m := Manifest{ID: "demo", Name: "Demo", Version: "1.0.0", APIVersion: "1",
@@ -20,6 +23,15 @@ func TestManifestValidate(t *testing.T) {
 	m.APIVersion = "2"
 	if err := m.Validate("demo"); err == nil {
 		t.Fatal("unsupported api version accepted")
+	}
+	m.APIVersion = "1"
+	m.AgentPrompt = "Use this plugin for charts."
+	if err := m.Validate("demo"); err != nil {
+		t.Fatalf("agent prompt rejected: %v", err)
+	}
+	m.AgentPrompt = strings.Repeat("x", 8<<10+1)
+	if err := m.Validate("demo"); err == nil {
+		t.Fatal("oversized agent prompt accepted")
 	}
 }
 

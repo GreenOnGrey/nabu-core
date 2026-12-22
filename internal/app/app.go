@@ -850,6 +850,7 @@ func RunWorker(ctx context.Context, cfg *config.Config) error {
 			_, ok, _ := relayStore.Lookup(ctx, id)
 			return ok
 		},
+		PluginPrompts: c.plugins.AgentPrompts,
 	}
 	c.accounts.Sandboxes = sandboxStopper{sandboxes}
 	c.accounts.CloseSessions = eng.CloseSessions
