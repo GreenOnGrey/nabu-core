@@ -125,7 +125,8 @@ func (s *Service) cleanupBundles(ctx context.Context, days int, dryRun bool) (Cl
 	}
 	refs := map[string]bool{}
 	rows, err := s.Pool.Query(ctx, `SELECT skills_snapshot FROM catalog_items WHERE skills_snapshot IS NOT NULL
-		UNION SELECT hash FROM space_sections`)
+		UNION SELECT hash FROM space_sections
+		UNION SELECT skills_hash FROM harness_sessions WHERE closed_at IS NULL AND skills_hash <> ''`)
 	if err != nil {
 		return CleanupItem{}, err
 	}

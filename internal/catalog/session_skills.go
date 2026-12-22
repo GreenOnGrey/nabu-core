@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/GreenOnGrey/nabu-core/internal/platform/storage"
 )
 
 // Skill is a skill a user may call explicitly (FTR.NAB.CHAT-0001 R4, R5,
@@ -284,11 +286,11 @@ func (s *Service) SessionSkills(ctx context.Context, m *SessionMCP) (string, []s
 		keyb.WriteString(p.hash + "#" + p.prefix + "=" + strings.Join(p.names, ",") + ";")
 	}
 	cache.mu.Lock()
-	if h, ok := cache.merged[keyb.String()]; ok {
-		cache.mu.Unlock()
+	h, ok := cache.merged[keyb.String()]
+	cache.mu.Unlock()
+	if ok && s.bundleExists(ctx, h) {
 		return h, names, nil
 	}
-	cache.mu.Unlock()
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
 	gz.ModTime = time.Unix(0, 0)
@@ -347,6 +349,24 @@ func (s *Service) SessionSkills(ctx context.Context, m *SessionMCP) (string, []s
 	cache.merged[keyb.String()] = hash
 	cache.mu.Unlock()
 	return hash, names, nil
+}
+
+// bundleExists reports whether the content-addressed skills object is in S3.
+func (s *Service) bundleExists(ctx context.Context, hash string) bool {
+	if s.S3 == nil {
+		return false
+	}
+	key := "skills/" + strings.TrimPrefix(hash, "sha256:") + ".tar.gz"
+	if st, ok := s.S3.(storage.Statter); ok {
+		_, err := st.Stat(ctx, key)
+		return err == nil
+	}
+	rc, err := s.S3.Get(ctx, key)
+	if err != nil {
+		return false
+	}
+	_ = rc.Close()
+	return true
 }
 
 // StoreBundle puts a session bundle under its sha256 and returns the hash.
