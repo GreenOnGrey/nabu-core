@@ -211,6 +211,9 @@ type PostInput struct {
 	Model             string
 	PluginID          string
 	PluginKind        string
+	// AllowTask lets the internal plugin bridge reach a hidden task
+	// conversation (FTR.NAB.DSH-0002); public posts never set it.
+	AllowTask bool
 }
 
 // skill checks that the user may call the skill (R5, SKL-04).
@@ -253,6 +256,8 @@ func (a *API) PostMessage(ctx context.Context, uid uuid.UUID, conv *uuid.UUID, i
 	var err error
 	if conv == nil {
 		c, err = a.Store.Main(ctx, uid)
+	} else if in.AllowTask {
+		c, err = a.Store.GetIncludingTask(ctx, uid, *conv)
 	} else {
 		c, err = a.Store.Get(ctx, uid, *conv)
 	}

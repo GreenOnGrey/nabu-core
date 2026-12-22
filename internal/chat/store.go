@@ -138,6 +138,17 @@ func (s *Store) Get(ctx context.Context, uid, id uuid.UUID) (*Conversation, erro
 	return c, err
 }
 
+// GetIncludingTask loads a conversation including hidden task conversations.
+// Used only by the internal plugin chat bridge (FTR.NAB.DSH-0002): public
+// routes keep using Get and never see task conversations.
+func (s *Store) GetIncludingTask(ctx context.Context, uid, id uuid.UUID) (*Conversation, error) {
+	c, err := scanConv(s.Pool.QueryRow(ctx, `SELECT `+convCols+` FROM conversations WHERE id = $1 AND user_id = $2`, id, uid))
+	if postgres.IsNoRows(err) {
+		return nil, apperr.NotFound("not_found", "conversation not found")
+	}
+	return c, err
+}
+
 // List lists the main conversation and the topics (archived or active).
 func (s *Store) List(ctx context.Context, uid uuid.UUID, archived bool) ([]Conversation, error) {
 	if _, err := s.Main(ctx, uid); err != nil {
