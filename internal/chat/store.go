@@ -625,6 +625,44 @@ func (s *Store) upsertCard(ctx context.Context, uid, conv uuid.UUID, includeTask
 	return final, true, nil
 }
 
+// UpdateCardsByCardID updates every plugin card of the user with the given
+// cardId in place (FTR.NAB.DSH-0002). It is the fallback for cards created
+// before the plugin stored its conversation binding.
+func (s *Store) UpdateCardsByCardID(ctx context.Context, uid uuid.UUID, pluginID, cardID, cardKey string, payload json.RawMessage, text string) ([]Message, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT m.id FROM messages m JOIN conversations c ON c.id=m.conversation_id
+		WHERE c.user_id=$1 AND m.card->>'cardId'=$2 AND m.card->>'pluginId'=$3
+		ORDER BY m.created_at`, uid, cardID, pluginID)
+	if err != nil {
+		return nil, err
+	}
+	ids := []uuid.UUID{}
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	card := cardJSON(pluginID, cardID, cardKey, payload)
+	out := make([]Message, 0, len(ids))
+	for _, id := range ids {
+		if _, err := s.Pool.Exec(ctx, `UPDATE messages SET card=$2, text=COALESCE(NULLIF($3,''), text) WHERE id=$1`, id, []byte(card), text); err != nil {
+			return nil, err
+		}
+		m, err := s.Message(ctx, uid, id)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *m)
+	}
+	return out, nil
+}
+
 // SetCard attaches a card to a message (the digest of commitments).
 func (s *Store) SetCard(ctx context.Context, id uuid.UUID, card json.RawMessage) error {
 	_, err := s.Pool.Exec(ctx, `UPDATE messages SET card = $2 WHERE id = $1`, id, []byte(card))
