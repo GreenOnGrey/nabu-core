@@ -17,6 +17,7 @@ import (
 
 	"github.com/GreenOnGrey/nabu-core/internal/access"
 	"github.com/GreenOnGrey/nabu-core/internal/apperr"
+	"github.com/GreenOnGrey/nabu-core/internal/chat"
 	"github.com/GreenOnGrey/nabu-core/internal/ledger"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/asr"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/events"
@@ -50,9 +51,12 @@ type Service struct {
 	CallSource func(ctx context.Context, uid, itemID uuid.UUID, tool string, args json.RawMessage) (string, error)
 	// FTR.NAB.DSH-0002: internal chat bridge for plugins.
 	ChatCreate func(ctx context.Context, uid uuid.UUID, title string) (uuid.UUID, error)
-	ChatPost   func(ctx context.Context, uid, conv uuid.UUID, text, channel string, msgCtx json.RawMessage) (uuid.UUID, error)
+	ChatPost   func(ctx context.Context, pluginID string, uid, conv uuid.UUID, text, channel string, msgCtx json.RawMessage, modelConn, model, pluginKind string) (uuid.UUID, error)
 	ChatAnswer func(ctx context.Context, uid, userMsgID uuid.UUID) (status, text, errClass, errText string, err error)
-	cache      toolCache
+	ChatCard   func(ctx context.Context, pluginID string, uid, conv uuid.UUID, cardID, cardKey string, payload json.RawMessage, text string) (*chat.Message, bool, error)
+	// UserReadOnlyMCP returns the owner's read-only MCP servers for a service-agent run.
+	UserReadOnlyMCP func(ctx context.Context, uid uuid.UUID, runID string, ttl time.Duration) ([]services.CallerMCP, error)
+	cache           toolCache
 	// OnJobHook is called after a job run for tests/observability.
 	OnJobHook func(ctx context.Context, pluginID, kind string, ok bool)
 }

@@ -21,12 +21,20 @@ import (
 func Audience(id string) string { return "nabu:plugin:" + id }
 
 func (s *Service) token(id string, uid uuid.UUID, scope string) string {
-	return s.Signer.Issue(jwt.Claims{
+	return s.tokenConv(id, uid, scope, uuid.Nil)
+}
+
+func (s *Service) tokenConv(id string, uid uuid.UUID, scope string, conv uuid.UUID) string {
+	c := jwt.Claims{
 		Subject:  scope + ":" + uid.String(),
 		Audience: Audience(id),
 		User:     uid.String(),
 		Scope:    []string{scope, "plugin:" + id},
-	}, time.Minute)
+	}
+	if conv != uuid.Nil {
+		c.Conversation = conv.String()
+	}
+	return s.Signer.Issue(c, time.Minute)
 }
 
 func (s *Service) auditProxy(ctx context.Context, pluginID string, uid uuid.UUID, admin bool, method, path string, status int, errText string) {

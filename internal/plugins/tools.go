@@ -104,7 +104,7 @@ func (s *Service) pluginTools(ctx context.Context, p *Plugin, uid uuid.UUID, sco
 					s.auditEvent(ctx, pid, &g.UserID, false, "tool.call", &pid, map[string]any{"tool": name}, http.StatusForbidden, "plugin_not_granted")
 					return "", &mcp.ToolError{Msg: "plugin is not available"}
 				}
-				return s.callTool(ctx, pid, g.UserID, name, args)
+				return s.callTool(ctx, pid, g.UserID, g.Conversation, name, args)
 			},
 		})
 	}
@@ -119,7 +119,7 @@ type errHTTP int
 func (e errHTTP) Error() string { return "HTTP " + http.StatusText(int(e)) }
 
 // callTool invokes tools/call on the plugin MCP endpoint and audits the call.
-func (s *Service) callTool(ctx context.Context, pluginID string, uid uuid.UUID, name string, args json.RawMessage) (string, error) {
+func (s *Service) callTool(ctx context.Context, pluginID string, uid, conv uuid.UUID, name string, args json.RawMessage) (string, error) {
 	p, err := s.Get(ctx, pluginID)
 	if err != nil {
 		return "", &mcp.ToolError{Msg: "plugin is not available"}
@@ -137,7 +137,7 @@ func (s *Service) callTool(ctx context.Context, pluginID string, uid uuid.UUID, 
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
-	req.Header.Set("Authorization", "Bearer "+s.token(p.ID, uid, "user"))
+	req.Header.Set("Authorization", "Bearer "+s.tokenConv(p.ID, uid, "user", conv))
 	resp, err := s.client().Do(req)
 	if err != nil {
 		s.auditEvent(ctx, p.ID, &uid, false, name, &p.ID, json.RawMessage(args), http.StatusServiceUnavailable, err.Error())

@@ -556,6 +556,41 @@ func (s *Store) SetModel(ctx context.Context, id uuid.UUID, model string) {
 	_, _ = s.Pool.Exec(ctx, `UPDATE messages SET model = NULLIF($2,'') WHERE id = $1`, id, model)
 }
 
+// UpsertCard creates or updates a plugin card message in a conversation of the
+// user (FTR.NAB.DSH-0002 plugin chat cards). The card key is cardId inside the
+// conversation; the message is updated in place on repeat.
+func (s *Store) UpsertCard(ctx context.Context, uid, conv uuid.UUID, cardID, cardKey string, payload json.RawMessage, text string) (*Message, bool, error) {
+	if _, err := s.Get(ctx, uid, conv); err != nil {
+		return nil, false, err
+	}
+	card, _ := json.Marshal(map[string]any{"pluginId": "", "cardId": cardID, "cardKey": cardKey, "payload": payload})
+	var existing uuid.UUID
+	err := s.Pool.QueryRow(ctx, `SELECT id FROM messages WHERE conversation_id=$1 AND card->>'cardId'=$2 ORDER BY created_at DESC LIMIT 1`, conv, cardID).Scan(&existing)
+	if err == nil {
+		if _, err := s.Pool.Exec(ctx, `UPDATE messages SET card=$2, text=COALESCE(NULLIF($3,''), text) WHERE id=$1`, existing, []byte(card), text); err != nil {
+			return nil, false, err
+		}
+		m, err := s.Message(ctx, uid, existing)
+		return m, false, err
+	}
+	if !postgres.IsNoRows(err) {
+		return nil, false, err
+	}
+	m, err := s.AddAssistant(ctx, conv, "plugin", nil, "", nil)
+	if err != nil {
+		return nil, false, err
+	}
+	final, err := s.Finish(ctx, m.ID, text, "done", nil, "", "")
+	if err != nil {
+		return nil, false, err
+	}
+	if err := s.SetCard(ctx, m.ID, card); err != nil {
+		return nil, false, err
+	}
+	final.Card = card
+	return final, true, nil
+}
+
 // SetCard attaches a card to a message (the digest of commitments).
 func (s *Store) SetCard(ctx context.Context, id uuid.UUID, card json.RawMessage) error {
 	_, err := s.Pool.Exec(ctx, `UPDATE messages SET card = $2 WHERE id = $1`, id, []byte(card))

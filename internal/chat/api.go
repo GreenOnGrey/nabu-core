@@ -52,6 +52,11 @@ type Inbound struct {
 	// then the id of the job; Instructions guide a compaction.
 	Command      string `json:"command,omitempty"`
 	Instructions string `json:"instructions,omitempty"`
+
+	ModelConnectionID string `json:"modelConnectionId,omitempty"`
+	Model             string `json:"model,omitempty"`
+	PluginID          string `json:"pluginId,omitempty"`
+	PluginKind        string `json:"pluginKind,omitempty"`
 }
 
 // Commands of a conversation.
@@ -196,12 +201,16 @@ func (a *API) Post(ctx context.Context, uid uuid.UUID, conv *uuid.UUID, text, ch
 
 // PostInput is a user message with its skill and voice mark.
 type PostInput struct {
-	Text, Channel string
-	ClientID      *uuid.UUID
-	Attachments   []uuid.UUID
-	Context       json.RawMessage
-	Skill         string // FTR.NAB.CHAT-0001 R5
-	Voice         bool   // R21
+	Text, Channel     string
+	ClientID          *uuid.UUID
+	Attachments       []uuid.UUID
+	Context           json.RawMessage
+	Skill             string // FTR.NAB.CHAT-0001 R5
+	Voice             bool   // R21
+	ModelConnectionID string
+	Model             string
+	PluginID          string
+	PluginKind        string
 }
 
 // skill checks that the user may call the skill (R5, SKL-04).
@@ -264,7 +273,8 @@ func (a *API) PostMessage(ctx context.Context, uid uuid.UUID, conv *uuid.UUID, i
 		return nil, err
 	}
 	a.Events.Publish(ctx, events.Event{Type: events.MessageCreated, UserID: &uid, Data: m})
-	if err := a.enqueue(ctx, Inbound{UserID: uid, ConversationID: c.ID, MessageID: m.ID, Channel: channel, ClientID: clientID, Context: msgCtx}); err != nil {
+	if err := a.enqueue(ctx, Inbound{UserID: uid, ConversationID: c.ID, MessageID: m.ID, Channel: channel, ClientID: clientID, Context: msgCtx,
+		ModelConnectionID: in.ModelConnectionID, Model: in.Model, PluginID: in.PluginID, PluginKind: in.PluginKind}); err != nil {
 		return nil, err
 	}
 	return m, nil

@@ -918,7 +918,13 @@ func (e *Engine) HandleInbound(ctx context.Context, key, value []byte) error {
 	if userMsg.Skill != nil {
 		skill = *userMsg.Skill
 	}
-	res := e.personalTurn(ctx, lease, asked, u, in.ConversationID, asst.ID, in.Channel, in.ClientID, text, images, author, seg, skill)
+	var override *models.Choice
+	if in.ModelConnectionID != "" && in.Model != "" {
+		if cid, err := uuid.Parse(in.ModelConnectionID); err == nil {
+			override = &models.Choice{ConnectionID: cid, Model: in.Model}
+		}
+	}
+	res := e.personalTurn(ctx, lease, asked, u, in.ConversationID, asst.ID, in.Channel, in.ClientID, text, images, author, seg, skill, override, in.PluginID, in.PluginKind)
 	// FTR.NAB.CHAT-0004 R13: the end of the turn — the answer, its events and
 	// its delivery — is written outside the timeout of the turn. A turn that
 	// ran out of time used to fail to store its own result, and its answer
@@ -1286,8 +1292,8 @@ func requestClass(ctx context.Context, err error) string {
 }
 
 func (e *Engine) personalTurn(ctx context.Context, lease *agentpods.Lease, asked time.Time, u *users.User, conv, msgID uuid.UUID, ch string, clientID *uuid.UUID, text string, images []agent.Image,
-	author *uuid.UUID, seg *segmenter, skill string) (res turnResult) {
-	b, err := e.personalRequest(ctx, u, conv, nil, nil, "conv "+conv.String()[:8], nil)
+	author *uuid.UUID, seg *segmenter, skill string, override *models.Choice, pluginID, pluginKind string) (res turnResult) {
+	b, err := e.personalRequest(ctx, u, conv, nil, nil, "conv "+conv.String()[:8], override)
 	if err != nil {
 		return turnResult{errClass: requestClass(ctx, err), errText: err.Error()}
 	}
@@ -1308,7 +1314,7 @@ func (e *Engine) personalTurn(ctx context.Context, lease *agentpods.Lease, asked
 		}()
 	}
 	connID, _ := uuid.Parse(b.model.ConnectionID)
-	col.usage = ledger.UsageRow{UserID: &u.ID, ClientID: clientID, Agent: "", Model: b.model.ModelID, ConnectionID: &connID}
+	col.usage = ledger.UsageRow{UserID: &u.ID, ClientID: clientID, Agent: "", Model: b.model.ModelID, ConnectionID: &connID, PluginID: pluginID, PluginKind: pluginKind}
 	if b.group != nil {
 		// GR-08: the cost and the audit of a group agent go to the group; the audit names the author
 		col.audit.Agent, col.audit.UserID, col.audit.GroupAgentID = b.group.Name+" (group)", author, &b.group.ID
