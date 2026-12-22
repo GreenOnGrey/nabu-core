@@ -107,6 +107,8 @@ type Engine struct {
 	Mail     Mailer
 	// Connected reports whether an external workspace is connected to the relay.
 	Connected func(ctx context.Context, workspaceID string) bool
+	// PluginPrompts returns the prompts of the active plugins of a user (FTR.NAB.PLG-0001).
+	PluginPrompts func(ctx context.Context, uid uuid.UUID) []string
 
 	locks sync.Map // conversation → *sync.Mutex
 }
@@ -209,7 +211,11 @@ func (e *Engine) personalRequest(ctx context.Context, u *users.User, conv uuid.U
 			Note: "The working directory is the user's personal space in Nabu: files persist between conversations and the user sees them in the Space section. Paths are relative to its root. " + SpaceNote + e.Sandboxes.ProxyNote(ctx, u.ID), Root: space.SandboxRoot}
 	}
 	req.Subagents = e.Cfg.Subagents // FTR.NAB.CMN-0009 tech §2.1
-	p := Persona{User: u, Agent: ag, Spaces: e.Space.Enabled, Now: time.Now(), Catalog: titles, Documents: cat.Documents}
+	var pluginPrompts []string
+	if e.PluginPrompts != nil {
+		pluginPrompts = e.PluginPrompts(ctx, u.ID)
+	}
+	p := Persona{User: u, Agent: ag, Spaces: e.Space.Enabled, Now: time.Now(), Catalog: titles, Documents: cat.Documents, Plugins: pluginPrompts}
 	req.SystemAppend = p.Instructions()
 	if card != "" {
 		req.SystemAppend += "\n\n" + card
