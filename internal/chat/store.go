@@ -571,16 +571,23 @@ func (s *Store) SetModel(ctx context.Context, id uuid.UUID, model string) {
 // user (FTR.NAB.DSH-0002 plugin chat cards). The card key is cardId inside the
 // conversation; the message is updated in place on repeat.
 func (s *Store) UpsertCard(ctx context.Context, uid, conv uuid.UUID, cardID, cardKey string, payload json.RawMessage, text string) (*Message, bool, error) {
-	return s.upsertCard(ctx, uid, conv, false, cardID, cardKey, payload, text)
+	return s.upsertCard(ctx, uid, conv, false, "", cardID, cardKey, payload, text)
 }
 
 // UpsertCardIncludingTask is UpsertCard for the hidden task conversations of
 // the plugin bridge (FTR.NAB.DSH-0002).
-func (s *Store) UpsertCardIncludingTask(ctx context.Context, uid, conv uuid.UUID, cardID, cardKey string, payload json.RawMessage, text string) (*Message, bool, error) {
-	return s.upsertCard(ctx, uid, conv, true, cardID, cardKey, payload, text)
+func (s *Store) UpsertCardIncludingTask(ctx context.Context, uid, conv uuid.UUID, pluginID, cardID, cardKey string, payload json.RawMessage, text string) (*Message, bool, error) {
+	return s.upsertCard(ctx, uid, conv, true, pluginID, cardID, cardKey, payload, text)
 }
 
-func (s *Store) upsertCard(ctx context.Context, uid, conv uuid.UUID, includeTask bool, cardID, cardKey string, payload json.RawMessage, text string) (*Message, bool, error) {
+// cardJSON builds the card stored in messages.card; pluginId must point to
+// the plugin whose UI module renders the card.
+func cardJSON(pluginID, cardID, cardKey string, payload json.RawMessage) []byte {
+	card, _ := json.Marshal(map[string]any{"pluginId": pluginID, "cardId": cardID, "cardKey": cardKey, "payload": payload})
+	return card
+}
+
+func (s *Store) upsertCard(ctx context.Context, uid, conv uuid.UUID, includeTask bool, pluginID, cardID, cardKey string, payload json.RawMessage, text string) (*Message, bool, error) {
 	var err error
 	if includeTask {
 		_, err = s.GetIncludingTask(ctx, uid, conv)
@@ -590,7 +597,7 @@ func (s *Store) upsertCard(ctx context.Context, uid, conv uuid.UUID, includeTask
 	if err != nil {
 		return nil, false, err
 	}
-	card, _ := json.Marshal(map[string]any{"pluginId": "", "cardId": cardID, "cardKey": cardKey, "payload": payload})
+	card := cardJSON(pluginID, cardID, cardKey, payload)
 	var existing uuid.UUID
 	err = s.Pool.QueryRow(ctx, `SELECT id FROM messages WHERE conversation_id=$1 AND card->>'cardId'=$2 ORDER BY created_at DESC LIMIT 1`, conv, cardID).Scan(&existing)
 	if err == nil {

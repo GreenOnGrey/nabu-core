@@ -42,11 +42,11 @@ func (a *API) AnswerForUser(ctx context.Context, uid, userMsgID uuid.UUID) (*Mes
 // UpsertPluginCard creates or updates a card message of a plugin in a
 // conversation of the user, including hidden task conversations.
 func (a *API) UpsertPluginCard(ctx context.Context, pluginID string, uid, conv uuid.UUID, cardID, cardKey string, payload json.RawMessage, text string) (*Message, bool, error) {
-	m, created, err := a.Store.UpsertCardIncludingTask(ctx, uid, conv, cardID, cardKey, payload, text)
+	m, created, err := a.Store.UpsertCardIncludingTask(ctx, uid, conv, pluginID, cardID, cardKey, payload, text)
 	if err != nil {
 		return nil, false, err
 	}
-	card, _ := json.Marshal(map[string]any{"pluginId": pluginID, "cardId": cardID, "cardKey": cardKey, "payload": payload})
+	card := cardJSON(pluginID, cardID, cardKey, payload)
 	m.Card = card
 	typ := events.MessageDone
 	if created {
