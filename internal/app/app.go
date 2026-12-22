@@ -268,9 +268,9 @@ func newCore(ctx context.Context, cfg *config.Config) (*core, error) {
 		}
 		return conv.ID, nil
 	}
-	c.plugins.ChatPost = func(ctx context.Context, pluginID string, uid, conv uuid.UUID, text, channel string, msgCtx json.RawMessage, modelConn, model, pluginKind string) (uuid.UUID, error) {
+	c.plugins.ChatPost = func(ctx context.Context, pluginID string, uid, conv uuid.UUID, text, channel string, msgCtx json.RawMessage, attachmentIDs []uuid.UUID, voice bool, modelConn, model, pluginKind string) (uuid.UUID, error) {
 		m, err := c.chatAPI.PostMessage(ctx, uid, &conv, chat.PostInput{Text: text, Channel: channel, Context: msgCtx,
-			ModelConnectionID: modelConn, Model: model, PluginID: pluginID, PluginKind: pluginKind, AllowTask: true})
+			Attachments: attachmentIDs, Voice: voice, ModelConnectionID: modelConn, Model: model, PluginID: pluginID, PluginKind: pluginKind, AllowTask: true})
 		if err != nil {
 			return uuid.Nil, err
 		}

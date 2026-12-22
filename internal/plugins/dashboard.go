@@ -80,9 +80,11 @@ func (s *Service) dashboardRoutes(r chi.Router) {
 			return apperr.Unprocessable("invalid_conversation", "conversationId must be a UUID")
 		}
 		var in struct {
-			Text    string          `json:"text"`
-			Context json.RawMessage `json:"context"`
-			Model   *struct {
+			Text          string          `json:"text"`
+			Context       json.RawMessage `json:"context"`
+			AttachmentIDs []string        `json:"attachmentIds"`
+			Voice         bool            `json:"voice"`
+			Model         *struct {
 				ConnectionID string `json:"connectionId"`
 				Model        string `json:"model"`
 			} `json:"model"`
@@ -91,7 +93,7 @@ func (s *Service) dashboardRoutes(r chi.Router) {
 		if err := httpx.Decode(r, &in); err != nil {
 			return err
 		}
-		if strings.TrimSpace(in.Text) == "" {
+		if strings.TrimSpace(in.Text) == "" && len(in.AttachmentIDs) == 0 {
 			return apperr.Unprocessable("invalid_text", "text is required")
 		}
 		if len(in.Context) > 16<<10 {
@@ -100,11 +102,19 @@ func (s *Service) dashboardRoutes(r chi.Router) {
 		if s.ChatPost == nil {
 			return apperr.Unavailable("chat_unavailable", "chat bridge is not configured")
 		}
+		attachmentIDs := make([]uuid.UUID, 0, len(in.AttachmentIDs))
+		for _, raw := range in.AttachmentIDs {
+			a, err := uuid.Parse(raw)
+			if err != nil {
+				return apperr.Unprocessable("invalid_attachment", "attachmentId must be a UUID")
+			}
+			attachmentIDs = append(attachmentIDs, a)
+		}
 		modelConn, modelName := "", ""
 		if in.Model != nil {
 			modelConn, modelName = in.Model.ConnectionID, in.Model.Model
 		}
-		id, err := s.ChatPost(r.Context(), chi.URLParam(r, "id"), uid, conv, in.Text, "web", in.Context, modelConn, modelName, in.Purpose)
+		id, err := s.ChatPost(r.Context(), chi.URLParam(r, "id"), uid, conv, in.Text, "web", in.Context, attachmentIDs, in.Voice, modelConn, modelName, in.Purpose)
 		if err != nil {
 			return err
 		}

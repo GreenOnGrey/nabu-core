@@ -51,7 +51,7 @@ type Service struct {
 	CallSource func(ctx context.Context, uid, itemID uuid.UUID, tool string, args json.RawMessage) (string, error)
 	// FTR.NAB.DSH-0002: internal chat bridge for plugins.
 	ChatCreate func(ctx context.Context, uid uuid.UUID, title string) (uuid.UUID, error)
-	ChatPost   func(ctx context.Context, pluginID string, uid, conv uuid.UUID, text, channel string, msgCtx json.RawMessage, modelConn, model, pluginKind string) (uuid.UUID, error)
+	ChatPost   func(ctx context.Context, pluginID string, uid, conv uuid.UUID, text, channel string, msgCtx json.RawMessage, attachmentIDs []uuid.UUID, voice bool, modelConn, model, pluginKind string) (uuid.UUID, error)
 	ChatAnswer func(ctx context.Context, uid, userMsgID uuid.UUID) (status, text, errClass, errText string, err error)
 	ChatCard   func(ctx context.Context, pluginID string, uid, conv uuid.UUID, cardID, cardKey string, payload json.RawMessage, text string) (*chat.Message, bool, error)
 	// UserReadOnlyMCP returns the owner's read-only MCP servers for a service-agent run.
