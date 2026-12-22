@@ -49,6 +49,13 @@ type APIError struct {
 
 func (e *APIError) Error() string { return fmt.Sprintf("agent %d %s: %s", e.Status, e.Code, e.Message) }
 
+// SkillsError is a failure to supply or read the skills bundle requested by
+// the operator; it is not a lost pod.
+type SkillsError struct{ Err error }
+
+func (e *SkillsError) Error() string { return "skills bundle: " + e.Err.Error() }
+func (e *SkillsError) Unwrap() error { return e.Err }
+
 func (c *Client) http() *http.Client {
 	if c.HTTP != nil {
 		return c.HTTP
@@ -132,7 +139,7 @@ func (c *Client) Open(ctx context.Context, req SessionRequest, bundle func(ctx c
 	if errors.As(err, &ae) && ae.Code == "skills_bundle_required" && bundle != nil && req.Skills != nil {
 		b, berr := bundle(ctx)
 		if berr != nil {
-			return out, fmt.Errorf("skills bundle: %w", berr)
+			return out, &SkillsError{Err: berr}
 		}
 		req.Skills.Bundle = b
 		resp, err = c.do(ctx, http.MethodPost, "/v1/sessions", req, 2*time.Minute)

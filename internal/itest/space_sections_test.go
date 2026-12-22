@@ -9,14 +9,32 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/GreenOnGrey/nabu-core/internal/apperr"
 	"github.com/GreenOnGrey/nabu-core/internal/catalog"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/jwt"
+	"github.com/GreenOnGrey/nabu-core/internal/platform/storage"
 	"github.com/GreenOnGrey/nabu-core/internal/space"
 )
+
+// agedMem adds LastModified to mem.List for the retention tests.
+type agedMem struct {
+	*mem
+	at map[string]time.Time
+}
+
+func (s *agedMem) List(_ context.Context, prefix string) ([]storage.Object, error) {
+	out := []storage.Object{}
+	for k, b := range s.m {
+		if strings.HasPrefix(k, prefix) {
+			out = append(out, storage.Object{Key: k, Size: int64(len(b)), LastModified: s.at[k]})
+		}
+	}
+	return out, nil
+}
 
 func TestSpaceSectionsAndTree(t *testing.T) {
 	ctx := context.Background()
@@ -117,5 +135,50 @@ func TestSpaceSkillsAndRetention(t *testing.T) {
 	}
 	if _, _, err := sp.Open(ctx, uid, ".pi-output/old.log"); err == nil {
 		t.Fatal("the old output stayed")
+	}
+}
+
+// FTR.NAB.SPC-0001 qa SPX-44: a merged session bundle stays while an open
+// session names its hash; after the session closes the hourly sweep drops it.
+func TestSpaceBundleCleanupKeepsOpenSessionBundle(t *testing.T) {
+	ctx := context.Background()
+	store := &agedMem{mem: &mem{m: map[string][]byte{}}, at: map[string]time.Time{}}
+	sp := &space.Service{Pool: pool, S3: store, Signer: jwt.NewSigner("https://n", key), Quota: 1 << 20, MaxFile: 1 << 20}
+	uid := newUser(t, "spc-bundle-"+uuid.NewString()[:8]+"@x.org")
+	keep := "sha256:" + strings.Repeat("a", 64)
+	drop := "sha256:" + strings.Repeat("b", 64)
+	old := time.Now().Add(-48 * time.Hour)
+	key := func(hash string) string { return "skills/" + strings.TrimPrefix(hash, "sha256:") + ".tar.gz" }
+	for _, h := range []string{keep, drop} {
+		store.m[key(h)] = []byte("bundle")
+		store.at[key(h)] = old
+	}
+	conv := uuid.New()
+	if _, err := pool.Exec(ctx, `INSERT INTO conversations (id,user_id,kind,title) VALUES ($1,$2,'topic','bundle')`, conv, uid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO harness_sessions (conversation_id,harness,skills_hash) VALUES ($1,'pi',$2)`, conv, keep); err != nil {
+		t.Fatal(err)
+	}
+	retention := space.Retention{PiOutputDays: 7, OtherFileDays: 30, BundleDays: 1}
+	res, err := sp.Cleanup(ctx, retention, []string{"bundles"}, false)
+	if err != nil || res.Total.Files != 1 {
+		t.Fatalf("first cleanup: %+v %v", res, err)
+	}
+	if _, ok := store.m[key(keep)]; !ok {
+		t.Fatal("the bundle of the open session was deleted")
+	}
+	if _, ok := store.m[key(drop)]; ok {
+		t.Fatal("the orphan bundle stayed")
+	}
+	if _, err := pool.Exec(ctx, `UPDATE harness_sessions SET closed_at=now() WHERE conversation_id=$1`, conv); err != nil {
+		t.Fatal(err)
+	}
+	res, err = sp.Cleanup(ctx, retention, []string{"bundles"}, false)
+	if err != nil || res.Total.Files != 1 {
+		t.Fatalf("second cleanup: %+v %v", res, err)
+	}
+	if _, ok := store.m[key(keep)]; ok {
+		t.Fatal("the bundle of the closed session stayed")
 	}
 }

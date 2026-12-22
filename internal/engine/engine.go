@@ -326,9 +326,18 @@ type convSession struct {
 	// MCPRetryAt is when the session was last opened because a server of the
 	// session gave no tools (FTR.NAB.CMN-0001 tech §9); nil — never.
 	MCPRetryAt *time.Time
+	// SkillsHash is the content hash of the skills bundle the session opened with.
+	SkillsHash string
 }
 
 func snapshotKey(conv uuid.UUID) string { return "sessions/" + conv.String() + ".jsonl" }
+
+func sessionSkillsHash(req agent.SessionRequest) string {
+	if req.Skills != nil {
+		return req.Skills.Hash
+	}
+	return ""
+}
 
 // sessionModelKey is the fingerprint of the model of an open session:
 // connection/model/thinking/codemode bit. A change of the connection or the
@@ -362,9 +371,9 @@ func (e *Engine) loadSession(ctx context.Context, conv uuid.UUID) (*convSession,
 	var s convSession
 	var model *string
 	err := e.Pool.QueryRow(ctx, `SELECT id, COALESCE(operator_session,''), COALESCE(persona_hash,''), model, last_active_at, COALESCE(pod_generation, 0),
-		context_tokens, context_window, mcp_hash, mcp_retry_at
+		context_tokens, context_window, mcp_hash, mcp_retry_at, COALESCE(skills_hash,'')
 		FROM harness_sessions WHERE conversation_id = $1 AND closed_at IS NULL`, conv).Scan(&s.ID, &s.OpSession, &s.PersonaHash, &model, &s.OpenedAt, &s.Generation,
-		&s.ContextTokens, &s.ContextWindow, &s.MCPHash, &s.MCPRetryAt)
+		&s.ContextTokens, &s.ContextWindow, &s.MCPHash, &s.MCPRetryAt, &s.SkillsHash)
 	if postgres.IsNoRows(err) {
 		return nil, nil
 	}
@@ -397,6 +406,10 @@ func (e *Engine) ensureSession(ctx context.Context, lease *agentpods.Lease, conv
 	// open of the session opens it again — at once, then after the pause
 	retry := cur != nil && b.mcpRetry && (cur.MCPRetryAt == nil || time.Since(*cur.MCPRetryAt) >= mcpRetryEvery)
 	if cur != nil && !fresh && !gone && !stale && !retry && cur.OpSession != "" && time.Since(cur.OpenedAt) < e.Cfg.SessionMaxAge {
+		if want := sessionSkillsHash(b.req); want != cur.SkillsHash {
+			_, _ = e.Pool.Exec(ctx, `UPDATE harness_sessions SET skills_hash = $2 WHERE id = $1`, cur.ID, want)
+			cur.SkillsHash = want
+		}
 		return cur, nil
 	}
 	if cur != nil {
@@ -417,30 +430,35 @@ func (e *Engine) ensureSession(ctx context.Context, lease *agentpods.Lease, conv
 	}
 	resp, err := e.open(ctx, op, req)
 	if err != nil && req.Snapshot != nil {
-		// a snapshot Pi cannot read: start over with the history
-		slog.WarnContext(ctx, "restore from snapshot failed, seeding with history", "conversation", conv, "err", err)
-		req.Snapshot = nil
-		req.History = e.history(ctx, conv, b.persona.User.Timezone)
-		resp, err = e.open(ctx, op, req)
+		var skills *agent.SkillsError
+		if errors.As(err, &skills) {
+			slog.WarnContext(ctx, "skills bundle unavailable", "conversation", conv, "err", err)
+		} else {
+			// a snapshot Pi cannot read: start over with the history
+			slog.WarnContext(ctx, "restore from snapshot failed, seeding with history", "conversation", conv, "err", err)
+			req.Snapshot = nil
+			req.History = e.history(ctx, conv, b.persona.User.Timezone)
+			resp, err = e.open(ctx, op, req)
+		}
 	}
 	if err != nil {
 		return nil, err
 	}
 	now := time.Now()
 	s := &convSession{OpSession: resp.SessionID, PersonaHash: b.persona.Hash(), Model: sessionModelKey(b.model),
-		OpenedAt: now, Generation: lease.Generation(), Fresh: true, MCPHash: b.mcpHash}
+		OpenedAt: now, Generation: lease.Generation(), Fresh: true, MCPHash: b.mcpHash, SkillsHash: sessionSkillsHash(b.req)}
 	if b.mcpRetry {
 		s.MCPRetryAt = &now
 	}
 	if req.Snapshot != nil { // the restored session has the context of the closed one
 		s.ContextTokens, s.ContextWindow = carried.Tokens, carried.Window
 	}
-	const ins = `INSERT INTO harness_sessions (conversation_id, harness, operator_session, persona_hash, model, snapshot_key, pod_generation, context_tokens, context_window, mcp_hash, mcp_retry_at)
-		VALUES ($1,'pi',$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`
-	err = e.Pool.QueryRow(ctx, ins, conv, s.OpSession, s.PersonaHash, s.Model, snapshotKey(conv), s.Generation, s.ContextTokens, s.ContextWindow, s.MCPHash, s.MCPRetryAt).Scan(&s.ID)
+	const ins = `INSERT INTO harness_sessions (conversation_id, harness, operator_session, persona_hash, model, snapshot_key, pod_generation, context_tokens, context_window, mcp_hash, mcp_retry_at, skills_hash)
+		VALUES ($1,'pi',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`
+	err = e.Pool.QueryRow(ctx, ins, conv, s.OpSession, s.PersonaHash, s.Model, snapshotKey(conv), s.Generation, s.ContextTokens, s.ContextWindow, s.MCPHash, s.MCPRetryAt, s.SkillsHash).Scan(&s.ID)
 	if postgres.IsUniqueViolation(err) {
 		_, _ = e.Pool.Exec(ctx, `UPDATE harness_sessions SET closed_at = now() WHERE conversation_id = $1 AND closed_at IS NULL`, conv)
-		err = e.Pool.QueryRow(ctx, ins, conv, s.OpSession, s.PersonaHash, s.Model, snapshotKey(conv), s.Generation, s.ContextTokens, s.ContextWindow, s.MCPHash, s.MCPRetryAt).Scan(&s.ID)
+		err = e.Pool.QueryRow(ctx, ins, conv, s.OpSession, s.PersonaHash, s.Model, snapshotKey(conv), s.Generation, s.ContextTokens, s.ContextWindow, s.MCPHash, s.MCPRetryAt, s.SkillsHash).Scan(&s.ID)
 	}
 	return s, err
 }
@@ -1251,7 +1269,8 @@ func (e *Engine) podLost(lease *agentpods.Lease, err error) bool {
 	}
 	var api *agent.APIError
 	var busy *agent.BusyError
-	if errors.As(err, &api) || errors.As(err, &busy) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+	var skills *agent.SkillsError
+	if errors.As(err, &api) || errors.As(err, &busy) || errors.As(err, &skills) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		return false
 	}
 	return true
