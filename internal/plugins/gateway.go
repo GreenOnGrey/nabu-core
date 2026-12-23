@@ -25,6 +25,10 @@ func (s *Service) token(id string, uid uuid.UUID, scope string) string {
 }
 
 func (s *Service) tokenConv(id string, uid uuid.UUID, scope string, conv uuid.UUID) string {
+	return s.tokenConvTTL(id, uid, scope, conv, time.Minute)
+}
+
+func (s *Service) tokenConvTTL(id string, uid uuid.UUID, scope string, conv uuid.UUID, ttl time.Duration) string {
 	c := jwt.Claims{
 		Subject:  scope + ":" + uid.String(),
 		Audience: Audience(id),
@@ -34,7 +38,7 @@ func (s *Service) tokenConv(id string, uid uuid.UUID, scope string, conv uuid.UU
 	if conv != uuid.Nil {
 		c.Conversation = conv.String()
 	}
-	return s.Signer.Issue(c, time.Minute)
+	return s.Signer.Issue(c, ttl)
 }
 
 func (s *Service) auditProxy(ctx context.Context, pluginID string, uid uuid.UUID, admin bool, method, path string, status int, errText string) {

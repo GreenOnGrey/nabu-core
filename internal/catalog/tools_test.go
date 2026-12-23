@@ -131,22 +131,32 @@ func TestFilterToolsList(t *testing.T) {
 	it := doclingItem()
 	it.AllowedTools = []string{"convert", "export"}
 	it.FileArgs = []FileArg{{Tool: "convert", Arg: "source"}}
-	names, schema := toolNames(t, filterToolsList(toolsAnswer(), it, nil))
+	names, schema := toolNames(t, filterToolsList(toolsAnswer(), it, nil, false))
 	if strings.Join(names, ",") != "convert,export" {
 		t.Fatalf("tools: %v", names)
 	}
 	if schema["source"]["description"] != fileArgDescription || schema["source"]["format"] != nil || schema["other"]["description"] != "keep" {
 		t.Fatalf("schema: %v", schema)
 	}
-	names, _ = toolNames(t, filterToolsList(toolsAnswer(), it, []string{"export", "list_cached"}))
+	names, _ = toolNames(t, filterToolsList(toolsAnswer(), it, []string{"export", "list_cached"}, false))
 	if strings.Join(names, ",") != "export" {
 		t.Fatalf("collector run sees the intersection: %v", names)
 	}
 	legacy := doclingItem()
 	legacy.ReadOnly = true
-	names, _ = toolNames(t, filterToolsList(toolsAnswer(), legacy, nil))
+	names, _ = toolNames(t, filterToolsList(toolsAnswer(), legacy, nil, false))
 	if strings.Join(names, ",") != "export,list_cached" {
 		t.Fatalf("an item without a list filters by annotation: %v", names)
+	}
+	// A read-only service token sees only read-only allowed tools
+	mo := doclingItem()
+	mo.AllowedTools = []string{"convert", "export", "list_cached"}
+	names, _ = toolNames(t, filterToolsList(toolsAnswer(), mo, nil, true))
+	if strings.Join(names, ",") != "export,list_cached" {
+		t.Fatalf("read-only service token sees write tools: %v", names)
+	}
+	if mo.allowedReadOnly("convert") || !mo.allowedReadOnly("export") || !mo.allowedReadOnly("list_cached") || mo.allowedReadOnly("save") {
+		t.Fatal("allowedReadOnly must require both allowed and read-only")
 	}
 }
 

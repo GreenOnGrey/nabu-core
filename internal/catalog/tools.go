@@ -99,6 +99,12 @@ func (it *Item) allowed(name string) bool {
 	return true
 }
 
+// allowedReadOnly reports whether the tool is allowed and only reads data.
+func (it *Item) allowedReadOnly(name string) bool {
+	t, ok := it.tool(name)
+	return ok && t.ReadOnly && it.allowed(name)
+}
+
 // presetTools are the tools a list starts with: the read-only ones, or all.
 func presetTools(tools []agent.MCPTool, readOnly bool) []string {
 	out := []string{}
@@ -372,7 +378,7 @@ func mb(n int64) string {
 // and replaces the descriptions of file arguments. only — the tools of a run
 // of the collector (FTR.NAB.CMN-0003), intersected with the allowed ones
 // (CAT-12).
-func filterToolsList(raw []byte, it *Item, only []string) []byte {
+func filterToolsList(raw []byte, it *Item, only []string, readOnly bool) []byte {
 	var msg map[string]json.RawMessage
 	if json.Unmarshal(raw, &msg) != nil {
 		return raw
@@ -404,6 +410,8 @@ func filterToolsList(raw []byte, it *Item, only []string) []byte {
 			continue
 		case it.AllowedTools == nil && it.ReadOnly && only == nil && (ann.ReadOnlyHint == nil || !*ann.ReadOnlyHint):
 			continue // CAT-07: an item never checked keeps the filter by annotation
+		case readOnly && !it.allowedReadOnly(name):
+			continue // FTR.NAB.DSH-0002 R8: the service agent sees only read-only tools
 		}
 		if args := it.fileArgsOf(name); len(args) > 0 {
 			t["inputSchema"] = describeFileArgs(t["inputSchema"], args)

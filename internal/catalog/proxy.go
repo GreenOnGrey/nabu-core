@@ -376,6 +376,12 @@ func (s *Service) proxy(w http.ResponseWriter, r *http.Request, hold Hold) {
 		toolError(w, call.ID, refusal(it, call.Params.Name))
 		return
 	}
+	readOnly := c.HasScope(scopeReadOnlyProxy)
+	if isCall && readOnly && !it.allowedReadOnly(call.Params.Name) {
+		observe(it, call.Params.Name, "denied", 0)
+		toolError(w, call.ID, readOnlyRefusal(call.Params.Name))
+		return
+	}
 	// FTR.NAB.CMN-0003 tech §6.4: a run of the collector of communications
 	// reaches only the item of its batch, only the read tools of the adapter
 	// and only the threads of the batch.
@@ -485,8 +491,8 @@ func (s *Service) proxy(w http.ResponseWriter, r *http.Request, hold Hold) {
 		return
 	}
 	copyAnswerHeaders(w, resp.Header)
-	filter := call.Method == "tools/list" && (it.AllowedTools != nil || it.ReadOnly || only != nil || len(it.FileArgs) > 0 || len(it.ResultArgs) > 0)
-	filterTools := func(raw []byte) []byte { return filterToolsList(raw, it, only) }
+	filter := call.Method == "tools/list" && (it.AllowedTools != nil || it.ReadOnly || only != nil || readOnly || len(it.FileArgs) > 0 || len(it.ResultArgs) > 0)
+	filterTools := func(raw []byte) []byte { return filterToolsList(raw, it, only, readOnly) }
 	w.WriteHeader(resp.StatusCode)
 	if !filter {
 		if call.Method == "tools/list" {

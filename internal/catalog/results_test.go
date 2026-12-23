@@ -141,7 +141,7 @@ func TestApplyResultArgs(t *testing.T) {
 		t.Fatalf("a list of strings can be a file argument: %v", err)
 	}
 	answer := []byte(`{"result":{"tools":[{"name":"render_document","inputSchema":{"type":"object","properties":{"dest":{"type":"string","format":"uri"},"markdown":{"type":"string"}}}}]}}`)
-	out := string(filterToolsList(answer, docgenItem(), nil))
+	out := string(filterToolsList(answer, docgenItem(), nil, false))
 	if !strings.Contains(out, "result file is saved") || !strings.Contains(out, `"overwrite"`) || strings.Contains(out, `"format":"uri"`) {
 		t.Fatalf("RES-10: %s", out)
 	}

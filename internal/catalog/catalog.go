@@ -1133,6 +1133,15 @@ func (s *Service) ProxyToken(uid uuid.UUID, item uuid.UUID, ch, conv string, ttl
 	return s.Signer.Issue(jwt.Claims{Audience: jwt.AudMCP, Subject: "proxy:" + item.String(), User: uid.String(), Channel: ch, Conversation: conv}, ttl)
 }
 
+// scopeReadOnlyProxy marks a proxy token that sees and calls only read-only
+// tools of its item (FTR.NAB.DSH-0002 R8: dashboards-updater).
+const scopeReadOnlyProxy = "catalog-read-only"
+
+func (s *Service) readOnlyProxyToken(uid uuid.UUID, item uuid.UUID, ch, conv string, ttl time.Duration) string {
+	return s.Signer.Issue(jwt.Claims{Audience: jwt.AudMCP, Subject: "proxy:" + item.String(), User: uid.String(), Channel: ch, Conversation: conv,
+		Scope: []string{scopeReadOnlyProxy}}, ttl)
+}
+
 // ForSession resolves the user's connected items (CAT-01: connections take
 // effect in the next session).
 func (s *Service) ForSession(ctx context.Context, uid uuid.UUID, ch, conv string, ttl time.Duration) (*SessionMCP, error) {
@@ -1226,13 +1235,15 @@ func (s *Service) ForSession(ctx context.Context, uid uuid.UUID, ch, conv string
 	return out, rows.Err()
 }
 
-// ForUserReadOnly lists the read-only MCP servers available to a user for a
-// plugin service-agent run (FTR.NAB.DSH-0002 R8). Personal credentials are
-// resolved in the core proxy per call; only whole items marked read-only are used.
+// ForUserReadOnly lists the owner's MCP servers that have read-only tools for
+// a plugin service-agent run (FTR.NAB.DSH-0002 R8). Personal credentials are
+// resolved in the core proxy per call; the proxy tokens expose and allow only
+// read-only tools, even when the item itself is read-write.
 func (s *Service) ForUserReadOnly(ctx context.Context, uid uuid.UUID, runID string, ttl time.Duration) ([]agent.MCPServer, map[string]map[string]string, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT c.id, c.name, COALESCE(c.title,''), COALESCE(c.description,''), c.exposure
+	rows, err := s.Pool.Query(ctx, `SELECT c.id, c.name, COALESCE(c.title,''), COALESCE(c.description,''), c.exposure,
+			c.tools, c.allowed_tools, c.read_only
 		FROM catalog_items c JOIN user_connections u ON u.item_id = c.id AND u.user_id = $1
-		WHERE c.published AND c.type = 'mcp' AND c.read_only ORDER BY c.name`, uid)
+		WHERE c.published AND c.type = 'mcp' ORDER BY c.name`, uid)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1246,10 +1257,29 @@ func (s *Service) ForUserReadOnly(ctx context.Context, uid uuid.UUID, runID stri
 	for rows.Next() {
 		var id uuid.UUID
 		var name, title, desc, exposure string
-		if err := rows.Scan(&id, &name, &title, &desc, &exposure); err != nil {
+		var rawTools, rawAllowed []byte
+		var readOnly bool
+		if err := rows.Scan(&id, &name, &title, &desc, &exposure, &rawTools, &rawAllowed, &readOnly); err != nil {
 			return nil, nil, err
 		}
 		if g != nil && !g[id] {
+			continue
+		}
+		var tools []agent.MCPTool
+		_ = json.Unmarshal(rawTools, &tools)
+		var allowed []string
+		if len(rawAllowed) > 0 && string(rawAllowed) != "null" {
+			_ = json.Unmarshal(rawAllowed, &allowed)
+		}
+		it := &Item{Tools: tools, AllowedTools: allowed, ReadOnly: readOnly}
+		hasReadOnly := false
+		for _, t := range tools {
+			if t.ReadOnly && it.allowed(t.Name) {
+				hasReadOnly = true
+				break
+			}
+		}
+		if !hasReadOnly {
 			continue
 		}
 		d := title
@@ -1258,7 +1288,7 @@ func (s *Service) ForUserReadOnly(ctx context.Context, uid uuid.UUID, runID stri
 		}
 		servers = append(servers, agent.MCPServer{Name: name, URL: s.InternalURL + "/internal/v1/mcp-proxy/" + id.String(),
 			HeaderNames: []string{"Authorization"}, Exposure: exposure, Description: d})
-		headers[name] = map[string]string{"Authorization": "Bearer " + s.ProxyToken(uid, id, "service", runID, ttl)}
+		headers[name] = map[string]string{"Authorization": "Bearer " + s.readOnlyProxyToken(uid, id, "service", runID, ttl)}
 	}
 	return servers, headers, rows.Err()
 }

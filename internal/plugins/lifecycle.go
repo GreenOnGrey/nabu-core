@@ -25,6 +25,36 @@ const (
 	UserPurged   = "user.purged"
 )
 
+// runTokenTTL is the lifetime of the MCP tokens of a service-agent run: at
+// least 10 minutes, and the agent timeout plus a queue/grace margin for long
+// runs.
+func runTokenTTL(timeoutSec int) time.Duration {
+	ttl := 10 * time.Minute
+	if timeoutSec > 0 {
+		if d := time.Duration(timeoutSec)*time.Second + 5*time.Minute; d > ttl {
+			ttl = d
+		}
+	}
+	return ttl
+}
+
+// agentRunCallerMCP returns the MCP servers of a plugin service-agent run
+// (FTR.NAB.DSH-0002 R8): the plugin's own MCP in service scope and the
+// owner's read-only catalog MCP servers through the core proxy.
+func (s *Service) agentRunCallerMCP(ctx context.Context, p *Plugin, uid *uuid.UUID, ttl time.Duration) []services.CallerMCP {
+	var out []services.CallerMCP
+	if uid != nil && p.Manifest.MCP.URL != "" && p.Endpoint != "" {
+		out = append(out, services.CallerMCP{Name: p.ID, URL: strings.TrimRight(p.Endpoint, "/") + p.Manifest.MCP.URL,
+			Headers: map[string]string{"Authorization": "Bearer " + s.tokenConvTTL(p.ID, *uid, "service", uuid.Nil, ttl)}})
+	}
+	if uid != nil && s.UserReadOnlyMCP != nil {
+		if servers, err := s.UserReadOnlyMCP(ctx, *uid, "", ttl); err == nil {
+			out = append(out, servers...)
+		}
+	}
+	return out
+}
+
 type lifecycleEvent struct {
 	EventID string     `json:"eventId"`
 	Type    string     `json:"type"`
@@ -132,17 +162,14 @@ func (s *Service) eventRoutes(r chi.Router) {
 			_ = s.Pool.QueryRow(r.Context(), `SELECT COALESCE(email,'') FROM users WHERE id=$1`, *in.UserID).Scan(&initiator)
 		}
 		cl := &httpx.Client{ID: clientID, Name: "plugin:" + p.ID, Agents: p.Manifest.ServiceAgents, CanDelegate: true}
-		var callerMCP []services.CallerMCP
-		if p.Manifest.MCP.URL != "" && p.Endpoint != "" {
-			callerMCP = append(callerMCP, services.CallerMCP{Name: "dashboards", URL: strings.TrimRight(p.Endpoint, "/") + p.Manifest.MCP.URL,
-				Headers: map[string]string{"Authorization": "Bearer " + s.tokenConv(p.ID, *in.UserID, "service", uuid.Nil)}})
-		}
-		if in.UserID != nil && s.UserReadOnlyMCP != nil {
-			if servers, serr := s.UserReadOnlyMCP(r.Context(), *in.UserID, s.token(p.ID, *in.UserID, "service"), 10*time.Minute); serr == nil {
-				callerMCP = append(callerMCP, servers...)
+		timeoutSec := 0
+		if s.Services != nil {
+			if ag, err := s.Services.Get(r.Context(), in.Agent); err == nil {
+				timeoutSec = ag.Limits.TimeoutSec
 			}
 		}
-		started, err := s.Services.Start(r.Context(), cl, in.Agent, services.RunInput{Input: inputText, Initiator: initiator, IdempotencyKey: in.IdempotencyKey, CallerMCP: callerMCP})
+		started, err := s.Services.Start(r.Context(), cl, in.Agent, services.RunInput{Input: inputText, Initiator: initiator, IdempotencyKey: in.IdempotencyKey,
+			CallerMCP: s.agentRunCallerMCP(r.Context(), p, in.UserID, runTokenTTL(timeoutSec))})
 		if err != nil {
 			status := 400
 			if e, ok := apperr.As(err); ok {
