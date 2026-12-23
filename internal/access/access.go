@@ -167,79 +167,78 @@ type resources struct {
 
 func loadResources(ctx context.Context, q Querier) (*resources, error) {
 	r := &resources{items: map[uuid.UUID]ItemGrant{}}
-	rows, err := q.Query(ctx, `SELECT id, name, models FROM model_connections WHERE enabled ORDER BY created_at`)
+	// One query for all the enabled resources: Effective is called on every
+	// request of a user, and the round trips matter more than the payload.
+	rows, err := q.Query(ctx, `
+		SELECT rec_kind, payload FROM (
+			SELECT 0 AS rec_order, created_at, id::text AS sort_key, 'model' AS rec_kind,
+				jsonb_build_object('id', id, 'name', name, 'models', models) AS payload
+			FROM model_connections WHERE enabled
+			UNION ALL
+			SELECT 1, NULL::timestamptz, kind, 'channel', jsonb_build_object('kind', kind)
+			FROM channels WHERE enabled AND kind <> 'web'
+			UNION ALL
+			SELECT 2, NULL::timestamptz, id::text, 'item',
+				jsonb_build_object('id', id, 'type', type, 'title', COALESCE(NULLIF(title,''), name), 'mode', mode)
+			FROM catalog_items WHERE published
+			UNION ALL
+			SELECT 3, NULL::timestamptz, id, 'plugin', jsonb_build_object('id', id)
+			FROM plugins WHERE enabled
+		) u
+		ORDER BY rec_order, created_at NULLS LAST, sort_key NULLS LAST`)
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
 	n := 0
 	for rows.Next() {
-		var id uuid.UUID
-		var name string
-		var raw []byte
-		if err := rows.Scan(&id, &name, &raw); err != nil {
-			rows.Close()
+		var kind string
+		var payload []byte
+		if err := rows.Scan(&kind, &payload); err != nil {
 			return nil, err
 		}
-		var ms []storedModel
-		_ = json.Unmarshal(raw, &ms)
-		for _, m := range ms {
-			if !modelUsable(m) {
+		switch kind {
+		case "model":
+			var c struct {
+				ID     uuid.UUID     `json:"id"`
+				Name   string        `json:"name"`
+				Models []storedModel `json:"models"`
+			}
+			if json.Unmarshal(payload, &c) != nil {
 				continue
 			}
-			nm := m.Name
-			if nm == "" {
-				nm = m.ID
+			for _, m := range c.Models {
+				if !modelUsable(m) {
+					continue
+				}
+				nm := m.Name
+				if nm == "" {
+					nm = m.ID
+				}
+				r.models = append(r.models, usableModel{conn: c.ID, connName: c.Name, id: m.ID, name: nm, connCreate: n})
 			}
-			r.models = append(r.models, usableModel{conn: id, connName: name, id: m.ID, name: nm, connCreate: n})
+			n++
+		case "channel":
+			var c struct {
+				Kind string `json:"kind"`
+			}
+			if json.Unmarshal(payload, &c) == nil {
+				r.channels = append(r.channels, c.Kind)
+			}
+		case "item":
+			var it ItemGrant
+			if json.Unmarshal(payload, &it) == nil {
+				r.items[it.ID] = it
+			}
+		case "plugin":
+			var p struct {
+				ID string `json:"id"`
+			}
+			if json.Unmarshal(payload, &p) == nil {
+				r.plugins = append(r.plugins, p.ID)
+			}
 		}
-		n++
 	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	rows, err = q.Query(ctx, `SELECT kind FROM channels WHERE enabled AND kind <> 'web' ORDER BY kind`)
-	if err != nil {
-		return nil, err
-	}
-	for rows.Next() {
-		var k string
-		if err := rows.Scan(&k); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		r.channels = append(r.channels, k)
-	}
-	rows.Close()
-	rows, err = q.Query(ctx, `SELECT id, type, COALESCE(NULLIF(title,''), name), mode FROM catalog_items WHERE published`)
-	if err != nil {
-		return nil, err
-	}
-	for rows.Next() {
-		var it ItemGrant
-		if err := rows.Scan(&it.ID, &it.Type, &it.Title, &it.Mode); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		r.items[it.ID] = it
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	rows, err = q.Query(ctx, `SELECT id FROM plugins WHERE enabled ORDER BY id`)
-	if err != nil {
-		return nil, err
-	}
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		r.plugins = append(r.plugins, id)
-	}
-	rows.Close()
 	return r, rows.Err()
 }
 
@@ -385,14 +384,22 @@ func effective(ctx context.Context, q Querier, uid uuid.UUID) (*Access, error) {
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	models := map[string]*ModelGrant{}
+	type modelKey struct {
+		conn  uuid.UUID
+		model string
+	}
+	models := map[modelKey]*ModelGrant{}
+	modelIndex := make(map[modelKey]usableModel, len(res.models))
+	for _, m := range res.models {
+		modelIndex[modelKey{m.conn, m.id}] = m
+	}
 	channels := map[string]*ChannelGrant{}
 	items := map[uuid.UUID]*ItemGrant{}
 	plugins := map[string]*PluginGrant{}
 	var groupDefault *DefaultModel
 	defPos := 0
 	addModel := func(m usableModel, via uuid.UUID) {
-		k := m.conn.String() + "/" + m.id
+		k := modelKey{m.conn, m.id}
 		if g, ok := models[k]; ok {
 			if !slices.Contains(g.Via, via) {
 				g.Via = append(g.Via, via)
@@ -445,42 +452,66 @@ func effective(ctx context.Context, q Querier, uid uuid.UUID) (*Access, error) {
 		}
 	}
 	if len(ids) > 0 {
-		rows, err = q.Query(ctx, `SELECT group_id, kind, connection_id, model, channel, item_id, plugin_id, is_default FROM access_grants WHERE group_id = ANY($1)`, ids)
+		rows, err = q.Query(ctx, `SELECT ag.kind, ag.connection_id, ag.model, ag.channel, ag.item_id, ag.plugin_id,
+				jsonb_agg(ag.group_id),
+				COALESCE(jsonb_agg(ag.group_id) FILTER (WHERE ag.is_default), '[]'::jsonb)
+			FROM access_grants ag WHERE ag.group_id = ANY($1)
+			GROUP BY ag.kind, ag.connection_id, ag.model, ag.channel, ag.item_id, ag.plugin_id`, ids)
 		if err != nil {
 			return nil, err
 		}
 		for rows.Next() {
-			var gid uuid.UUID
 			var kind string
 			var conn, item *uuid.UUID
 			var model, channel, plugin *string
-			var isDefault bool
-			if err := rows.Scan(&gid, &kind, &conn, &model, &channel, &item, &plugin, &isDefault); err != nil {
+			var groupsRaw, defaultsRaw []byte
+			if err := rows.Scan(&kind, &conn, &model, &channel, &item, &plugin, &groupsRaw, &defaultsRaw); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			var gids, defaults []uuid.UUID
+			if err := json.Unmarshal(groupsRaw, &gids); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if err := json.Unmarshal(defaultsRaw, &defaults); err != nil {
 				rows.Close()
 				return nil, err
 			}
 			switch kind {
 			case KindModel:
-				for _, m := range res.models {
-					if m.conn == *conn && m.id == *model {
-						addModel(m, gid)
-						if isDefault && (groupDefault == nil || pos[gid] < defPos) {
-							g := gid
-							groupDefault, defPos = &DefaultModel{ConnectionID: m.conn, Model: m.id, Source: "group", GroupID: &g}, pos[gid]
+				if conn != nil && model != nil {
+					if m, ok := modelIndex[modelKey{*conn, *model}]; ok {
+						for _, gid := range gids {
+							addModel(m, gid)
+						}
+						for _, gid := range defaults {
+							if groupDefault == nil || pos[gid] < defPos {
+								g := gid
+								groupDefault, defPos = &DefaultModel{ConnectionID: m.conn, Model: m.id, Source: "group", GroupID: &g}, pos[gid]
+							}
 						}
 					}
 				}
 			case KindChannel:
-				if slices.Contains(res.channels, *channel) {
-					addChannel(*channel, gid)
+				if channel != nil && slices.Contains(res.channels, *channel) {
+					for _, gid := range gids {
+						addChannel(*channel, gid)
+					}
 				}
 			case KindItem:
-				if it, ok := res.items[*item]; ok {
-					addItem(it, gid)
+				if item != nil {
+					if it, ok := res.items[*item]; ok {
+						for _, gid := range gids {
+							addItem(it, gid)
+						}
+					}
 				}
 			case KindPlugin:
 				if plugin != nil && slices.Contains(res.plugins, *plugin) {
-					addPlugin(*plugin, gid)
+					for _, gid := range gids {
+						addPlugin(*plugin, gid)
+					}
 				}
 			}
 		}
@@ -490,7 +521,7 @@ func effective(ctx context.Context, q Querier, uid uuid.UUID) (*Access, error) {
 		}
 	}
 	for _, m := range res.models { // the order of connections and of their models
-		if g, ok := models[m.conn.String()+"/"+m.id]; ok {
+		if g, ok := models[modelKey{m.conn, m.id}]; ok {
 			a.Models = append(a.Models, *g)
 		}
 	}

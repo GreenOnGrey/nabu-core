@@ -256,6 +256,91 @@ func callResult(status int, isErr bool, err error) string {
 	return "ok"
 }
 
+// callerKind is the label of the caller of a refused unpublished item
+// (FTR.NAB.CHAT-0005 R32, OBS-02).
+func callerKind(c jwt.Claims) string {
+	switch {
+	case c.Channel == "run":
+		return "service"
+	case strings.HasPrefix(c.Channel, "group:"):
+		return "group"
+	case strings.HasPrefix(c.Channel, "client:"):
+		return "client"
+	}
+	return "user"
+}
+
+// withCallMeta adds result._meta["nabu/call"] to the answer of a tools/call:
+// the classified code and the duration for the audit of the engine
+// (FTR.NAB.CHAT-0005 R3, tech §«Движок, прокси и доступ»).
+func withCallMeta(raw []byte, code string, d time.Duration) []byte {
+	meta := map[string]any{"code": code, "durationMs": d.Milliseconds()}
+	var msg map[string]json.RawMessage
+	if json.Unmarshal(raw, &msg) != nil || msg["result"] == nil {
+		return raw
+	}
+	var result map[string]json.RawMessage
+	if json.Unmarshal(msg["result"], &result) != nil {
+		return raw
+	}
+	var old map[string]any
+	_ = json.Unmarshal(result["_meta"], &old)
+	if old == nil {
+		old = map[string]any{}
+	}
+	b, _ := json.Marshal(meta)
+	old["nabu/call"] = json.RawMessage(b)
+	result["_meta"], _ = json.Marshal(old)
+	msg["result"], _ = json.Marshal(result)
+	out, err := json.Marshal(msg)
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
+// withCallResult makes the answer of a call carry result._meta["nabu/call"]
+// even when the upstream server answered with an HTTP error or a body without
+// a JSON-RPC result: a 401/403 becomes a tool error with the code auth, not a
+// transport failure (FTR.NAB.CHAT-0005 R3, ATR-02).
+func withCallResult(raw, id []byte, code string, d time.Duration) []byte {
+	var msg map[string]json.RawMessage
+	if json.Unmarshal(raw, &msg) == nil && msg["result"] != nil {
+		return withCallMeta(raw, code, d)
+	}
+	text := strings.TrimSpace(string(raw))
+	var errMsg struct {
+		Error struct {
+			Message string `json:"message"`
+			Code    any    `json:"code"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(raw, &errMsg) == nil && errMsg.Error.Message != "" {
+		text = errMsg.Error.Message
+	}
+	if text == "" {
+		text = code
+	}
+	result := map[string]any{
+		"isError": code != "ok",
+		"content": []map[string]string{{"type": "text", "text": text}},
+		"_meta":   map[string]any{"nabu/call": map[string]any{"code": code, "durationMs": d.Milliseconds()}},
+	}
+	if len(id) == 0 {
+		id = []byte("null")
+	}
+	out, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(id), "result": result})
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
+// callMetaCode reports whether the answer carries _meta["nabu/call"].
+func hasCallMeta(raw []byte) bool {
+	return bytes.Contains(raw, []byte(`"nabu/call"`))
+}
+
 // statusOf finds the HTTP status in an error of mcp.CallTool ("…: HTTP 401").
 func statusOf(err error) int {
 	if err == nil {
@@ -330,7 +415,12 @@ func (s *Service) proxy(w http.ResponseWriter, r *http.Request, hold Hold) {
 	}
 	it, err := s.Get(r.Context(), itemID)
 	if err != nil || !it.Published {
-		rpcError(w, http.StatusConflict, "catalog_item_unavailable: the item was unpublished") // CAT-08
+		metrics.CatalogUsagePublishBlocked.WithLabelValues(callerKind(c)).Inc() // FTR.NAB.CHAT-0005 R32, OBS-02
+		msg := "catalog_item_unavailable: the item is unavailable"
+		if it != nil && it.Name != "" {
+			msg = "catalog_item_unavailable: the item " + it.Name + " was unpublished or is unavailable"
+		}
+		rpcError(w, http.StatusConflict, msg) // CAT-08, ACT-18
 		return
 	}
 	uid, _ := uuid.Parse(c.User)
@@ -475,30 +565,60 @@ func (s *Service) proxy(w http.ResponseWriter, r *http.Request, hold Hold) {
 		if fr != nil {
 			result = fr.result
 		}
-		observe(it, call.Params.Name, result, time.Since(start))
-		w.WriteHeader(resp.StatusCode)
-		if failed {
-			_, _ = w.Write(raw)
-			return
+		elapsed := time.Since(start)
+		observe(it, call.Params.Name, result, elapsed)
+		out := withCallMeta(withResultNote(raw, note, fr), result, elapsed)
+		status := resp.StatusCode
+		if !hasCallMeta(out) || (failed && (status == http.StatusUnauthorized || status == http.StatusForbidden || status >= 300)) {
+			if failed || !hasCallMeta(out) {
+				out = withCallResult(raw, call.ID, result, elapsed)
+				w.Header().Set("Content-Type", "application/json")
+				if status == http.StatusUnauthorized || status == http.StatusForbidden || status >= 300 {
+					status = http.StatusOK
+				}
+			}
 		}
-		_, _ = w.Write(withResultNote(raw, note, fr))
+		w.WriteHeader(status)
+		_, _ = w.Write(out)
 		return
 	}
 	copyAnswerHeaders(w, resp.Header)
 	filter := call.Method == "tools/list" && (it.AllowedTools != nil || it.ReadOnly || only != nil || len(it.FileArgs) > 0 || len(it.ResultArgs) > 0)
 	filterTools := func(raw []byte) []byte { return filterToolsList(raw, it, only) }
-	w.WriteHeader(resp.StatusCode)
 	if !filter {
 		if call.Method == "tools/list" {
 			// a list that answers a JSON-RPC error leaves the session without
 			// tools, as a failed open does (FTR.NAB.CMN-0001 tech §9)
 			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 			s.recordListAnswer(ctx, it.ID, raw)
+			w.WriteHeader(resp.StatusCode)
 			_, _ = w.Write(raw)
 			return
 		}
-		// a call is streamed through; its last message tells the result (OBS-01)
-		var seen resultSniffer
+		if isCall {
+			// FTR.NAB.CHAT-0005 R3: the answer of a call carries the code and the duration of
+			// the call in result._meta["nabu/call"] — the only source of the audit.
+			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+			var seen resultSniffer
+			seen.write(raw)
+			code := callResult(resp.StatusCode, seen.isError(), nil)
+			elapsed := time.Since(start)
+			observe(it, call.Params.Name, code, elapsed)
+			out := withCallMeta(raw, code, elapsed)
+			status := resp.StatusCode
+			if !hasCallMeta(out) || resp.StatusCode >= 300 {
+				out = withCallResult(raw, call.ID, code, elapsed)
+				w.Header().Set("Content-Type", "application/json")
+				if code == "auth" || code == "transport_error" {
+					status = http.StatusOK
+				}
+			}
+			w.WriteHeader(status)
+			_, _ = w.Write(out)
+			return
+		}
+		// not a call: streamed through
+		w.WriteHeader(resp.StatusCode)
 		fl, _ := w.(http.Flusher)
 		buf := make([]byte, 32<<10)
 		for {
@@ -508,19 +628,14 @@ func (s *Service) proxy(w http.ResponseWriter, r *http.Request, hold Hold) {
 				if fl != nil {
 					fl.Flush()
 				}
-				if isCall {
-					seen.write(buf[:n])
-				}
 			}
 			if err != nil {
 				break
 			}
 		}
-		if isCall {
-			observe(it, call.Params.Name, callResult(resp.StatusCode, seen.isError(), nil), time.Since(start))
-		}
 		return
 	}
+	w.WriteHeader(resp.StatusCode)
 	if strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
 		sc := bufio.NewScanner(resp.Body)
 		sc.Buffer(nil, 8<<20)
