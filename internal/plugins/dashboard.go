@@ -23,7 +23,7 @@ func (s *Service) dashboardRoutes(r chi.Router) {
 		if err != nil {
 			return apperr.Unprocessable("invalid_user", "userId must be a UUID")
 		}
-		rows, err := s.Pool.Query(r.Context(), `SELECT g.id, g.name, g.builtin = 'all'
+		rows, err := s.Pool.Query(r.Context(), `SELECT g.id, g.name, COALESCE(g.builtin = 'all', false)
 			FROM user_groups g
 			WHERE g.builtin = 'all'
 			   OR (g.builtin = 'admins' AND (SELECT is_admin FROM users WHERE id = $1))
