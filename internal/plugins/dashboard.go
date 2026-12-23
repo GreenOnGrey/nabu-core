@@ -24,8 +24,11 @@ func (s *Service) dashboardRoutes(r chi.Router) {
 			return apperr.Unprocessable("invalid_user", "userId must be a UUID")
 		}
 		rows, err := s.Pool.Query(r.Context(), `SELECT g.id, g.name, g.builtin = 'all'
-			FROM user_group_members m JOIN user_groups g ON g.id = m.group_id
-			WHERE m.user_id = $1 ORDER BY g.position, lower(g.name)`, uid)
+			FROM user_groups g
+			WHERE g.builtin = 'all'
+			   OR (g.builtin = 'admins' AND (SELECT is_admin FROM users WHERE id = $1))
+			   OR g.id IN (SELECT group_id FROM user_group_members WHERE user_id = $1)
+			ORDER BY g.position, lower(g.name)`, uid)
 		if err != nil {
 			return err
 		}
@@ -191,7 +194,7 @@ func (s *Service) dashboardRoutes(r chi.Router) {
 		}
 		rows, err := s.Pool.Query(r.Context(), `SELECT to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD'), user_id, COALESCE(plugin_kind,''), count(*)::int,
 			COALESCE(sum(tokens_in),0)::bigint, COALESCE(sum(tokens_out),0)::bigint, COALESCE(sum(cost_usd),0)::float8
-			FROM usage WHERE plugin_id=$1 AND created_at >= $2 AND created_at < $3 + interval '1 day'
+			FROM usage WHERE plugin_id=$1 AND created_at >= $2 AND created_at < $3
 			GROUP BY 1,2,3 ORDER BY 1,2,3`, chi.URLParam(r, "id"), from, to)
 		if err != nil {
 			return err
