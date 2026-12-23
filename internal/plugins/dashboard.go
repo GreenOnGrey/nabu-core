@@ -192,9 +192,13 @@ func (s *Service) dashboardRoutes(r chi.Router) {
 		if err != nil {
 			return apperr.Unprocessable("invalid_to", "to is YYYY-MM-DD")
 		}
-		rows, err := s.Pool.Query(r.Context(), `SELECT to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD'), user_id, COALESCE(plugin_kind,''), count(*)::int,
-			COALESCE(sum(tokens_in),0)::bigint, COALESCE(sum(tokens_out),0)::bigint, COALESCE(sum(cost_usd),0)::float8
-			FROM usage WHERE plugin_id=$1 AND created_at >= $2 AND created_at < $3
+		rows, err := s.Pool.Query(r.Context(), `SELECT to_char(u.created_at AT TIME ZONE 'UTC','YYYY-MM-DD'),
+			COALESCE(u.user_id, usr.id, '00000000-0000-0000-0000-000000000000'::uuid), COALESCE(u.plugin_kind,''), count(*)::int,
+			COALESCE(sum(u.tokens_in),0)::bigint, COALESCE(sum(u.tokens_out),0)::bigint, COALESCE(sum(u.cost_usd),0)::float8
+			FROM usage u
+			LEFT JOIN runs r ON r.id = u.run_id
+			LEFT JOIN users usr ON lower(usr.email) = r.initiator_email
+			WHERE u.plugin_id=$1 AND u.created_at >= $2 AND u.created_at < $3
 			GROUP BY 1,2,3 ORDER BY 1,2,3`, chi.URLParam(r, "id"), from, to)
 		if err != nil {
 			return err
