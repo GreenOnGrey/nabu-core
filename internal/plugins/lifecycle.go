@@ -25,6 +25,23 @@ const (
 	UserPurged   = "user.purged"
 )
 
+// agentRunCallerMCP returns the MCP servers of a plugin service-agent run
+// (FTR.NAB.DSH-0002 R8): the plugin's own MCP in service scope and the
+// owner's read-only catalog MCP servers through the core proxy.
+func (s *Service) agentRunCallerMCP(ctx context.Context, p *Plugin, uid *uuid.UUID) []services.CallerMCP {
+	var out []services.CallerMCP
+	if uid != nil && p.Manifest.MCP.URL != "" && p.Endpoint != "" {
+		out = append(out, services.CallerMCP{Name: p.ID, URL: strings.TrimRight(p.Endpoint, "/") + p.Manifest.MCP.URL,
+			Headers: map[string]string{"Authorization": "Bearer " + s.tokenConv(p.ID, *uid, "service", uuid.Nil)}})
+	}
+	if uid != nil && s.UserReadOnlyMCP != nil {
+		if servers, err := s.UserReadOnlyMCP(ctx, *uid, "", 10*time.Minute); err == nil {
+			out = append(out, servers...)
+		}
+	}
+	return out
+}
+
 type lifecycleEvent struct {
 	EventID string     `json:"eventId"`
 	Type    string     `json:"type"`
@@ -132,17 +149,8 @@ func (s *Service) eventRoutes(r chi.Router) {
 			_ = s.Pool.QueryRow(r.Context(), `SELECT COALESCE(email,'') FROM users WHERE id=$1`, *in.UserID).Scan(&initiator)
 		}
 		cl := &httpx.Client{ID: clientID, Name: "plugin:" + p.ID, Agents: p.Manifest.ServiceAgents, CanDelegate: true}
-		var callerMCP []services.CallerMCP
-		if p.Manifest.MCP.URL != "" && p.Endpoint != "" {
-			callerMCP = append(callerMCP, services.CallerMCP{Name: "dashboards", URL: strings.TrimRight(p.Endpoint, "/") + p.Manifest.MCP.URL,
-				Headers: map[string]string{"Authorization": "Bearer " + s.tokenConv(p.ID, *in.UserID, "service", uuid.Nil)}})
-		}
-		if in.UserID != nil && s.UserReadOnlyMCP != nil {
-			if servers, serr := s.UserReadOnlyMCP(r.Context(), *in.UserID, s.token(p.ID, *in.UserID, "service"), 10*time.Minute); serr == nil {
-				callerMCP = append(callerMCP, servers...)
-			}
-		}
-		started, err := s.Services.Start(r.Context(), cl, in.Agent, services.RunInput{Input: inputText, Initiator: initiator, IdempotencyKey: in.IdempotencyKey, CallerMCP: callerMCP})
+		started, err := s.Services.Start(r.Context(), cl, in.Agent, services.RunInput{Input: inputText, Initiator: initiator, IdempotencyKey: in.IdempotencyKey,
+			CallerMCP: s.agentRunCallerMCP(r.Context(), p, in.UserID)})
 		if err != nil {
 			status := 400
 			if e, ok := apperr.As(err); ok {

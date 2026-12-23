@@ -227,6 +227,19 @@ func newCore(ctx context.Context, cfg *config.Config) (*core, error) {
 	c.plugins.CallSource = func(ctx context.Context, uid, itemID uuid.UUID, tool string, args json.RawMessage) (string, error) {
 		return c.catalog.CallSource(ctx, uid, itemID, tool, args)
 	}
+	// FTR.NAB.DSH-0002 R8: dashboards-updater reads the owner's sources only
+	// through read-only MCP servers of the catalog proxy with the owner's credentials.
+	c.plugins.UserReadOnlyMCP = func(ctx context.Context, uid uuid.UUID, runID string, ttl time.Duration) ([]services.CallerMCP, error) {
+		servers, headers, err := c.catalog.ForUserReadOnly(ctx, uid, runID, ttl)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]services.CallerMCP, 0, len(servers))
+		for _, srv := range servers {
+			out = append(out, services.CallerMCP{Name: srv.Name, URL: srv.URL, Headers: headers[srv.Name]})
+		}
+		return out, nil
+	}
 	if cfg.ASRBatchURL != "" {
 		c.plugins.TranscribeMeeting = func(ctx context.Context, audio io.Reader, filename, language, key string) (*asr.Transcript, error) {
 			client := asr.New(cfg.ASRBatchURL)
