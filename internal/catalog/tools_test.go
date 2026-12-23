@@ -148,7 +148,7 @@ func TestFilterToolsList(t *testing.T) {
 	if strings.Join(names, ",") != "export,list_cached" {
 		t.Fatalf("an item without a list filters by annotation: %v", names)
 	}
-	// FTR.NAB.DSH-0002 R8: a read-only service token sees only read-only allowed tools
+	// A read-only service token sees only read-only allowed tools
 	mo := doclingItem()
 	mo.AllowedTools = []string{"convert", "export", "list_cached"}
 	names, _ = toolNames(t, filterToolsList(toolsAnswer(), mo, nil, true))

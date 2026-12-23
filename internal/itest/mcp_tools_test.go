@@ -186,7 +186,7 @@ func TestCatalogTools(t *testing.T) {
 	}
 }
 
-// FTR.NAB.DSH-0002 R8: the read-only service token of a plugin run sees and
+// The read-only service token of a plugin run sees and
 // calls only read-only tools of a read-write owner item.
 func TestReadOnlyServiceProxy(t *testing.T) {
 	ctx := context.Background()

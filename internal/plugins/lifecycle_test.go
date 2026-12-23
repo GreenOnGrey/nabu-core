@@ -12,7 +12,7 @@ import (
 	"github.com/GreenOnGrey/nabu-core/internal/services"
 )
 
-// FTR.NAB.DSH-0002 R8: a plugin service-agent run gets the plugin MCP and the
+// A plugin service-agent run gets the plugin MCP and the
 // owner's read-only catalog MCP servers.
 func TestAgentRunCallerMCPIncludesUserReadOnlyServers(t *testing.T) {
 	s := &Service{Signer: jwt.NewSigner("https://nabu.test", []byte("0123456789abcdef0123456789abcdef"))}
