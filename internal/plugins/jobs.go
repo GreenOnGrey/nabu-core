@@ -146,6 +146,33 @@ func (s *Service) jobRoutes(r chi.Router) {
 		httpx.JSON(w, http.StatusCreated, j)
 		return nil
 	}))
+	r.Get("/jobs", h(func(w http.ResponseWriter, r *http.Request) error {
+		pluginID := chi.URLParam(r, "id")
+		if _, err := s.Get(r.Context(), pluginID); err != nil {
+			return err
+		}
+		rows, err := s.Pool.Query(r.Context(), `SELECT id, plugin_id, kind, user_id, schedule, timezone, once_at, payload, state, pause_kind, next_run_at, created_at, updated_at
+			FROM plugin_jobs
+			WHERE plugin_id=$1 AND ($2='' OR kind=$2) AND ($3='' OR state=$3)
+			ORDER BY created_at, id`, pluginID, r.URL.Query().Get("kind"), r.URL.Query().Get("state"))
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		jobs := []Job{}
+		for rows.Next() {
+			var j Job
+			if err := rows.Scan(&j.ID, &j.PluginID, &j.Kind, &j.UserID, &j.Schedule, &j.Timezone, &j.OnceAt, &j.Payload, &j.State, &j.PauseKind, &j.NextRunAt, &j.CreatedAt, &j.UpdatedAt); err != nil {
+				return err
+			}
+			jobs = append(jobs, j)
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		httpx.JSON(w, http.StatusOK, map[string]any{"items": jobs})
+		return nil
+	}))
 	r.Get("/jobs/{jobId}", h(func(w http.ResponseWriter, r *http.Request) error {
 		jobID, err := uuid.Parse(chi.URLParam(r, "jobId"))
 		if err != nil {
