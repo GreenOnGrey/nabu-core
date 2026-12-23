@@ -10,7 +10,7 @@ dependencies = [
     "jinja2",
     "openpyxl",
     "pillow",
-    "pypdf",
+    "pypdf>=7.2.0",
     "python-dateutil",
     "pyyaml",
     "tabulate",
@@ -24,6 +24,7 @@ dependencies = [
     "matplotlib",
     "numpy",
     "pandas",
+    "scipy",
     # HTML and CSS to PDF without JavaScript
     "weasyprint",
     # PDF from code, asked by agents (FTR.NAB.CMN-0008 R3)
