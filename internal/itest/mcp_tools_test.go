@@ -186,6 +186,84 @@ func TestCatalogTools(t *testing.T) {
 	}
 }
 
+// FTR.NAB.DSH-0002 R8: the read-only service token of a plugin run sees and
+// calls only read-only tools of a read-write owner item.
+func TestReadOnlyServiceProxy(t *testing.T) {
+	ctx := context.Background()
+	box, _ := crypto.NewBox(key)
+	signer := jwt.NewSigner("https://n", key)
+	srv := &fakeMCP{tools: []map[string]any{
+		{"name": "search", "annotations": map[string]any{"readOnlyHint": true}},
+		{"name": "update", "annotations": map[string]any{"readOnlyHint": false}},
+	}}
+	mcpSrv := httptest.NewServer(srv)
+	defer mcpSrv.Close()
+	cat := &catalog.Service{Pool: pool, Box: box, Signer: signer, InternalURL: "http://api:8081"}
+	cat.CheckMCP = func(context.Context, agent.MCPCheckRequest) (*agent.MCPCheckResponse, error) {
+		return &agent.MCPCheckResponse{OK: true, Tools: []agent.MCPTool{{Name: "search", ReadOnly: true}, {Name: "update"}}}, nil
+	}
+	mode := "platform"
+	it, err := cat.Save(ctx, nil, catalog.Input{Type: "mcp", Name: "jira-like", Source: &catalog.Source{Kind: "url", URL: mcpSrv.URL},
+		Mode: &mode, Published: ptr(true)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if it, err = cat.Check(ctx, it.ID, "", uuid.Nil); err != nil {
+		t.Fatal(err)
+	}
+	if it, err = cat.Save(ctx, &it.ID, catalog.Input{AllowedTools: &[]string{"search", "update"}}); err != nil || it.ReadOnly {
+		t.Fatalf("mixed item: %+v %v", it, err)
+	}
+	uid := newUser(t, "readonly-service@x.org")
+	if _, err := cat.Connect(ctx, uid, it.ID, "", false); err != nil {
+		t.Fatal(err)
+	}
+	servers, headers, err := cat.ForUserReadOnly(ctx, uid, "", time.Hour)
+	if err != nil || len(servers) != 1 || servers[0].Name != "jira-like" {
+		t.Fatalf("ForUserReadOnly: %+v %v", servers, err)
+	}
+	tok := strings.TrimPrefix(headers["jira-like"]["Authorization"], "Bearer ")
+	r := chi.NewRouter()
+	cat.ProxyRoutes(r, func(context.Context, uuid.UUID) (string, bool) { return "readonly-service@x.org", true }, nil)
+	api := httptest.NewServer(r)
+	defer api.Close()
+	rpc := func(method string, params any) map[string]any {
+		b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+		req, _ := http.NewRequest(http.MethodPost, api.URL+"/internal/v1/mcp-proxy/"+it.ID.String(), bytes.NewReader(b))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		var out map[string]any
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatalf("%s: %s", method, raw)
+		}
+		return out
+	}
+	list, _ := json.Marshal(rpc("tools/list", map[string]any{}))
+	if !strings.Contains(string(list), `"search"`) || strings.Contains(string(list), `"update"`) {
+		t.Fatalf("tools/list: %s", list)
+	}
+	res, _ := rpc("tools/call", map[string]any{"name": "update", "arguments": map[string]any{}})["result"].(map[string]any)
+	content, _ := res["content"].([]any)
+	if isErr, _ := res["isError"].(bool); !isErr || !strings.Contains(content[0].(map[string]any)["text"].(string), "changes data") {
+		t.Fatalf("write via read-only token: %v", res)
+	}
+	srv.mu.Lock()
+	if len(srv.calls) != 0 {
+		t.Fatalf("write reached the server: %v", srv.calls)
+	}
+	srv.mu.Unlock()
+	res, _ = rpc("tools/call", map[string]any{"name": "search", "arguments": map[string]any{}})["result"].(map[string]any)
+	if isErr, _ := res["isError"].(bool); isErr {
+		t.Fatalf("read via read-only token: %v", res)
+	}
+}
+
 func hasCode(err error, code string) bool {
 	e, ok := apperr.As(err)
 	return ok && e.Code == code
