@@ -119,19 +119,25 @@ async function moveOutputFile(local: string): Promise<string | undefined> {
 }
 
 /**
- * «Tool mcp__docgen__convert not found»: the model called a deferred tool before tool_search loaded
- * it (FTR.NAB.CMN-0001 tech, decision 20), or a codemode-exposure tool directly while the session
- * runs with codemode (tech, decision 37). The marks in details tell the agent operator the call
- * was not a failure.
+ * Direct calls of tools outside the turn's set (FTR.NAB.CMN-0001 tech, decisions 20 and 37): the
+ * extension answers them with `directCallError` instead of Pi's «Tool … not found». The marks in
+ * details tell the agent operator the call was not a failure.
  */
-const NOT_LOADED = /^Tool (\S+) not found$/;
 const LOADED_MARK = { nabuToolLoaded: true };
 const CODEMODE_MARK = { nabuToolCodemode: true };
+const NOT_FOUND = /^Tool (\S+) not found$/;
+const LOADED_HINT = /^The tool (\S+) is loaded now\. Call it again with the same arguments\.$/;
+const CODEMODE_HINT = /^The tool (\S+) is called from a codemode script: /;
+// Pi's built-in codemode directCallError, when our hook did not answer.
+const PI_CODEMODE_HINT = /^Tool (\S+) is not available as a direct tool call: /;
 
 /** The name a tool has as a method of `tools` in a codemode script. */
 function codemodeToolName(name: string): string {
 	return name.replace(/[^A-Za-z0-9_$]/g, "_");
 }
+
+const loadedHint = (name: string) => `The tool ${name} is loaded now. Call it again with the same arguments.`;
+const codemodeHint = (name: string) => `The tool ${name} is called from a codemode script: use the codemode tool with tools.${codemodeToolName(name)}(...) inside it.`;
 
 async function call<T>(op: string, body: unknown, signal?: AbortSignal): Promise<T> {
 	const res = await fetch(`${URL_BASE}/v1/${op}`, {
@@ -373,8 +379,41 @@ function subagentTool() {
 }
 
 export default function (pi: ExtensionAPI) {
+	// A deferred tool called before tool_search loaded it is loaded at once, one time per tool: the
+	// model is told to repeat the call instead of searching for a tool it already knows the name of.
+	// A tool with codemode exposure is not declared to the model: it is called in a codemode script.
+	const autoLoaded = new Set<string>();
+	type ToolLoadoutLike = {
+		declared: readonly { name: string }[];
+		registered: readonly { name: string }[];
+		getExposure(name: string): "direct" | "model-only" | "codemode" | "deferred" | "hidden";
+	};
+	// A deferred tool is loaded once: the tool becomes active for the next turn and the model is
+	// told to repeat the call. The message_end fallback loads a tool that tool_search already
+	// activated during this turn too.
+	const loadDeferred = (name: string): string | undefined => {
+		if (autoLoaded.has(name)) return undefined;
+		autoLoaded.add(name);
+		const active = pi.getActiveTools();
+		if (!active.includes(name)) pi.setActiveTools([...active, name]);
+		return loadedHint(name);
+	};
+	// directCallError answers the model's direct call of a tool that is not in the turn's set. It is
+	// attached to every tool of the extension: Pi asks the active tools in order, and the active set
+	// differs per session (workspace tools, ls in a probe, subagent alone).
+	const directCallError = (name: string, loadout: ToolLoadoutLike): string | undefined => {
+		if (loadout.declared.some((tool) => tool.name === name)) return undefined;
+		if (!loadout.registered.some((tool) => tool.name === name)) return undefined;
+		const exposure = loadout.getExposure(name);
+		if (pi.getActiveTools().includes("codemode")) {
+			if (exposure !== "codemode" && exposure !== "deferred") return undefined;
+			return codemodeHint(name);
+		}
+		return exposure === "deferred" ? loadDeferred(name) : undefined;
+	};
+	const withDirectCallError = <T extends object>(tool: T) => ({ ...tool, directCallError });
 	if (SUBAGENT_URL && SUBAGENT_TOKEN && process.env.NABU_SUBAGENT_DEPTH === "0") {
-		pi.registerTool(subagentTool());
+		pi.registerTool(withDirectCallError(subagentTool()));
 	}
 	if (!URL_BASE || !TOKEN) return; // a session with subagents and without a workspace
 	const localCwd = process.cwd();
@@ -386,18 +425,18 @@ export default function (pi: ExtensionAPI) {
 	const find = createFindTool(localCwd, { operations: findOps(localCwd) });
 	const grepTool = createGrepTool(localCwd);
 
-	pi.registerTool(read);
-	pi.registerTool(write);
-	pi.registerTool(edit);
-	pi.registerTool(bash);
-	pi.registerTool(ls);
-	pi.registerTool(find);
-	pi.registerTool({
+	pi.registerTool(withDirectCallError(read));
+	pi.registerTool(withDirectCallError(write));
+	pi.registerTool(withDirectCallError(edit));
+	pi.registerTool(withDirectCallError(bash));
+	pi.registerTool(withDirectCallError(ls));
+	pi.registerTool(withDirectCallError(find));
+	pi.registerTool(withDirectCallError({
 		...grepTool,
 		async execute(_id, params, signal) {
 			return grep(localCwd, params as GrepToolInput, signal);
 		},
-	});
+	}));
 
 	let pruned = false;
 	pi.on("tool_result", async (event) => {
@@ -416,32 +455,31 @@ export default function (pi: ExtensionAPI) {
 		return { content, structuredContent: event.structuredContent, details: { ...(details as object), fullOutputPath: remote } };
 	});
 
-	// A deferred tool called before tool_search loaded it is loaded at once, one time per tool: the
-	// model is told to repeat the call instead of searching for a tool it already knows the name of.
-	// A tool with codemode exposure is not declared to the model: it is called in a codemode script.
-	const autoLoaded = new Set<string>();
-	const codemodeHinted = new Set<string>();
 	pi.on("message_end", async (event) => {
 		const msg = event.message as { role?: string; isError?: boolean; content?: { type: string; text?: string }[] };
 		if (msg.role !== "toolResult" || !msg.isError || msg.content?.length !== 1) return undefined;
-		const name = NOT_LOADED.exec(msg.content[0].text ?? "")?.[1];
+		const text = msg.content[0].text ?? "";
+		const rewrite = (content: string, details: Record<string, boolean>) => ({
+			message: { ...event.message, content: [{ type: "text", text: content }], details } as typeof event.message,
+		});
+		const mark = (details: Record<string, boolean>) => ({
+			message: { ...event.message, details } as typeof event.message,
+		});
+		// A direct call answered by directCallError keeps the hint as the content and only marks the
+		// result: every direct call in codemode mode is a hint, a deferred load happens one time.
+		if (CODEMODE_HINT.test(text) || PI_CODEMODE_HINT.test(text)) return mark(CODEMODE_MARK);
+		if (LOADED_HINT.test(text)) return mark(LOADED_MARK);
+		// Pi's fallback for a tool that is already active in the turn but was not declared to it yet
+		// (loaded by tool_search during this turn), and a deferred tool called again in the same turn.
+		const name = NOT_FOUND.exec(text)?.[1];
 		const tool = name ? pi.getAllTools().find((t) => t.name === name) : undefined;
 		if (!name || !tool || tool.exposure !== "deferred") return undefined;
-		const active = pi.getActiveTools();
-		const rewrite = (text: string, details: Record<string, boolean>) => ({
-			message: { ...event.message, content: [{ type: "text", text }], details } as typeof event.message,
-		});
 		// Pi exposes MCP tools configured as codemode as deferred too: the active discovery tool says
 		// which way the session reaches them (FTR.NAB.CMN-0001 tech, decision 37).
-		if (active.includes("codemode")) {
-			if (codemodeHinted.has(name)) return undefined;
-			codemodeHinted.add(name);
-			return rewrite(`The tool ${name} is called from a codemode script: use the codemode tool with tools.${codemodeToolName(name)}(...) inside it.`, CODEMODE_MARK);
-		}
-		if (autoLoaded.has(name)) return undefined;
-		autoLoaded.add(name);
-		if (!active.includes(name)) pi.setActiveTools([...active, name]);
-		return rewrite(`The tool ${name} is loaded now. Call it again with the same arguments.`, LOADED_MARK);
+		if (pi.getActiveTools().includes("codemode")) return rewrite(codemodeHint(name), CODEMODE_MARK);
+		const hint = loadDeferred(name);
+		if (!hint) return undefined;
+		return rewrite(hint, LOADED_MARK);
 	});
 
 	// The model must not believe the files are on its machine.
