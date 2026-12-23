@@ -573,6 +573,11 @@ func (e *Engine) serviceTurn(ctx context.Context, runID uuid.UUID, ag *services.
 		audit: ledger.Entry{AgentKind: "service", Agent: ag.Name, ClientID: &cid, InitiatorEmail: initiator, Channel: "client:" + clientName}}
 	connID, _ := uuid.Parse(model.ConnectionID)
 	col.usage = ledger.UsageRow{RunID: &runID, ClientID: &cid, Agent: ag.Name, Model: model.ModelID, ConnectionID: &connID}
+	if initiator != nil && e.Users != nil {
+		if u, err := e.Users.ByEmail(ctx, *initiator); err == nil && u != nil {
+			col.usage.UserID = &u.ID
+		}
+	}
 	if strings.HasPrefix(clientName, "plugin:") {
 		col.usage.PluginID = strings.TrimPrefix(clientName, "plugin:")
 		col.usage.PluginKind = "refresh"
