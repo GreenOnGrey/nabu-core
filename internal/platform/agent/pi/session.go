@@ -223,8 +223,9 @@ func (s *Session) run(ctx context.Context, p pirpc.PromptParams, emit func(agent
 	var lastErr string // provider error of the last assistant message, if it failed
 	var finalErr string
 	aborted := false
-	// Results «Tool … not found» wait for their tool result message: the
-	// nabu-workspace extension marks there a deferred tool it has loaded.
+	// Results of a direct call of a tool outside the turn's set wait for
+	// their tool result message: the nabu-workspace extension marks there a
+	// deferred tool it has loaded or a hint to call the tool in codemode.
 	notFound := map[string]agent.Event{}
 	err := s.cl().PromptAndWait(ctx, p, func(e pirpc.Event) {
 		switch e.Type {
@@ -278,7 +279,7 @@ func (s *Session) run(ctx context.Context, p pirpc.PromptParams, emit func(agent
 				text := resultText(te.Result)
 				ev := agent.Event{Type: agent.EventToolResult, ID: te.ToolCallID, Name: te.ToolName, Parent: te.ParentToolCallID, IsError: te.IsError,
 					Summary: clip(text, maxFieldBytes)}
-				if te.IsError && text == "Tool "+te.ToolName+" not found" {
+				if te.IsError && isMissingToolHint(te.ToolName, text) {
 					notFound[te.ToolCallID] = ev
 					return
 				}
@@ -468,6 +469,26 @@ func historyBlock(h []agent.HistoryMessage) string {
 		fmt.Fprintf(&b, "%s: %s\n", who, clip(m.Text, 2000))
 	}
 	return strings.TrimSpace(b.String())
+}
+
+// isMissingToolHint reports whether text is the result of a direct call of a
+// tool outside the turn's set: Pi's fallback «Tool … not found», or a hint of
+// the nabu-workspace extension's directCallError (FTR.NAB.CMN-0001 tech,
+// decisions 20 and 37). The extension's message_end handler marks these
+// results in details; the operator waits for the tool result message to show
+// the mark instead of an error.
+func isMissingToolHint(toolName, text string) bool {
+	switch {
+	case text == "Tool "+toolName+" not found":
+		return true
+	case text == "The tool "+toolName+" is loaded now. Call it again with the same arguments.":
+		return true
+	case strings.HasPrefix(text, "The tool "+toolName+" is called from a codemode script: "):
+		return true
+	case strings.HasPrefix(text, "Tool "+toolName+" is not available as a direct tool call: "):
+		return true
+	}
+	return false
 }
 
 // ToolLoaded is the result of a call of a deferred MCP tool made before

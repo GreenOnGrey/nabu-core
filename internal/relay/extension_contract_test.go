@@ -412,8 +412,8 @@ func TestCodemodeExposureWithPi(t *testing.T) {
 	if directRes == nil || directRes.IsError || directRes.Summary != pi.ToolCodemode {
 		t.Fatalf("direct codemode tool call: %+v", directRes)
 	}
-	if repeatRes == nil || !repeatRes.IsError || !strings.Contains(repeatRes.Summary, "not found") {
-		t.Fatalf("a repeated direct call stays an error: %+v", repeatRes)
+	if repeatRes == nil || repeatRes.IsError || repeatRes.Summary != pi.ToolCodemode {
+		t.Fatalf("a repeated direct codemode tool call is a hint: %+v", repeatRes)
 	}
 	var nested *agent.Event
 	for i := range callsEv {
@@ -432,7 +432,7 @@ func TestCodemodeExposureWithPi(t *testing.T) {
 		}
 	}
 	if len(got) != 3 || !strings.Contains(got[0], "echo: hi") || !strings.Contains(got[1], "codemode script") ||
-		!strings.Contains(got[2], "not found") {
+		!strings.Contains(got[2], "codemode script") {
 		t.Fatalf("tool results seen by the model: %q", got)
 	}
 }
