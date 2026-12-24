@@ -139,8 +139,8 @@ option = {
     subtext: 'Bug count by source · Monthly · All teams'
   },
   tooltip: { trigger: 'axis', axisPointer: { type: 'cross' } },
-  legend: { top: 4, right: 0 },
-  grid: { left: 48, right: 24, top: 56, bottom: 36 },
+  legend: { top: 56, left: 0 },                    // below the title, never on top of it
+  grid: { left: 48, right: 24, top: 96, bottom: 36 },
   xAxis: {
     type: 'category',
     data: ['Oct', 'Nov', 'Dec', 'Jan', 'Feb', 'Mar'],
