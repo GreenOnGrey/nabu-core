@@ -437,6 +437,104 @@ func TestCodemodeExposureWithPi(t *testing.T) {
 	}
 }
 
+// RLY-09: Pi advertises its skills in the agent directory, outside the
+// workspace; read serves that directory locally, not through the relay. Other
+// files of the agent directory stay out of reach. Requires NABU_PI_CMD.
+func TestExtensionReadsAgentSkill(t *testing.T) {
+	cmd := strings.Fields(os.Getenv("NABU_PI_CMD"))
+	if len(cmd) == 0 {
+		t.Skip("NABU_PI_CMD is not set")
+	}
+	signer := jwt.NewSigner("https://nabu", []byte("contract-key"))
+	srv := NewServer(Config{Pod: "self", WaitConnect: 10 * time.Second}, signer, &memStore{m: map[string]string{}})
+	r := chi.NewRouter()
+	srv.Routes(r)
+	hs := httptest.NewServer(r)
+	defer hs.Close()
+
+	wsRoot := t.TempDir()
+	ws := &workspace.Workspace{Root: wsRoot, Token: "local", Env: workspace.CommandEnv(wsRoot)}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	client := &Client{URL: "ws" + strings.TrimPrefix(hs.URL, "http") + "/v1/workspaces/connect",
+		Token:       signer.Issue(jwt.Claims{Audience: jwt.AudWorkspace, Workspace: "run-s", Kind: "sandbox"}, time.Hour),
+		WorkspaceID: "run-s", Kind: "sandbox", Handler: ws.Handler(), HandlerToken: "local"}
+	go func() { _ = client.Run(ctx) }()
+
+	agentRoot := t.TempDir()
+	skillsSrc := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(skillsSrc, "demo"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillsSrc, "demo", "SKILL.md"), []byte("# demo\nskill body\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	skillPath := filepath.Join(agentRoot, "agent", "skills", "demo", "SKILL.md")
+	modelsPath := filepath.Join(agentRoot, "agent", "models.json")
+	outside := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(outside, []byte("secret outside\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	escapePath := filepath.Join(agentRoot, "agent", "skills", "escape", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(escapePath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, escapePath); err != nil {
+		t.Fatal(err)
+	}
+	steps := []fakellm.ToolCall{
+		{Name: "read", Args: map[string]any{"path": skillPath}},
+		{Name: "read", Args: map[string]any{"path": modelsPath}},
+		{Name: "read", Args: map[string]any{"path": escapePath}},
+	}
+	llm := &fakellm.Server{Key: "sk-s", Script: func(r fakellm.Request) *fakellm.Reply {
+		if n := r.ToolResults(); n < len(steps) {
+			return &fakellm.Reply{ToolCalls: []fakellm.ToolCall{steps[n]}}
+		}
+		return &fakellm.Reply{Text: "finished"}
+	}}
+	lsrv := httptest.NewServer(llm)
+	defer lsrv.Close()
+
+	ext, _ := filepath.Abs(filepath.Join("..", "..", "pi-extensions", "nabu-workspace"))
+	rt := pi.Runtime{Command: cmd, Options: pi.Options{Path: os.Getenv("PATH"), ExtensionDir: ext, SkillsDir: skillsSrc}}
+	req := agent.SessionRequest{Kind: agent.KindChat,
+		Model: agent.ModelSpec{Provider: "nabu-s", API: "openai-completions", BaseURL: lsrv.URL, ModelID: "m", Thinking: "off",
+			Models: []agent.ModelDef{{ID: "m", ContextWindow: 100000, MaxTokens: 8000, Input: []string{"text"}}}},
+		Secrets: agent.Secrets{LLMKey: "sk-s"},
+		Skills:  &agent.Skills{Hash: "sha256:" + strings.Repeat("a", 64), Names: []string{"demo"}},
+		Workspace: &agent.Workspace{ID: "run-s", URL: hs.URL + "/internal/v1/workspaces/run-s", Root: "/work",
+			Token: signer.Issue(jwt.Claims{Audience: jwt.AudCall, Workspace: "run-s"}, time.Hour)}}
+	s, err := pi.Start(ctx, rt, agentRoot, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var results []agent.Event
+	if err := s.Prompt(ctx, agent.PromptRequest{Text: "read the skill"}, func(e agent.Event) {
+		if e.Type == agent.EventToolResult {
+			results = append(results, e)
+		}
+		if e.Type == agent.EventError {
+			t.Errorf("error event %+v", e)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(results) != 3 {
+		t.Fatalf("tool results %d: %+v", len(results), results)
+	}
+	if results[0].IsError || !strings.Contains(results[0].Summary, "skill body") {
+		t.Fatalf("agent skill read: %+v", results[0])
+	}
+	if !results[1].IsError {
+		t.Fatalf("agent config file must stay outside read: %+v", results[1])
+	}
+	if !results[2].IsError || strings.Contains(results[2].Summary, "secret outside") || !strings.Contains(results[2].Summary, "path_outside_workspace") {
+		t.Fatalf("skill symlink escape: %+v", results[2])
+	}
+}
+
 func readJSONFile(t *testing.T, path string, v any) {
 	t.Helper()
 	b, err := os.ReadFile(path)
