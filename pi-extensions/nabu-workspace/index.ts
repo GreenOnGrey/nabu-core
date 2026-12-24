@@ -54,6 +54,9 @@ const NOTE = process.env.NABU_WORKSPACE_NOTE ?? "";
 // The working directory as the commands of the workspace see it (/work); "."
 // when the engine does not know it.
 const ROOT = process.env.NABU_WORKSPACE_ROOT || ".";
+// Pi advertises the skills it loads in its agent directory; they live in the agent
+// pod, not in the workspace, so read serves them locally (FTR.NAB.CMN-0001 arch §5.1).
+const AGENT_SKILLS = process.env.PI_CODING_AGENT_DIR ? path.resolve(process.env.PI_CODING_AGENT_DIR, "skills") : "";
 const IMAGE_TYPES: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp" };
 
 class WorkspaceError extends Error {
@@ -76,6 +79,36 @@ function remotePath(localCwd: string, p: string): string {
 	const rel = path.relative(localCwd, abs);
 	if (path.isAbsolute(p) && (rel === ".." || rel.startsWith(`..${path.sep}`))) return abs.split(path.sep).join("/");
 	return rel.split(path.sep).join("/");
+}
+
+function inside(root: string, abs: string): boolean {
+	const rel = path.relative(root, abs);
+	return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+let agentSkillsRoot: Promise<string> | undefined;
+
+/** localAgentSkill returns the path of a skill file of Pi's agent directory, or undefined outside skills. */
+async function localAgentSkill(localCwd: string, p: string): Promise<string | undefined> {
+	if (!AGENT_SKILLS) return undefined;
+	const abs = path.resolve(localCwd, p);
+	if (!inside(AGENT_SKILLS, abs)) return undefined;
+	agentSkillsRoot ??= fs.realpath(AGENT_SKILLS);
+	let root: string;
+	try {
+		root = await agentSkillsRoot;
+	} catch (err) {
+		if ((err as { code?: string }).code === "ENOENT") return undefined;
+		throw err;
+	}
+	let real = abs;
+	try {
+		real = await fs.realpath(abs);
+	} catch (err) {
+		if ((err as { code?: string }).code !== "ENOENT") throw err;
+	}
+	if (!inside(root, real)) throw new WorkspaceError(403, "path_outside_workspace", "path_outside_workspace: the path is outside the agent skills directory");
+	return real;
 }
 
 /** Folder of the workspace for the files Pi writes for the model (FTR.NAB.CMN-0001 tech, decision 18). */
@@ -168,8 +201,17 @@ async function call<T>(op: string, body: unknown, signal?: AbortSignal): Promise
 
 function readOps(localCwd: string): ReadOperations {
 	return {
-		readFile: async (p) => Buffer.from((await call<{ data: string }>("fs/read", { path: remotePath(localCwd, p) })).data, "base64"),
+		readFile: async (p) => {
+			const local = await localAgentSkill(localCwd, p);
+			if (local) return fs.readFile(local);
+			return Buffer.from((await call<{ data: string }>("fs/read", { path: remotePath(localCwd, p) })).data, "base64");
+		},
 		access: async (p) => {
+			const local = await localAgentSkill(localCwd, p);
+			if (local) {
+				await fs.access(local);
+				return;
+			}
 			await call("fs/access", { path: remotePath(localCwd, p) });
 		},
 		detectImageMimeType: async (p) => IMAGE_TYPES[path.extname(p).toLowerCase()] ?? null,
