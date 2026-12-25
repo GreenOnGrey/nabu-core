@@ -83,7 +83,9 @@ type Connection struct {
 	RefreshedAt       *time.Time        `json:"refreshedAt"`
 	CreatedAt         time.Time         `json:"createdAt"`
 	ThinkingOffMethod *string           `json:"thinkingOffMethod,omitempty"`
-	api               string
+	// IdentityHeaders forwards the user's email to LiteLLM as X-Nabu-User-Email (FTR.NAB.CMN-0012 R1).
+	IdentityHeaders bool `json:"identityHeaders"`
+	api             string
 }
 
 // Choice is a model of a connection with a reasoning level.
@@ -125,13 +127,13 @@ type Service struct {
 }
 
 const connSelect = `SELECT id, name, type, base_url, api, models, options, discovered, COALESCE(key_last4,''), enabled, status, status_reason,
-	checked_at, refreshed_at, created_at, thinking_off_method FROM model_connections`
+	checked_at, refreshed_at, created_at, thinking_off_method, identity_headers FROM model_connections`
 
 func scanConn(row pgx.Row) (*Connection, error) {
 	var c Connection
 	var models, opts, disc []byte
 	if err := row.Scan(&c.ID, &c.Name, &c.Type, &c.BaseURL, &c.api, &models, &opts, &disc, &c.KeyLast4, &c.Enabled, &c.Status, &c.StatusReason,
-		&c.CheckedAt, &c.RefreshedAt, &c.CreatedAt, &c.ThinkingOffMethod); err != nil {
+		&c.CheckedAt, &c.RefreshedAt, &c.CreatedAt, &c.ThinkingOffMethod, &c.IdentityHeaders); err != nil {
 		return nil, err
 	}
 	if err := json.Unmarshal(models, &c.Models); err != nil {
@@ -192,6 +194,7 @@ type Input struct {
 	Options           map[string]string `json:"options"`
 	Models            []ModelRef        `json:"models"`
 	ThinkingOffMethod *string           `json:"thinkingOffMethod"`
+	IdentityHeaders   bool              `json:"identityHeaders"`
 	Defs              []agent.ModelDef  `json:"modelDefs,omitempty"` // full definitions (import)
 	// ImportRef makes a repeated import update the same connection.
 	ImportRef string `json:"-"`
@@ -217,6 +220,9 @@ func (in *Input) normalize() error {
 		if *in.ThinkingOffMethod != ThinkingOffChatTemplate && *in.ThinkingOffMethod != ThinkingOffReasoningEffort {
 			return apperr.Unprocessable("invalid_thinking_method", "thinkingOffMethod is chat-template or reasoning-effort").With("field", "thinkingOffMethod")
 		}
+	}
+	if err := checkIdentityHeaders(in.Type, in.IdentityHeaders); err != nil {
+		return err
 	}
 	if in.Options == nil {
 		in.Options = map[string]string{}
@@ -284,6 +290,13 @@ func (in *Input) normalize() error {
 	in.BaseURL = strings.TrimRight(in.BaseURL, "/")
 	if len(in.Name) > 80 {
 		return apperr.Unprocessable("invalid_name", "the name is too long").With("field", "name")
+	}
+	return nil
+}
+
+func checkIdentityHeaders(typ string, on bool) error {
+	if on && typ != TypeOpenAICompatible {
+		return apperr.Unprocessable("invalid_identity_headers", "identityHeaders is only for an OpenAI-compatible connection").With("field", "identityHeaders")
 	}
 	return nil
 }
@@ -366,11 +379,12 @@ func (s *Service) Create(ctx context.Context, in Input) (*Connection, error) {
 		ref = &in.ImportRef
 	}
 	var id uuid.UUID
-	err = s.Pool.QueryRow(ctx, `INSERT INTO model_connections (name, type, base_url, api_key_enc, key_last4, models, options, import_ref, thinking_off_method)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+	err = s.Pool.QueryRow(ctx, `INSERT INTO model_connections (name, type, base_url, api_key_enc, key_last4, models, options, import_ref, thinking_off_method, identity_headers)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
 		ON CONFLICT (import_ref) DO UPDATE SET base_url = EXCLUDED.base_url, api_key_enc = EXCLUDED.api_key_enc,
-			key_last4 = EXCLUDED.key_last4, models = EXCLUDED.models, thinking_off_method = EXCLUDED.thinking_off_method, updated_at = now()
-		RETURNING id`, in.Name, in.Type, in.BaseURL, enc, last4(in.APIKey), b, ob, ref, in.ThinkingOffMethod).Scan(&id)
+			key_last4 = EXCLUDED.key_last4, models = EXCLUDED.models, thinking_off_method = EXCLUDED.thinking_off_method,
+			identity_headers = EXCLUDED.identity_headers, updated_at = now()
+		RETURNING id`, in.Name, in.Type, in.BaseURL, enc, last4(in.APIKey), b, ob, ref, in.ThinkingOffMethod, in.IdentityHeaders).Scan(&id)
 	if postgres.IsUniqueViolation(err) {
 		return nil, apperr.Conflict("name_taken", "a connection with this name exists").With("field", "name")
 	}
@@ -395,6 +409,7 @@ type Patch struct {
 	Enabled           *bool       `json:"enabled"`
 	Models            *[]ModelRef `json:"models"`
 	ThinkingOffMethod *string     `json:"thinkingOffMethod"`
+	IdentityHeaders   *bool       `json:"identityHeaders"`
 }
 
 // Update changes name, state or models (with edits of their capabilities).
@@ -434,11 +449,16 @@ func (s *Service) Update(ctx context.Context, id uuid.UUID, p Patch) (*Connectio
 			return nil, apperr.Unprocessable("invalid_thinking_method", "thinkingOffMethod is chat-template or reasoning-effort").With("field", "thinkingOffMethod")
 		}
 	}
+	if p.IdentityHeaders != nil {
+		if err := checkIdentityHeaders(c.Type, *p.IdentityHeaders); err != nil {
+			return nil, err
+		}
+	}
 	err = postgres.InTx(ctx, s.Pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `UPDATE model_connections SET name = COALESCE($2, name), enabled = COALESCE($3, enabled),
 			models = COALESCE($4, models), discovered = COALESCE($5, discovered),
-			thinking_off_method = COALESCE($6, thinking_off_method), updated_at = now() WHERE id = $1`,
-			id, p.Name, p.Enabled, models, disc, p.ThinkingOffMethod); err != nil {
+			thinking_off_method = COALESCE($6, thinking_off_method), identity_headers = COALESCE($7, identity_headers), updated_at = now() WHERE id = $1`,
+			id, p.Name, p.Enabled, models, disc, p.ThinkingOffMethod, p.IdentityHeaders); err != nil {
 			return err
 		}
 		if p.Models == nil {
@@ -578,7 +598,7 @@ func (s *Service) spec(ctx context.Context, c *Connection, model, thinking strin
 	}
 	return agent.ModelSpec{Provider: "nabu-" + strings.ReplaceAll(c.ID.String(), "-", "")[:12], ConnectionID: c.ID.String(),
 		API: c.api, BaseURL: base, ModelID: model, Thinking: thinking, Models: c.Models, ConnectionType: c.Type,
-		ConnectionThinkingOffMethod: method}, key, nil
+		ConnectionThinkingOffMethod: method, SendUserEmail: c.IdentityHeaders}, key, nil
 }
 
 // ErrNotConfigured is agent_not_configured (MOD-06).

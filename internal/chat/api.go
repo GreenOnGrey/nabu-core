@@ -361,6 +361,7 @@ type Me struct {
 	Theme    string               `json:"theme"`
 	Timezone string               `json:"timezone"`
 	Channels []channels.MyChannel `json:"channels"`
+	Groups   []users.GroupRef     `json:"groups"`
 }
 
 // AgentView is GET /agent (FTR.NAB.CHAT-0001 tech §2.2): the model in use,
@@ -476,8 +477,12 @@ func (a *API) Routes(r chi.Router, site bool) {
 					return err
 				}
 			}
+			groups, err := a.Users.Groups(r.Context(), p.UserID)
+			if err != nil {
+				return err
+			}
 			httpx.JSON(w, 200, Me{ID: u.ID, Email: u.Email, Name: u.Name, Avatar: u.AvatarURL, IsAdmin: u.IsAdmin, Language: u.Language,
-				Theme: u.Theme, Timezone: u.Timezone, Channels: chs})
+				Theme: u.Theme, Timezone: u.Timezone, Channels: chs, Groups: groups})
 			return nil
 		}))
 		r.Patch("/me", h(func(w http.ResponseWriter, r *http.Request) error {

@@ -34,6 +34,7 @@ type chatMessage struct {
 type pluginChatRequest struct {
 	ConnectionID string        `json:"connectionId"`
 	Model        string        `json:"model"`
+	UserID       string        `json:"userId,omitempty"`
 	ThinkingOff  bool          `json:"thinkingOff"`
 	System       string        `json:"system"`
 	User         string        `json:"user"`
@@ -57,6 +58,7 @@ type pluginChatResponse struct {
 type pluginEmbeddingsRequest struct {
 	ConnectionID string   `json:"connectionId"`
 	Model        string   `json:"model"`
+	UserID       string   `json:"userId,omitempty"`
 	ThinkingOff  bool     `json:"thinkingOff"`
 	Input        []string `json:"input"`
 }
@@ -193,11 +195,12 @@ func (s *Service) pluginChat(ctx context.Context, req pluginChatRequest) (*plugi
 	for k, v := range models.ThinkingBodyFor(spec, req.ThinkingOff) {
 		body[k] = v
 	}
-	raw, err := s.callProvider(ctx, spec.BaseURL, key, "/chat/completions", body)
+	email := s.modelUserEmail(ctx, req.UserID)
+	raw, err := s.callProvider(ctx, spec, key, "/chat/completions", body, email)
 	if err != nil && req.JSON && strings.Contains(strings.ToLower(err.Error()), "response_format") {
 		// A provider that does not know response_format is asked once more without it.
 		delete(body, "response_format")
-		raw, err = s.callProvider(ctx, spec.BaseURL, key, "/chat/completions", body)
+		raw, err = s.callProvider(ctx, spec, key, "/chat/completions", body, email)
 	}
 	if err != nil {
 		return nil, err
@@ -240,7 +243,8 @@ func (s *Service) pluginEmbeddings(ctx context.Context, req pluginEmbeddingsRequ
 		return nil, apperr.Unprocessable("input_required", "input is required")
 	}
 	body := map[string]any{"model": spec.ModelID, "input": req.Input}
-	raw, err := s.callProvider(ctx, spec.BaseURL, key, "/embeddings", body)
+	email := s.modelUserEmail(ctx, req.UserID)
+	raw, err := s.callProvider(ctx, spec, key, "/embeddings", body, email)
 	if err != nil {
 		return nil, err
 	}
@@ -278,15 +282,43 @@ func (s *Service) pluginEmbeddings(ctx context.Context, req pluginEmbeddingsRequ
 	return resp, nil
 }
 
-func (s *Service) callProvider(ctx context.Context, baseURL, key, path string, body map[string]any) ([]byte, error) {
+// modelUserEmail resolves userId of the plugin model request to the email of
+// an active user (FTR.NAB.CMN-0012 R4); unknown, archived or blocked users
+// give no header instead of an error.
+func (s *Service) modelUserEmail(ctx context.Context, raw string) string {
+	id, err := uuid.Parse(strings.TrimSpace(raw))
+	if err != nil || id == uuid.Nil {
+		return ""
+	}
+	if s.UserEmail != nil {
+		email, ok := s.UserEmail(ctx, id)
+		if !ok {
+			return ""
+		}
+		return strings.TrimSpace(email)
+	}
+	if s.Pool == nil {
+		return ""
+	}
+	var email string
+	if err := s.Pool.QueryRow(ctx, `SELECT email FROM users WHERE id = $1 AND created_via <> 'group' AND status NOT IN ('archived','blocked')`, id).Scan(&email); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(email)
+}
+
+func (s *Service) callProvider(ctx context.Context, spec agent.ModelSpec, key, path string, body map[string]any, email string) ([]byte, error) {
 	raw, _ := json.Marshal(body)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+path, bytes.NewReader(raw))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(spec.BaseURL, "/")+path, bytes.NewReader(raw))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	if spec.SendUserEmail && strings.TrimSpace(email) != "" {
+		req.Header.Set(agent.UserEmailHeader, strings.TrimSpace(email))
 	}
 	client := s.HTTPClient
 	if client == nil {

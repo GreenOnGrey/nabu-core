@@ -65,7 +65,7 @@ func Write(l Layout, req agent.SessionRequest, o Options) error {
 		}
 	}
 	files := map[string]any{
-		"models.json":   ModelsJSON(req.Model),
+		"models.json":   ModelsJSON(req.Model, req.LLMUserEmail),
 		"mcp.json":      MCPJSON(req),
 		"settings.json": SettingsJSON(req, o.ExtensionDir),
 	}
@@ -106,8 +106,10 @@ func SnapshotPath(l Layout) string { return filepath.Join(l.SessionsDir, "restor
 
 var skillName = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
 
-// ModelsJSON is the provider of the session's connection.
-func ModelsJSON(m agent.ModelSpec) map[string]any {
+// ModelsJSON is the provider of the session's connection. When the connection
+// forwards identity (FTR.NAB.CMN-0012 R1–R2), the provider gets the LiteLLM
+// header resolved from the session environment.
+func ModelsJSON(m agent.ModelSpec, email string) map[string]any {
 	models := make([]map[string]any, 0, len(m.Models))
 	for _, d := range m.Models {
 		e := map[string]any{"id": d.ID, "contextWindow": d.ContextWindow, "maxTokens": d.MaxTokens,
@@ -125,8 +127,12 @@ func ModelsJSON(m agent.ModelSpec) map[string]any {
 		}
 		models = append(models, e)
 	}
-	return map[string]any{"providers": map[string]any{m.Provider: map[string]any{
-		"baseUrl": m.BaseURL, "api": m.API, "apiKey": "${NABU_LLM_KEY}", "models": models}}}
+	provider := map[string]any{
+		"baseUrl": m.BaseURL, "api": m.API, "apiKey": "${NABU_LLM_KEY}", "models": models}
+	if m.SendUserEmail && strings.TrimSpace(email) != "" {
+		provider["headers"] = map[string]string{agent.UserEmailHeader: "${" + agent.UserEmailEnv + "}"}
+	}
+	return map[string]any{"providers": map[string]any{m.Provider: provider}}
 }
 
 // MCPCallTimeout is how long Pi waits for an answer of an MCP server, in
@@ -238,6 +244,9 @@ func Env(l Layout, req agent.SessionRequest, o Options) []string {
 		"PI_CODING_AGENT_DIR=" + l.AgentDir,
 		"PI_OFFLINE=1", "PI_TELEMETRY=0", "PI_SKIP_VERSION_CHECK=1",
 		"NABU_LLM_KEY=" + req.Secrets.LLMKey,
+	}
+	if email := strings.TrimSpace(req.LLMUserEmail); req.Model.SendUserEmail && email != "" {
+		env = append(env, agent.UserEmailEnv+"="+email)
 	}
 	if o.Lang != "" {
 		env = append(env, "LANG="+o.Lang)

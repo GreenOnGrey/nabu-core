@@ -207,3 +207,67 @@ func TestPluginModelGatewayRejectsUnsupportedProtocolAndEmptyInput(t *testing.T)
 		t.Fatalf("invalid connection error: %v", err)
 	}
 }
+
+// LIT-12, LIT-13 (FTR.NAB.CMN-0012 R4): the plugin gateway resolves userId to
+// the email of an active user and sends X-Nabu-User-Email only when the
+// connection forwards identity and the email is known.
+func TestPluginGatewayUserEmailHeader(t *testing.T) {
+	var gotHeader string
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHeader = r.Header.Get(agent.UserEmailHeader)
+		if r.URL.Path == "/embeddings" {
+			_, _ = io.WriteString(w, `{"data":[{"index":0,"embedding":[1,2]}],"usage":{"prompt_tokens":1}}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+	}))
+	defer provider.Close()
+	conn := uuid.New()
+	def := agent.ModelDef{ID: "m"}
+	uid := uuid.New()
+	users := map[uuid.UUID]string{uid: "p.plugin@corp.ru"}
+	resolver := &fakeModels{
+		spec: agent.ModelSpec{ConnectionID: conn.String(), API: "openai-completions", BaseURL: provider.URL, ModelID: "m",
+			SendUserEmail: true, Models: []agent.ModelDef{def}},
+		key: "k", def: &def,
+	}
+	svc := &Service{Models: resolver, UserEmail: func(_ context.Context, id uuid.UUID) (string, bool) {
+		email, ok := users[id]
+		return email, ok
+	}}
+	if _, err := svc.pluginChat(context.Background(), pluginChatRequest{ConnectionID: conn.String(), Model: "m", User: "hi", UserID: uid.String()}); err != nil {
+		t.Fatal(err)
+	}
+	if gotHeader != "p.plugin@corp.ru" {
+		t.Fatalf("chat header: %q", gotHeader)
+	}
+	if _, err := svc.pluginEmbeddings(context.Background(), pluginEmbeddingsRequest{ConnectionID: conn.String(), Model: "m",
+		Input: []string{"x"}, UserID: uid.String()}); err != nil {
+		t.Fatal(err)
+	}
+	if gotHeader != "p.plugin@corp.ru" {
+		t.Fatalf("embeddings header: %q", gotHeader)
+	}
+	// no userId and an unknown user: no header
+	gotHeader = "stale"
+	if _, err := svc.pluginEmbeddings(context.Background(), pluginEmbeddingsRequest{ConnectionID: conn.String(), Model: "m", Input: []string{"x"}}); err != nil {
+		t.Fatal(err)
+	}
+	if gotHeader != "" {
+		t.Fatalf("header without userId: %q", gotHeader)
+	}
+	if _, err := svc.pluginChat(context.Background(), pluginChatRequest{ConnectionID: conn.String(), Model: "m", User: "hi", UserID: uuid.NewString()}); err != nil {
+		t.Fatal(err)
+	}
+	if gotHeader != "" {
+		t.Fatalf("header for unknown user: %q", gotHeader)
+	}
+	// the switch off on the connection: no header even with a known user
+	resolver.spec.SendUserEmail = false
+	if _, err := svc.pluginChat(context.Background(), pluginChatRequest{ConnectionID: conn.String(), Model: "m", User: "hi", UserID: uid.String()}); err != nil {
+		t.Fatal(err)
+	}
+	if gotHeader != "" {
+		t.Fatalf("header with switch off: %q", gotHeader)
+	}
+}

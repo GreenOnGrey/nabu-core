@@ -194,7 +194,15 @@ func (e *Engine) groupRequest(ctx context.Context, u *users.User, ga *groups.Age
 		claims.Run = runID.String()
 	}
 	builtinTok := e.Signer.Issue(claims, tokenTTL)
-	req := agent.SessionRequest{Kind: agent.KindChat, Model: model, Label: label,
+	ownerEmail := ""
+	if ga.Owner != nil {
+		ownerEmail = ga.Owner.Email
+	} else if owner != uuid.Nil && e.Users != nil {
+		if ou, err := e.Users.Get(ctx, owner); err == nil && ou != nil {
+			ownerEmail = ou.Email
+		}
+	}
+	req := agent.SessionRequest{Kind: agent.KindChat, Model: model, Label: label, LLMUserEmail: ownerEmail,
 		Secrets: agent.Secrets{LLMKey: key, MCPHeaders: map[string]map[string]string{"nabu": {"Authorization": "Bearer " + builtinTok}}},
 		MCP: []agent.MCPServer{{Name: "nabu", URL: e.Cfg.InternalURL + "/internal/v1/mcp", HeaderNames: []string{"Authorization"}, Exposure: "direct",
 			Description: "Nabu: the memory and the space of the group"}}}
@@ -214,10 +222,6 @@ func (e *Engine) groupRequest(ctx context.Context, u *users.User, ga *groups.Age
 		secrets = append(secrets, call)
 		req.Workspace = &agent.Workspace{ID: wsID, URL: e.Cfg.RelayInternalURL + "/internal/v1/workspaces/" + wsID, Token: call,
 			Note: "The working directory is the space of the group in Nabu: files persist between conversations of the group. " + SpaceNote + e.Sandboxes.ProxyNote(ctx, u.ID), Root: space.SandboxRoot}
-	}
-	ownerEmail := ""
-	if ga.Owner != nil {
-		ownerEmail = ga.Owner.Email
 	}
 	p := Persona{User: u, Agent: users.Agent{Name: ga.Name, Tone: ga.Tone}, Spaces: e.Space.Enabled, Now: time.Now(), Catalog: titles,
 		Documents: cat.Documents,

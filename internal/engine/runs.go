@@ -508,7 +508,11 @@ func (e *Engine) serviceTurn(ctx context.Context, runID uuid.UUID, ag *services.
 	if err != nil {
 		return "", string(agent.ErrAgentCrashed), err.Error(), total, false
 	}
-	req := agent.SessionRequest{Kind: agent.KindRun, Model: model, Label: ag.Name + " " + runID.String()[:8],
+	email := ""
+	if initiator != nil {
+		email = strings.TrimSpace(*initiator)
+	}
+	req := agent.SessionRequest{Kind: agent.KindRun, Model: model, Label: ag.Name + " " + runID.String()[:8], LLMUserEmail: email,
 		Secrets: agent.Secrets{LLMKey: key, MCPHeaders: map[string]map[string]string{}}, SystemAppend: ag.Instructions,
 		Subagents: e.Cfg.Subagents} // FTR.NAB.CMN-0009 tech §2.1
 	secrets := []string{key}

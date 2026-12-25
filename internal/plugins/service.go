@@ -45,6 +45,9 @@ type Service struct {
 	Services   *services.Service
 	// Models is the model gateway used by plugins (FTR.NAB.MEM-0004 tech §3.5).
 	Models ModelResolver
+	// UserEmail resolves the email of an active user for model attribution
+	// (FTR.NAB.CMN-0012 R4); nil uses the database.
+	UserEmail func(ctx context.Context, uid uuid.UUID) (string, bool)
 	// PostMessage posts a message on behalf of a plugin to the user's main conversation
 	// (FTR.NAB.MEM-0004 digest delivery).
 	PostMessage func(ctx context.Context, uid uuid.UUID, title, text string, card json.RawMessage) error

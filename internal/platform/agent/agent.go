@@ -35,6 +35,7 @@ const (
 	ErrUnavailable         ErrorClass = "unavailable"
 	ErrBadRequest          ErrorClass = "bad_request"
 	ErrContextOverflow     ErrorClass = "context_overflow"
+	ErrBudgetExceeded      ErrorClass = "budget_exceeded"
 	ErrAgentCrashed        ErrorClass = "agent_crashed"
 	// ErrTimeout is the run that did not finish within its time limit (MEMORY_RUN_TIMEOUT of the collector,
 	// FTR.NAB.CMN-0003 tech §6.4): the class told «unavailable» before, and an administrator read it as a model
@@ -145,7 +146,16 @@ type ModelSpec struct {
 	ConnectionType string `json:"-"`
 	// ConnectionThinkingOffMethod is how this connection switches thinking off (FTR.NAB.MEM-0004 R5).
 	ConnectionThinkingOffMethod string `json:"-"`
+	// SendUserEmail forwards the session user's email to LiteLLM as X-Nabu-User-Email (FTR.NAB.CMN-0012 R1).
+	// It travels to the operator in SessionRequest, so it must be in the JSON.
+	SendUserEmail bool `json:"sendUserEmail,omitempty"`
 }
+
+// UserEmailHeader is the identity header of LiteLLM (FTR.NAB.CMN-0012 R1).
+const UserEmailHeader = "X-Nabu-User-Email"
+
+// UserEmailEnv is the environment variable Pi substitutes into models.json.
+const UserEmailEnv = "NABU_LLM_USER_EMAIL"
 
 // Codemode reports whether the session's model has the codemode mode enabled.
 func (m ModelSpec) Codemode() bool {
@@ -205,10 +215,12 @@ type HistoryMessage struct {
 
 // SessionRequest is the body of POST /v1/sessions.
 type SessionRequest struct {
-	Kind         SessionKind      `json:"kind"`
-	Model        ModelSpec        `json:"model"`
-	Secrets      Secrets          `json:"secrets"`
-	MCP          []MCPServer      `json:"mcp,omitempty"`
+	Kind    SessionKind `json:"kind"`
+	Model   ModelSpec   `json:"model"`
+	Secrets Secrets     `json:"secrets"`
+	MCP     []MCPServer `json:"mcp,omitempty"`
+	// LLMUserEmail is the email sent to LiteLLM when the model connection asks for it (FTR.NAB.CMN-0012 R2–R4).
+	LLMUserEmail string           `json:"llmUserEmail,omitempty"`
 	Skills       *Skills          `json:"skills,omitempty"`
 	SystemAppend string           `json:"systemAppend,omitempty"`
 	Snapshot     []byte           `json:"snapshot,omitempty"`
