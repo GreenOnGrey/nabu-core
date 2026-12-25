@@ -212,9 +212,6 @@ func (s *Service) ProjectFileRoutes(r chi.Router) {
 			httpx.JSON(w, http.StatusConflict, body)
 			return nil
 		}
-		if baseRevision == "" && state != nil && state.Revision != nil && state.Deleted {
-			// Creating after a tombstone is allowed: clear the tombstone on commit.
-		}
 		body := http.MaxBytesReader(w, r.Body, s.MaxFile)
 		f, err := s.Put(r.Context(), p.UserID, fullPath, body, r.ContentLength, sourceActor(source))
 		if err != nil {
