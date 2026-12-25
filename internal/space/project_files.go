@@ -2,6 +2,8 @@
 package space
 
 import (
+	"context"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -19,15 +21,27 @@ import (
 )
 
 type projectFile struct {
-	Path             string    `json:"path"`
-	Name             string    `json:"name"`
-	IsDir            bool      `json:"isDir"`
-	Size             int64     `json:"size"`
-	Revision         int64     `json:"revision"`
-	Origin           string    `json:"origin"`
-	ReadonlyForAgent bool      `json:"readonlyForAgent"`
-	UpdatedAt        time.Time `json:"updatedAt"`
-	FileCount        int       `json:"fileCount,omitempty"`
+	Path              string     `json:"path"`
+	Name              string     `json:"name"`
+	IsDir             bool       `json:"isDir"`
+	Size              int64      `json:"size"`
+	Revision          int64      `json:"revision"`
+	CurrentRevisionID *uuid.UUID `json:"currentRevisionId,omitempty"`
+	Origin            string     `json:"origin"`
+	ReadonlyForAgent  bool       `json:"readonlyForAgent"`
+	UpdatedAt         time.Time  `json:"updatedAt"`
+	FileCount         int        `json:"fileCount,omitempty"`
+	Deleted           bool       `json:"deleted,omitempty"`
+	Conflict          bool       `json:"conflict,omitempty"`
+}
+
+type projectEntryState struct {
+	EntryID   uuid.UUID
+	Revision  *uuid.UUID
+	Origin    string
+	Readonly  bool
+	Deleted   bool
+	UpdatedAt time.Time
 }
 
 func projectBase(projectID string) string {
@@ -47,6 +61,17 @@ func cleanProjectPath(raw string) (string, error) {
 	return clean, nil
 }
 
+func (s *Service) projectEntry(ctx context.Context, uid uuid.UUID, fullPath string) (*projectEntryState, error) {
+	var st projectEntryState
+	err := s.Pool.QueryRow(ctx, `SELECT id, current_revision_id, origin, readonly_for_agent, deleted_at IS NOT NULL, updated_at
+		FROM space_file_entries WHERE user_id = $1 AND path_key = $2`, uid, strings.ToLower(fullPath)).
+		Scan(&st.EntryID, &st.Revision, &st.Origin, &st.Readonly, &st.Deleted, &st.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &st, nil
+}
+
 // ProjectFileRoutes mounts the project file endpoints under /api/v1.
 func (s *Service) ProjectFileRoutes(r chi.Router) {
 	r.Get("/project-files/{projectId}/tree", httpx.Handler(func(w http.ResponseWriter, r *http.Request) error {
@@ -54,14 +79,15 @@ func (s *Service) ProjectFileRoutes(r chi.Router) {
 		if err != nil {
 			return err
 		}
-		if _, err := uuid.Parse(chi.URLParam(r, "projectId")); err != nil {
+		pid, err := uuid.Parse(chi.URLParam(r, "projectId"))
+		if err != nil {
 			return apperr.NotFound("project_not_found", "project not found")
 		}
 		relPath, err := cleanProjectPath(r.URL.Query().Get("path"))
 		if err != nil {
 			return err
 		}
-		base := projectBase(chi.URLParam(r, "projectId"))
+		base := projectBase(pid.String())
 		full := base
 		if relPath != "" {
 			full += "/" + relPath
@@ -88,13 +114,10 @@ func (s *Service) ProjectFileRoutes(r chi.Router) {
 			if err := rows.Scan(&filePath, &size, &modified); err != nil {
 				return err
 			}
-			rel := strings.TrimPrefix(filePath, base+"/")
-			if rel == "" || !strings.HasPrefix(filePath, full+"/") && full != "" {
+			if !strings.HasPrefix(filePath, full+"/") {
 				continue
 			}
-			if full != "" {
-				rel = strings.TrimPrefix(filePath, full+"/")
-			}
+			rel := strings.TrimPrefix(filePath, full+"/")
 			if !hidden && hasHiddenSegment(rel) {
 				continue
 			}
@@ -115,6 +138,12 @@ func (s *Service) ProjectFileRoutes(r chi.Router) {
 				entry.Size = size
 				entry.UpdatedAt = modified
 				entry.files[name] = true
+				if st, err := s.projectEntry(r.Context(), p.UserID, filePath); err == nil {
+					entry.Origin = st.Origin
+					entry.ReadonlyForAgent = st.Readonly
+					entry.CurrentRevisionID = st.Revision
+					entry.Conflict = strings.Contains(strings.ToLower(name), "конфликт")
+				}
 			} else {
 				entry.IsDir = true
 				entry.Size += size
@@ -131,9 +160,6 @@ func (s *Service) ProjectFileRoutes(r chi.Router) {
 		for _, e := range entries {
 			if e.IsDir {
 				e.FileCount = len(e.files)
-			}
-			if ro, ok := s.projectFileReadOnly(r, p.UserID, base, e.Path); ok {
-				e.ReadonlyForAgent = ro
 			}
 			items = append(items, e.projectFile)
 		}
@@ -152,7 +178,8 @@ func (s *Service) ProjectFileRoutes(r chi.Router) {
 		if err != nil {
 			return err
 		}
-		if _, err := uuid.Parse(chi.URLParam(r, "projectId")); err != nil {
+		pid, err := uuid.Parse(chi.URLParam(r, "projectId"))
+		if err != nil {
 			return apperr.NotFound("project_not_found", "project not found")
 		}
 		relPath, err := cleanProjectPath(r.URL.Query().Get("path"))
@@ -162,16 +189,64 @@ func (s *Service) ProjectFileRoutes(r chi.Router) {
 			}
 			return apperr.Unprocessable("invalid_path", "path is required")
 		}
-		base := projectBase(chi.URLParam(r, "projectId"))
-		if ro, ok := s.projectFileReadOnly(r, p.UserID, base, relPath); ok && ro && r.URL.Query().Get("source") != "sync" {
+		source := r.URL.Query().Get("source")
+		if source == "" {
+			source = "web"
+		}
+		base := projectBase(pid.String())
+		fullPath := base + "/" + relPath
+		state, _ := s.projectEntry(r.Context(), p.UserID, fullPath)
+		if state != nil && state.Readonly && source != "sync" {
 			return apperr.Forbidden("project_file_read_only", "the file is read-only for the agent and the web")
 		}
+		baseRevision := r.URL.Query().Get("baseRevision")
+		if baseRevision != "" && (state == nil || state.Revision == nil || state.Revision.String() != baseRevision) {
+			var current *projectFile
+			if state != nil && state.Revision != nil {
+				current = &projectFile{Path: relPath, CurrentRevisionID: state.Revision, Origin: state.Origin, ReadonlyForAgent: state.Readonly}
+			}
+			body := map[string]any{"error": map[string]any{"code": "file_revision_conflict", "message": "the file has a newer revision"}}
+			if current != nil {
+				body["current"] = current
+			}
+			httpx.JSON(w, http.StatusConflict, body)
+			return nil
+		}
+		if baseRevision == "" && state != nil && state.Revision != nil && state.Deleted {
+			// Creating after a tombstone is allowed: clear the tombstone on commit.
+		}
 		body := http.MaxBytesReader(w, r.Body, s.MaxFile)
-		f, err := s.Put(r.Context(), p.UserID, base+"/"+relPath, body, r.ContentLength, "user")
+		f, err := s.Put(r.Context(), p.UserID, fullPath, body, r.ContentLength, sourceActor(source))
 		if err != nil {
 			return err
 		}
-		httpx.JSON(w, http.StatusOK, projectFileFromSpace(f))
+		origin := "cloud"
+		if state != nil && state.Origin == "local" {
+			origin = "local"
+		} else if source == "sync" {
+			origin = "local"
+		}
+		mode := "read_only"
+		_ = s.Pool.QueryRow(r.Context(), `SELECT mode FROM project_workspace_state WHERE project_id = $1 AND user_id = $2`, pid, p.UserID).Scan(&mode)
+		readonly := origin == "local" && mode != "full_access"
+		entryID, oldRev, err := s.upsertProjectEntry(r, p.UserID, pid, fullPath, origin, readonly, state)
+		if err != nil {
+			return err
+		}
+		sum, _ := hex.DecodeString(f.SHA256)
+		var revID uuid.UUID
+		err = s.Pool.QueryRow(r.Context(), `INSERT INTO space_file_revisions (entry_id, blob_key, size, sha256, base_revision_id, created_by)
+			VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`, entryID, Key(p.UserID, fullPath), f.Size, sum, oldRev, source).Scan(&revID)
+		if err != nil {
+			return err
+		}
+		_, _ = s.Pool.Exec(r.Context(), `UPDATE space_file_entries SET current_revision_id = $1, deleted_at = NULL, updated_at = now() WHERE id = $2`, revID, entryID)
+		out := projectFileFromSpace(f)
+		out.Path = relPath
+		out.Origin = origin
+		out.ReadonlyForAgent = readonly
+		out.CurrentRevisionID = &revID
+		httpx.JSON(w, http.StatusOK, out)
 		return nil
 	}))
 
@@ -180,7 +255,8 @@ func (s *Service) ProjectFileRoutes(r chi.Router) {
 		if err != nil {
 			return err
 		}
-		if _, err := uuid.Parse(chi.URLParam(r, "projectId")); err != nil {
+		pid, err := uuid.Parse(chi.URLParam(r, "projectId"))
+		if err != nil {
 			return apperr.NotFound("project_not_found", "project not found")
 		}
 		relPath, err := cleanProjectPath(r.URL.Query().Get("path"))
@@ -190,7 +266,7 @@ func (s *Service) ProjectFileRoutes(r chi.Router) {
 			}
 			return apperr.Unprocessable("invalid_path", "path is required")
 		}
-		rc, f, err := s.Open(r.Context(), p.UserID, projectBase(chi.URLParam(r, "projectId"))+"/"+relPath)
+		rc, f, err := s.Open(r.Context(), p.UserID, projectBase(pid.String())+"/"+relPath)
 		if err != nil {
 			return err
 		}
@@ -206,7 +282,8 @@ func (s *Service) ProjectFileRoutes(r chi.Router) {
 		if err != nil {
 			return err
 		}
-		if _, err := uuid.Parse(chi.URLParam(r, "projectId")); err != nil {
+		pid, err := uuid.Parse(chi.URLParam(r, "projectId"))
+		if err != nil {
 			return apperr.NotFound("project_not_found", "project not found")
 		}
 		relPath, err := cleanProjectPath(r.URL.Query().Get("path"))
@@ -216,19 +293,102 @@ func (s *Service) ProjectFileRoutes(r chi.Router) {
 			}
 			return apperr.Unprocessable("invalid_path", "path is required")
 		}
-		base := projectBase(chi.URLParam(r, "projectId"))
-		if ro, ok := s.projectFileReadOnly(r, p.UserID, base, relPath); ok && ro && r.URL.Query().Get("source") != "sync" {
+		base := projectBase(pid.String())
+		fullPath := base + "/" + relPath
+		state, _ := s.projectEntry(r.Context(), p.UserID, fullPath)
+		if state != nil && state.Readonly && r.URL.Query().Get("source") != "sync" {
 			return apperr.Forbidden("project_file_read_only", "the file is read-only for the agent and the web")
 		}
-		if err := s.Delete(r.Context(), p.UserID, base+"/"+relPath); err != nil {
+		baseRevision := r.URL.Query().Get("baseRevision")
+		if baseRevision != "" && (state == nil || state.Revision == nil || state.Revision.String() != baseRevision) {
+			return apperr.Conflict("file_revision_conflict", "the file has a newer revision")
+		}
+		if err := s.Delete(r.Context(), p.UserID, fullPath); err != nil {
 			return err
+		}
+		if state != nil {
+			_, _ = s.Pool.Exec(r.Context(), `UPDATE space_file_entries SET deleted_at = now(), updated_at = now() WHERE id = $1`, state.EntryID)
 		}
 		w.WriteHeader(http.StatusNoContent)
 		return nil
 	}))
 
-	r.Post("/project-files/{projectId}/sync/lease", httpx.Handler(func(w http.ResponseWriter, r *http.Request) error {
+	r.Get("/project-files/{projectId}/changes", httpx.Handler(func(w http.ResponseWriter, r *http.Request) error {
+		p, err := httpx.MustPrincipal(r)
+		if err != nil {
+			return err
+		}
+		pid, err := uuid.Parse(chi.URLParam(r, "projectId"))
+		if err != nil {
+			return apperr.NotFound("project_not_found", "project not found")
+		}
+		base := projectBase(pid.String())
+		var since time.Time
+		if raw := r.URL.Query().Get("cursor"); raw != "" {
+			if parsed, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+				since = parsed
+			}
+		}
+		rows, err := s.Pool.Query(r.Context(), `SELECT id, path, size, origin, readonly_for_agent, current_revision_id, deleted_at IS NOT NULL, updated_at
+			FROM space_file_entries WHERE user_id = $1 AND project_id = $2 AND updated_at > $3 ORDER BY updated_at LIMIT 500`, p.UserID, pid, since)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		items := []projectFile{}
+		cursor := r.URL.Query().Get("cursor")
+		for rows.Next() {
+			var id uuid.UUID
+			var full string
+			var size int64
+			var origin string
+			var ro, deleted bool
+			var rev *uuid.UUID
+			var updated time.Time
+			if err := rows.Scan(&id, &full, &size, &origin, &ro, &rev, &deleted, &updated); err != nil {
+				return err
+			}
+			rel := strings.TrimPrefix(full, base+"/")
+			items = append(items, projectFile{
+				Path: rel, Name: path.Base(rel), Size: size, Origin: origin, ReadonlyForAgent: ro,
+				CurrentRevisionID: rev, Deleted: deleted, UpdatedAt: updated,
+				Conflict: strings.Contains(strings.ToLower(rel), "конфликт"),
+			})
+			cursor = updated.Format(time.RFC3339Nano)
+		}
+		httpx.JSON(w, http.StatusOK, map[string]any{"items": items, "cursor": cursor})
+		return rows.Err()
+	}))
+
+	r.Get("/project-files/{projectId}/conflicts", httpx.Handler(func(w http.ResponseWriter, r *http.Request) error {
 		if _, err := httpx.MustPrincipal(r); err != nil {
+			return err
+		}
+		pid, err := uuid.Parse(chi.URLParam(r, "projectId"))
+		if err != nil {
+			return apperr.NotFound("project_not_found", "project not found")
+		}
+		rows, err := s.Pool.Query(r.Context(), `SELECT path FROM space_file_entries
+			WHERE user_id = $1 AND project_id = $2 AND deleted_at IS NULL AND path ILIKE '%(конфликт%'`, mustPrincipalID(r), pid)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		out := []map[string]any{}
+		base := projectBase(pid.String())
+		for rows.Next() {
+			var p string
+			if rows.Scan(&p) == nil {
+				out = append(out, map[string]any{"path": strings.TrimPrefix(p, base+"/"), "kind": "conflict_copy"})
+			}
+		}
+		httpx.JSON(w, http.StatusOK, out)
+		return rows.Err()
+	}))
+
+	r.Post("/project-files/{projectId}/sync/lease", httpx.Handler(func(w http.ResponseWriter, r *http.Request) error {
+		p, err := httpx.MustPrincipal(r)
+		if err != nil {
 			return err
 		}
 		var in struct {
@@ -242,7 +402,21 @@ func (s *Service) ProjectFileRoutes(r chi.Router) {
 		if err != nil {
 			return apperr.NotFound("project_not_found", "project not found")
 		}
-		httpx.JSON(w, http.StatusOK, map[string]any{"projectId": pid, "clientId": in.ClientID, "expiresAt": time.Now().Add(2 * time.Minute)})
+		now := time.Now()
+		var existingClient string
+		var expires time.Time
+		err = s.Pool.QueryRow(r.Context(), `SELECT client_id, expires_at FROM project_sync_leases WHERE project_id = $1`, pid).Scan(&existingClient, &expires)
+		if err == nil && existingClient != in.ClientID && expires.After(now) && !in.Takeover {
+			return apperr.Conflict("sync_lease_busy", "another tab is syncing this project")
+		}
+		newExpiry := now.Add(2 * time.Minute)
+		_, err = s.Pool.Exec(r.Context(), `INSERT INTO project_sync_leases (project_id, user_id, client_id, expires_at, updated_at)
+			VALUES ($1, $2, $3, $4, now()) ON CONFLICT (project_id) DO UPDATE SET user_id = EXCLUDED.user_id, client_id = EXCLUDED.client_id,
+			expires_at = EXCLUDED.expires_at, updated_at = now()`, pid, p.UserID, in.ClientID, newExpiry)
+		if err != nil {
+			return err
+		}
+		httpx.JSON(w, http.StatusOK, map[string]any{"projectId": pid, "clientId": in.ClientID, "expiresAt": newExpiry})
 		return nil
 	}))
 
@@ -252,11 +426,31 @@ func (s *Service) ProjectFileRoutes(r chi.Router) {
 	}))
 }
 
-func (s *Service) projectFileReadOnly(r *http.Request, uid uuid.UUID, base, rel string) (bool, bool) {
-	var ro bool
-	err := s.Pool.QueryRow(r.Context(), `SELECT readonly_for_agent FROM space_file_entries
-		WHERE user_id = $1 AND path_key = $2 AND deleted_at IS NULL`, uid, strings.ToLower(base+"/"+rel)).Scan(&ro)
-	return ro, err == nil
+func mustPrincipalID(r *http.Request) uuid.UUID {
+	p, _ := httpx.MustPrincipal(r)
+	if p == nil {
+		return uuid.Nil
+	}
+	return p.UserID
+}
+
+func (s *Service) upsertProjectEntry(r *http.Request, uid, pid uuid.UUID, fullPath, origin string, readonly bool, state *projectEntryState) (uuid.UUID, *uuid.UUID, error) {
+	if state == nil {
+		var id uuid.UUID
+		err := s.Pool.QueryRow(r.Context(), `INSERT INTO space_file_entries (user_id, project_id, path, path_key, origin, readonly_for_agent, updated_at)
+			VALUES ($1, $2, $3, $4, $5, $6, now()) ON CONFLICT (user_id, path_key) DO UPDATE SET origin = EXCLUDED.origin,
+			readonly_for_agent = EXCLUDED.readonly_for_agent, updated_at = now() RETURNING id`, uid, pid, fullPath, strings.ToLower(fullPath), origin, readonly).Scan(&id)
+		return id, nil, err
+	}
+	_, err := s.Pool.Exec(r.Context(), `UPDATE space_file_entries SET origin = $1, readonly_for_agent = $2, updated_at = now() WHERE id = $3`, origin, readonly, state.EntryID)
+	return state.EntryID, state.Revision, err
+}
+
+func sourceActor(source string) string {
+	if source == "agent" {
+		return "agent"
+	}
+	return "user"
 }
 
 func projectFileFromSpace(f *File) projectFile {
