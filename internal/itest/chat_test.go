@@ -526,7 +526,7 @@ func TestChatContextSkills(t *testing.T) {
 	r := newChatRig(t)
 	uid := newUser(t, "ctx-skl-"+uuid.NewString()[:6]+"@x.org")
 	yes := true
-	it, err := r.cat.Save(ctx, nil, catalog.Input{Type: "context", Name: "ctx-skl-" + uuid.NewString()[:6], Title: ptr("Аналитика CityDrive"),
+	it, err := r.cat.Save(ctx, nil, catalog.Input{Type: "context", Name: "ctx-skl-" + uuid.NewString()[:6], Title: ptr("Аналитика данных"),
 		Source:  &catalog.Source{Kind: "git", Repo: "https://git.example/team/analytics.git"},
 		Context: &catalog.ContextMeta{SkillsPath: "skills", InstructionsPath: "AGENTS.md"}, Published: &yes})
 	if err != nil {
