@@ -654,7 +654,8 @@ func (a *API) Routes(r chi.Router, site bool) {
 			return err
 		}
 		var in struct {
-			Title string `json:"title"`
+			Title     string     `json:"title"`
+			ProjectID *uuid.UUID `json:"projectId"`
 		}
 		if err := httpx.Decode(r, &in); err != nil {
 			return err
@@ -663,7 +664,7 @@ func (a *API) Routes(r chi.Router, site bool) {
 		if in.Title == "" || utf8.RuneCountInString(in.Title) > 120 {
 			return apperr.Unprocessable("invalid_title", "the title is 1–120 characters").With("field", "title")
 		}
-		c, err := a.Store.CreateTopic(r.Context(), p.UserID, in.Title)
+		c, err := a.Store.CreateProjectTopic(r.Context(), p.UserID, in.Title, in.ProjectID)
 		if err != nil {
 			return err
 		}
