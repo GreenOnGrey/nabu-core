@@ -1,6 +1,7 @@
 package pi
 
 import (
+	"encoding/json"
 	"slices"
 	"testing"
 
@@ -77,5 +78,63 @@ func TestMCPExposureCodemode(t *testing.T) {
 	}
 	if d, doc, def := exposureOf(false); d != "direct" || doc != "deferred" || def != "deferred" {
 		t.Fatalf("without codemode: %s %s %s", d, doc, def)
+	}
+}
+
+// LIT-04, LIT-06, LIT-08 (FTR.NAB.CMN-0012 R1, R2): the provider gets the
+// LiteLLM identity header from the session environment only when the
+// connection forwards it and the session has an email.
+func TestModelsJSONUserEmailHeaders(t *testing.T) {
+	spec := agent.ModelSpec{Provider: "nabu-litellm", BaseURL: "http://litellm:4000/v1", API: "openai-completions",
+		ModelID: "m", Models: []agent.ModelDef{{ID: "m"}}, SendUserEmail: true}
+	req := agent.SessionRequest{Model: spec, LLMUserEmail: "i.ivanov@corp.ru", Secrets: agent.Secrets{LLMKey: "sk-test-0001"}}
+
+	m := ModelsJSON(req.Model, req.LLMUserEmail)
+	prov := m["providers"].(map[string]any)["nabu-litellm"].(map[string]any)
+	headers, ok := prov["headers"].(map[string]string)
+	if !ok || headers[agent.UserEmailHeader] != "${NABU_LLM_USER_EMAIL}" {
+		t.Fatalf("headers: %#v", prov["headers"])
+	}
+	env := Env(NewLayout(t.TempDir(), ""), req, Options{Path: "/usr/bin"})
+	if !slices.Contains(env, agent.UserEmailEnv+"=i.ivanov@corp.ru") {
+		t.Fatalf("env: %v", env)
+	}
+
+	// the switch off, even with an email in the session: no header and no variable
+	req.Model.SendUserEmail = false
+	prov = ModelsJSON(req.Model, req.LLMUserEmail)["providers"].(map[string]any)["nabu-litellm"].(map[string]any)
+	if _, ok := prov["headers"]; ok {
+		t.Fatalf("header sent with the switch off: %#v", prov["headers"])
+	}
+	if env := Env(NewLayout(t.TempDir(), ""), req, Options{Path: "/usr/bin"}); slices.Contains(env, agent.UserEmailEnv+"=i.ivanov@corp.ru") {
+		t.Fatalf("env sent with the switch off: %v", env)
+	}
+
+	// no email: no header even when the connection forwards identity
+	req.Model.SendUserEmail = true
+	prov = ModelsJSON(req.Model, "")["providers"].(map[string]any)["nabu-litellm"].(map[string]any)
+	if _, ok := prov["headers"]; ok {
+		t.Fatalf("header sent without email: %#v", prov["headers"])
+	}
+	if env := Env(NewLayout(t.TempDir(), ""), req, Options{Path: "/usr/bin"}); slices.Contains(env, agent.UserEmailEnv+"=") {
+		t.Fatalf("empty env: %v", env)
+	}
+}
+
+// LIT-01, LIT-04 (FTR.NAB.CMN-0012 R1): SendUserEmail survives the JSON
+// request of worker → operator; without it the remote operator never sees the flag.
+func TestSendUserEmailSurvivesSessionJSON(t *testing.T) {
+	req := agent.SessionRequest{Model: agent.ModelSpec{Provider: "p", API: "openai-completions", BaseURL: "http://llm", ModelID: "m",
+		SendUserEmail: true, Models: []agent.ModelDef{{ID: "m"}}}, LLMUserEmail: "i@corp.ru"}
+	b, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back agent.SessionRequest
+	if err := json.Unmarshal(b, &back); err != nil {
+		t.Fatal(err)
+	}
+	if !back.Model.SendUserEmail || back.LLMUserEmail != "i@corp.ru" {
+		t.Fatalf("decoded request: send=%v email=%q", back.Model.SendUserEmail, back.LLMUserEmail)
 	}
 }

@@ -42,6 +42,9 @@ func Classify(errorMessage string) Classified {
 		c.Class = ErrInsufficientBalance
 	case c.HTTPStatus == 401 || c.HTTPStatus == 403:
 		c.Class = ErrAuth
+	case (c.HTTPStatus == 422 || c.HTTPStatus == 429) &&
+		(strings.Contains(low, "budget_exceeded") || strings.Contains(low, "budget has been exceeded")):
+		c.Class = ErrBudgetExceeded
 	case c.HTTPStatus == 429:
 		c.Class = ErrRateLimit
 	case containsAny(low, contextText):

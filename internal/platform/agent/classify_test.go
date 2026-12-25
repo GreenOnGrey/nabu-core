@@ -65,3 +65,27 @@ func TestThinkingLevels(t *testing.T) {
 		t.Fatalf("no reasoning %v", l)
 	}
 }
+
+// LIT-14, LIT-15, LIT-16 (FTR.NAB.CMN-0012 R5): LiteLLM budget_exceeded is a
+// separate non-retryable class on both 422 and 429; other 422 and 429 answers
+// keep their classes.
+func TestClassifyBudgetExceeded(t *testing.T) {
+	cases := []struct {
+		in    string
+		class ErrorClass
+	}{
+		{`422: {"error":{"message":"Budget has been exceeded! Key=litellm (sk-...1234) Current cost: 0.06, Max budget: 0.05","type":"budget_exceeded","param":null,"code":"422"}}`, ErrBudgetExceeded},
+		{`429: {"error":{"message":"Budget has been exceeded!","type":"budget_exceeded"}}`, ErrBudgetExceeded},
+		{`422: {"error":{"message":"invalid field"}}`, ErrBadRequest},
+		{`429: {"error":{"message":"Rate limit reached"}}`, ErrRateLimit},
+	}
+	for _, c := range cases {
+		got := Classify(c.in)
+		if got.Class != c.class {
+			t.Errorf("%q → %s, want %s", c.in, got.Class, c.class)
+		}
+	}
+	if ErrBudgetExceeded.Retryable() || ErrBudgetExceeded.ConnectionProblem() {
+		t.Fatal("budget_exceeded must not be retryable or mark the connection broken")
+	}
+}

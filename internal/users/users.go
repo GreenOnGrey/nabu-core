@@ -402,6 +402,31 @@ type AdminUser struct {
 	Groups   []GroupRef `json:"groups"`
 }
 
+// Groups returns the group memberships of one user in display order
+// (FTR.NAB.CMN-0012 R6): the same list Administration → Users shows.
+func (r *Repo) Groups(ctx context.Context, id uuid.UUID) ([]GroupRef, error) {
+	rows, err := r.Pool.Query(ctx, `SELECT g.id, g.name, COALESCE(g.builtin,'')
+		FROM user_group_members m JOIN user_groups g ON g.id = m.group_id
+		WHERE m.user_id = $1 ORDER BY g.position, lower(`+postgres.Fold("g.name")+`)`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []GroupRef{}
+	for rows.Next() {
+		var g GroupRef
+		var builtin string
+		if err := rows.Scan(&g.ID, &g.Name, &builtin); err != nil {
+			return nil, err
+		}
+		if builtin != "" {
+			g.Builtin = &builtin
+		}
+		out = append(out, g)
+	}
+	return out, rows.Err()
+}
+
 // List lists users with search and status filter; purgeWithinDays > 0
 // keeps archived accounts deleted within that many days (R20, AR-10).
 // The search does not depend on the case (FTR.NAB.CMN-0001 tech §12, решение 26), and the

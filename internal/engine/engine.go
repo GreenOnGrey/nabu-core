@@ -178,7 +178,7 @@ func (e *Engine) personalRequest(ctx context.Context, u *users.User, conv uuid.U
 		claims.Run = runID.String()
 	}
 	builtinTok := e.Signer.Issue(claims, tokenTTL)
-	req := agent.SessionRequest{Kind: agent.KindChat, Model: model, Label: label,
+	req := agent.SessionRequest{Kind: agent.KindChat, Model: model, Label: label, LLMUserEmail: u.Email,
 		Secrets: agent.Secrets{LLMKey: key, MCPHeaders: map[string]map[string]string{"nabu": {"Authorization": "Bearer " + builtinTok}}},
 		MCP: []agent.MCPServer{{Name: "nabu", URL: e.Cfg.InternalURL + "/internal/v1/mcp", HeaderNames: []string{"Authorization"}, Exposure: "direct",
 			Description: "Nabu: the user's memory, personal space and scheduled tasks"}}}
@@ -346,22 +346,45 @@ func sessionSkillsHash(req agent.SessionRequest) string {
 }
 
 // sessionModelKey is the fingerprint of the model of an open session:
-// connection/model/thinking/codemode bit. A change of the connection or the
-// codemode mode opens the session anew from its snapshot (the settings and
-// MCP files of Pi are written at start), a change of thinking only patches it.
-func sessionModelKey(m agent.ModelSpec) string {
+// connection/model/thinking/codemode bit and, when the connection forwards
+// the user's email, a hash of the email (FTR.NAB.CMN-0012 A4).
+func sessionModelKey(m agent.ModelSpec) string { return sessionModelKeyFor(m, "") }
+
+func sessionModelKeyFor(m agent.ModelSpec, email string) string {
 	bit := "c0"
 	if m.Codemode() {
 		bit = "c1"
 	}
-	return m.ConnectionID + "/" + m.ModelID + "/" + m.Thinking + "/" + bit
+	return m.ConnectionID + "/" + m.ModelID + "/" + m.Thinking + "/" + bit + identitySuffix(m, email)
+}
+
+func identitySuffix(m agent.ModelSpec, email string) string {
+	if !m.SendUserEmail {
+		return ""
+	}
+	email = strings.ToLower(strings.TrimSpace(email))
+	if email == "" {
+		return ""
+	}
+	h := sha256.Sum256([]byte(email))
+	return "#" + hex.EncodeToString(h[:8])
 }
 
 // sessionCodemodeBit is the codemode bit of a session fingerprint; "" for a
 // fingerprint of a session opened before the bit existed.
 func sessionCodemodeBit(key string) string {
+	if i := strings.Index(key, "#"); i >= 0 {
+		key = key[:i]
+	}
 	if i := strings.LastIndex(key, "/"); i >= 0 {
 		return key[i+1:]
+	}
+	return ""
+}
+
+func sessionIdentity(key string) string {
+	if i := strings.Index(key, "#"); i >= 0 {
+		return key[i:]
 	}
 	return ""
 }
@@ -369,8 +392,13 @@ func sessionCodemodeBit(key string) string {
 // canPatchSession reports whether a model change of an open session is a live
 // patch (same connection and codemode bit) rather than a reopen from snapshot.
 func canPatchSession(sessModel string, m agent.ModelSpec) bool {
-	return strings.SplitN(sessModel, "/", 2)[0] == m.ConnectionID &&
-		sessionCodemodeBit(sessModel) == sessionCodemodeBit(sessionModelKey(m))
+	return canPatchSessionFor(sessModel, m, "")
+}
+
+func canPatchSessionFor(sessModel string, m agent.ModelSpec, email string) bool {
+	return sessionIdentity(sessModel) == identitySuffix(m, email) &&
+		strings.SplitN(sessModel, "/", 2)[0] == m.ConnectionID &&
+		sessionCodemodeBit(sessModel) == sessionCodemodeBit(sessionModelKeyFor(m, email))
 }
 
 func (e *Engine) loadSession(ctx context.Context, conv uuid.UUID) (*convSession, error) {
@@ -451,7 +479,7 @@ func (e *Engine) ensureSession(ctx context.Context, lease *agentpods.Lease, conv
 		return nil, err
 	}
 	now := time.Now()
-	s := &convSession{OpSession: resp.SessionID, PersonaHash: b.persona.Hash(), Model: sessionModelKey(b.model),
+	s := &convSession{OpSession: resp.SessionID, PersonaHash: b.persona.Hash(), Model: sessionModelKeyFor(b.model, b.req.LLMUserEmail),
 		OpenedAt: now, Generation: lease.Generation(), Fresh: true, MCPHash: b.mcpHash, SkillsHash: sessionSkillsHash(b.req)}
 	if b.mcpRetry {
 		s.MCPRetryAt = &now
@@ -1383,8 +1411,8 @@ func (e *Engine) personalTurn(ctx context.Context, lease *agentpods.Lease, asked
 			prompt = b.persona.Update() + "\n\n" + prompt
 			_, _ = e.Pool.Exec(ctx, `UPDATE harness_sessions SET persona_hash = $2 WHERE id = $1`, sess.ID, b.persona.Hash())
 		}
-		if want := sessionModelKey(b.model); sess.Model != want {
-			if canPatchSession(sess.Model, b.model) {
+		if want := sessionModelKeyFor(b.model, b.req.LLMUserEmail); sess.Model != want {
+			if canPatchSessionFor(sess.Model, b.model, b.req.LLMUserEmail) {
 				if err := op.Patch(ctx, sess.OpSession, agent.PatchRequest{ModelID: b.model.ModelID, Thinking: b.model.Thinking}); err == nil {
 					_, _ = e.Pool.Exec(ctx, `UPDATE harness_sessions SET model = $2 WHERE id = $1`, sess.ID, want)
 				}
@@ -1717,6 +1745,7 @@ var errorTexts = map[string]map[string]string{
 		"rate_limit":           "The model is overloaded. Please try again in a minute.",
 		"unavailable":          "The model is temporarily unavailable. Please try again later.",
 		"bad_request":          "The model rejected the request.",
+		"budget_exceeded":      "Your personal limit is exhausted. Contact your administrator.",
 		"context_overflow":     "The conversation became too long for the model. Start a new topic on the site.",
 		"agent_crashed":        "The agent stopped unexpectedly. Please try again.",
 		"timeout":              "The work did not fit its time. Please try again later.",
@@ -1733,6 +1762,7 @@ var errorTexts = map[string]map[string]string{
 		"rate_limit":           "Модель перегружена. Повторите через минуту.",
 		"unavailable":          "Модель временно недоступна. Повторите позже.",
 		"bad_request":          "Модель отклонила запрос.",
+		"budget_exceeded":      "Личный лимит исчерпан. Обратитесь к администратору.",
 		"context_overflow":     "Разговор стал слишком длинным для модели. Начните новую тему на сайте.",
 		"agent_crashed":        "Агент неожиданно остановился. Повторите запрос.",
 		"timeout":              "Работа не уложилась в отведённое время. Повторите позже.",
