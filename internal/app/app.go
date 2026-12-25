@@ -810,6 +810,7 @@ func RunAPI(ctx context.Context, cfg *config.Config, version string) error {
 		return confirms.Hold(ctx, conv, uid, &item, server, tool, args)
 	})
 	c.space.InternalRoutes(internal)
+	c.space.ProjectInternalRoutes(internal)
 	chatAPI.ProjectTopicRoutes(internal)
 	c.profiles.InternalRoutes(internal, c.signer)
 	c.services.InternalRoutes(internal, c.signer)
