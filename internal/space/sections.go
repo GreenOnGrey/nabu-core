@@ -32,11 +32,14 @@ const (
 	SkillsDir = ".skills"
 	// OwnDir is the personal part of SkillsDir; only the user and the agent write there.
 	OwnDir = SkillsDir + "/own"
+	// ProjectsDir holds the files of projects under .projects/<project id>/.
+	ProjectsDir = ".projects"
 
-	SectionOutput  = "output"
-	SectionContext = "context"
-	SectionSkills  = "skills"
-	SectionOther   = "other"
+	SectionOutput   = "output"
+	SectionContext  = "context"
+	SectionSkills   = "skills"
+	SectionProjects = "projects"
+	SectionOther    = "other"
 )
 
 // SectionInfo is the total of one section for GET /space.
@@ -97,6 +100,8 @@ func Root(section string) (string, bool) {
 		return ContextDir, true
 	case SectionSkills:
 		return SkillsDir, true
+	case SectionProjects:
+		return ProjectsDir, true
 	case SectionOther:
 		return "", true
 	}
@@ -113,6 +118,8 @@ func SectionOf(p string) (string, bool) {
 		return SectionContext, true
 	case p == SkillsDir || strings.HasPrefix(p, SkillsDir+"/"):
 		return SectionSkills, true
+	case p == ProjectsDir || strings.HasPrefix(p, ProjectsDir+"/"):
+		return SectionProjects, true
 	}
 	return SectionOther, false
 }
@@ -126,6 +133,9 @@ func ReadOnly(p string) bool {
 	}
 	if p == SkillsDir || strings.HasPrefix(p, SkillsDir+"/") {
 		return p != OwnDir && !strings.HasPrefix(p, OwnDir+"/")
+	}
+	if p == ProjectsDir || strings.HasPrefix(p, ProjectsDir+"/") {
+		return true
 	}
 	return false
 }
@@ -220,7 +230,7 @@ func (s *Service) Tree(ctx context.Context, uid uuid.UUID, section, p string, hi
 // SectionTotals returns the size and the number of files of every section.
 func (s *Service) SectionTotals(ctx context.Context, uid uuid.UUID) (map[string]SectionInfo, error) {
 	out := map[string]SectionInfo{
-		SectionOutput: {}, SectionContext: {}, SectionSkills: {}, SectionOther: {},
+		SectionOutput: {}, SectionContext: {}, SectionSkills: {}, SectionProjects: {}, SectionOther: {},
 	}
 	rows, err := s.Pool.Query(ctx, `SELECT path, size FROM space_files WHERE user_id = $1`, uid)
 	if err != nil {

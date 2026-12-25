@@ -31,8 +31,9 @@ type Conversation struct {
 	ArchivedAt    *time.Time `json:"archivedAt"`
 	CreatedAt     time.Time  `json:"createdAt"`
 	// FTR.NAB.CMN-0002 tech §3: mail topics.
-	Source      string `json:"source"` // chat | email | group
-	UnreadCount int    `json:"unreadCount"`
+	Source      string     `json:"source"` // chat | email | group
+	ProjectID   *uuid.UUID `json:"projectId,omitempty"`
+	UnreadCount int        `json:"unreadCount"`
 	// WritesRequireConfirmation: tools that change data wait for the user (R9).
 	WritesRequireConfirmation bool `json:"writesRequireConfirmation"`
 	userID                    uuid.UUID
@@ -109,11 +110,11 @@ type Message struct {
 // Store is the conversation repository.
 type Store struct{ Pool *pgxpool.Pool }
 
-const convCols = `id, user_id, kind, title, last_message_at, archived_at, created_at, source, unread_count, writes_require_confirmation`
+const convCols = `id, user_id, kind, title, last_message_at, archived_at, created_at, source, project_id, unread_count, writes_require_confirmation`
 
 func scanConv(row pgx.Row) (*Conversation, error) {
 	var c Conversation
-	err := row.Scan(&c.ID, &c.userID, &c.Kind, &c.Title, &c.LastMessageAt, &c.ArchivedAt, &c.CreatedAt, &c.Source, &c.UnreadCount, &c.WritesRequireConfirmation)
+	err := row.Scan(&c.ID, &c.userID, &c.Kind, &c.Title, &c.LastMessageAt, &c.ArchivedAt, &c.CreatedAt, &c.Source, &c.ProjectID, &c.UnreadCount, &c.WritesRequireConfirmation)
 	return &c, err
 }
 
@@ -196,7 +197,12 @@ func (s *Store) AnswerFor(ctx context.Context, userMsgID uuid.UUID) (*Message, e
 
 // CreateTopic creates a topic (R5).
 func (s *Store) CreateTopic(ctx context.Context, uid uuid.UUID, title string) (*Conversation, error) {
-	return scanConv(s.Pool.QueryRow(ctx, `INSERT INTO conversations (user_id, kind, title) VALUES ($1,'topic',$2) RETURNING `+convCols, uid, title))
+	return s.CreateProjectTopic(ctx, uid, title, nil)
+}
+
+// CreateProjectTopic creates a topic bound to a project of the user (FTR.NAB.PRJ-0001 R4).
+func (s *Store) CreateProjectTopic(ctx context.Context, uid uuid.UUID, title string, projectID *uuid.UUID) (*Conversation, error) {
+	return scanConv(s.Pool.QueryRow(ctx, `INSERT INTO conversations (user_id, kind, title, project_id) VALUES ($1,'topic',$2,$3) RETURNING `+convCols, uid, title, projectID))
 }
 
 // Patch renames or archives a topic; the main conversation is never archived.
