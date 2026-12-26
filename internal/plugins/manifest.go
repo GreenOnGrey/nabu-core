@@ -42,6 +42,16 @@ type UIManifest struct {
 	Sections      []Section      `json:"sections"`
 	AdminSections []Section      `json:"adminSections"`
 	Cards         []CardRenderer `json:"cards,omitempty"`
+	ChatNav       []ChatSlot     `json:"chatNav,omitempty"`
+	ChatContext   []ChatSlot     `json:"chatContext,omitempty"`
+}
+
+// ChatSlot is a host slot declared by a plugin in the chat UI (FTR.NAB.PRJ-0001 R2, R9).
+type ChatSlot struct {
+	Key      string `json:"key"`
+	Export   string `json:"export"`
+	Before   string `json:"before,omitempty"`
+	LabelKey string `json:"labelKey,omitempty"`
 }
 
 // CardRenderer is a plugin chat card exported by the UI module (FTR.NAB.DSH-0002).
