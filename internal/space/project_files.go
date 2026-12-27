@@ -326,8 +326,12 @@ func (s *Service) ProjectFileRoutes(r chi.Router) {
 				since = parsed
 			}
 		}
-		rows, err := s.Pool.Query(r.Context(), `SELECT id, path, size, origin, readonly_for_agent, current_revision_id, deleted_at IS NOT NULL, updated_at
-			FROM space_file_entries WHERE user_id = $1 AND project_id = $2 AND updated_at > $3 ORDER BY updated_at LIMIT 500`, p.UserID, pid, since)
+		rows, err := s.Pool.Query(r.Context(), `SELECT e.id, e.path, COALESCE(r.size, 0), e.origin, e.readonly_for_agent,
+			e.current_revision_id, e.deleted_at IS NOT NULL, e.updated_at
+			FROM space_file_entries e
+			LEFT JOIN space_file_revisions r ON r.id = e.current_revision_id
+			WHERE e.user_id = $1 AND e.project_id = $2 AND e.updated_at > $3
+			ORDER BY e.updated_at LIMIT 500`, p.UserID, pid, since)
 		if err != nil {
 			return err
 		}

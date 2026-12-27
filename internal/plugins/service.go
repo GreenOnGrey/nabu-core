@@ -398,7 +398,7 @@ func (s *Service) Available(ctx context.Context, uid uuid.UUID) ([]PublicPlugin,
 		if s.Access != nil && !granted[p.ID] {
 			continue
 		}
-		if len(p.Manifest.UI.Sections) == 0 && len(p.Manifest.UI.ChatNav) == 0 && len(p.Manifest.UI.ChatContext) == 0 && !p.Manifest.UI.ChatPage {
+		if len(p.Manifest.UI.Sections) == 0 && len(p.Manifest.UI.ChatNav) == 0 && len(p.Manifest.UI.ChatContext) == 0 && !p.Manifest.UI.ChatPage && !p.Manifest.UI.ProjectTopics {
 			continue
 		}
 		out = append(out, PublicPlugin{ID: p.ID, Name: p.Name, Version: p.Version, Revision: p.Revision, UI: p.Manifest.UI})
@@ -442,6 +442,46 @@ func (s *Service) SpaceSectionsForUser(ctx context.Context, uid uuid.UUID) []Spa
 		}
 		return out[i].Key < out[j].Key
 	})
+	return out
+}
+
+// SpaceEntryLabels resolves display labels of top-level entries of a plugin
+// Space section through the endpoint declared in the manifest. It returns an
+// empty map when the plugin is unavailable or the endpoint fails.
+func (s *Service) SpaceEntryLabels(ctx context.Context, uid uuid.UUID, section string, entries []string) map[string]string {
+	out := map[string]string{}
+	if len(entries) == 0 {
+		return out
+	}
+	available, err := s.Available(ctx, uid)
+	if err != nil {
+		return out
+	}
+	for _, pub := range available {
+		var endpoint string
+		for _, sec := range pub.UI.SpaceSections {
+			if sec.Key == section && sec.EntryLabels != "" {
+				endpoint = sec.EntryLabels
+				break
+			}
+		}
+		if endpoint == "" {
+			continue
+		}
+		p, err := s.Get(ctx, pub.ID)
+		if err != nil || !p.Enabled || p.Status == "incompatible" {
+			continue
+		}
+		var labels map[string]string
+		if _, err := s.callJSONAs(ctx, p, uid, http.MethodPost, endpoint, map[string]any{"ids": entries}, &labels, 5*time.Second); err != nil {
+			continue
+		}
+		for k, v := range labels {
+			if v != "" {
+				out[k] = v
+			}
+		}
+	}
 	return out
 }
 

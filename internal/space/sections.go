@@ -47,12 +47,13 @@ type SectionInfo struct {
 
 // SectionDef is a plugin-declared Space section (FTR.NAB.PRJ-0001 R8).
 type SectionDef struct {
-	Key      string `json:"key"`
-	Root     string `json:"root"`
-	LabelKey string `json:"labelKey"`
-	Icon     string `json:"icon,omitempty"`
-	Order    int    `json:"order,omitempty"`
-	ReadOnly bool   `json:"readOnly,omitempty"`
+	Key         string `json:"key"`
+	Root        string `json:"root"`
+	LabelKey    string `json:"labelKey"`
+	Icon        string `json:"icon,omitempty"`
+	Order       int    `json:"order,omitempty"`
+	ReadOnly    bool   `json:"readOnly,omitempty"`
+	EntryLabels string `json:"entryLabels,omitempty"`
 }
 
 func (s *Service) extraSections(ctx context.Context, uid *uuid.UUID) []SectionDef {
@@ -203,6 +204,7 @@ func ReadOnly(p string) bool {
 // TreeEntry is one child of a folder in GET /space/tree.
 type TreeEntry struct {
 	Name       string     `json:"name"`
+	Label      string     `json:"label,omitempty"`
 	Path       string     `json:"path"`
 	IsDir      bool       `json:"isDir"`
 	Size       int64      `json:"size"`
@@ -288,7 +290,20 @@ func (s *Service) Tree(ctx context.Context, uid uuid.UUID, section, p string, hi
 		}
 		out = append(out, e)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if p == root && root != "" && s.ExtraSectionEntryLabels != nil && len(out) > 0 {
+		names := make([]string, 0, len(out))
+		for _, e := range out {
+			names = append(names, e.Name)
+		}
+		labels := s.ExtraSectionEntryLabels(ctx, uid, section, names)
+		for i := range out {
+			out[i].Label = labels[out[i].Name]
+		}
+	}
+	return out, nil
 }
 
 // SectionTotals returns the size and the number of files of every section.

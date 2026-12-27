@@ -45,6 +45,9 @@ type UIManifest struct {
 	ChatNav       []ChatSlot     `json:"chatNav,omitempty"`
 	ChatContext   []ChatSlot     `json:"chatContext,omitempty"`
 	ChatPage      bool           `json:"chatPage,omitempty"`
+	// ProjectTopics declares that conversations with projectId belong to this
+	// plugin's navigation and are hidden from the general topics list while active.
+	ProjectTopics bool           `json:"projectTopics,omitempty"`
 	SpaceSections []SpaceSection `json:"spaceSections,omitempty"`
 }
 
@@ -56,6 +59,9 @@ type SpaceSection struct {
 	Icon     string `json:"icon,omitempty"`
 	Order    int    `json:"order,omitempty"`
 	ReadOnly bool   `json:"readOnly,omitempty"`
+	// EntryLabels is an internal plugin endpoint that resolves display labels
+	// for top-level entries of this section: POST {"ids": [...]} -> {id: label}.
+	EntryLabels string `json:"entryLabels,omitempty"`
 }
 
 // ChatSlot is a host slot declared by a plugin in the chat UI (FTR.NAB.PRJ-0001 R2, R9).
@@ -137,6 +143,9 @@ func (m Manifest) Validate(wantID string) error {
 		}
 		if !strings.HasPrefix(s.Root, ".") || strings.ContainsAny(s.Root, "/\\ ") || s.Root == "." || s.Root == ".." {
 			return fmt.Errorf("space section %q has invalid root %q", s.Key, s.Root)
+		}
+		if s.EntryLabels != "" && (!strings.HasPrefix(s.EntryLabels, "/internal/") || strings.Contains(s.EntryLabels, "://") || strings.Contains(s.EntryLabels, "..")) {
+			return fmt.Errorf("space section %q has invalid entryLabels endpoint %q", s.Key, s.EntryLabels)
 		}
 		if spaceKeys[s.Key] || seen[s.Key] {
 			return fmt.Errorf("space section %q is declared twice", s.Key)

@@ -40,6 +40,14 @@ func TestManifestValidate(t *testing.T) {
 	if err := m.Validate("demo"); err != nil {
 		t.Fatalf("chat page manifest rejected: %v", err)
 	}
+	m.UI.SpaceSections = []SpaceSection{{Key: "demo-space", Root: ".demo", LabelKey: "demo.space", EntryLabels: "https://example.test/names"}}
+	if err := m.Validate("demo"); err == nil {
+		t.Fatal("external entryLabels endpoint accepted")
+	}
+	m.UI.SpaceSections[0].EntryLabels = "/internal/v1/demo/names"
+	if err := m.Validate("demo"); err != nil {
+		t.Fatalf("valid entryLabels endpoint rejected: %v", err)
+	}
 }
 
 func TestSecretHash(t *testing.T) {

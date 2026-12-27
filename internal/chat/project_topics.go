@@ -3,6 +3,7 @@ package chat
 import (
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -18,7 +19,8 @@ func (a *API) ProjectTopicRoutes(r chi.Router) {
 		if err != nil {
 			return err
 		}
-		rows, err := a.Pool.Query(r.Context(), `SELECT id, title, archived_at IS NOT NULL FROM conversations
+		rows, err := a.Pool.Query(r.Context(), `SELECT id, title, archived_at IS NOT NULL,
+			COALESCE(last_message_at, created_at), unread_count FROM conversations
 			WHERE user_id = $1 AND project_id = $2 AND kind = 'topic' ORDER BY COALESCE(last_message_at, created_at) DESC`, uid, pid)
 		if err != nil {
 			return err
@@ -29,14 +31,19 @@ func (a *API) ProjectTopicRoutes(r chi.Router) {
 			var id uuid.UUID
 			var title *string
 			var archived bool
-			if err := rows.Scan(&id, &title, &archived); err != nil {
+			var lastMessageAt time.Time
+			var unread int
+			if err := rows.Scan(&id, &title, &archived, &lastMessageAt, &unread); err != nil {
 				return err
 			}
 			t := ""
 			if title != nil {
 				t = *title
 			}
-			items = append(items, map[string]any{"id": id, "title": t, "archived": archived})
+			items = append(items, map[string]any{
+				"id": id, "title": t, "archived": archived,
+				"lastMessageAt": lastMessageAt, "unreadCount": unread,
+			})
 		}
 		httpx.JSON(w, http.StatusOK, items)
 		return rows.Err()
