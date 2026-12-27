@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/GreenOnGrey/nabu-core/internal/apperr"
+	"github.com/GreenOnGrey/nabu-core/internal/platform/events"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/httpx"
 )
 
@@ -20,8 +21,11 @@ func (a *API) ProjectTopicRoutes(r chi.Router) {
 			return err
 		}
 		rows, err := a.Pool.Query(r.Context(), `SELECT id, title, archived_at IS NOT NULL,
-			COALESCE(last_message_at, created_at), unread_count FROM conversations
-			WHERE user_id = $1 AND project_id = $2 AND kind = 'topic' ORDER BY COALESCE(last_message_at, created_at) DESC`, uid, pid)
+			COALESCE(last_message_at, created_at), unread_count,
+			EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = conversations.id
+				AND m.role = 'assistant' AND m.status IN ('pending','streaming')) FROM conversations
+			WHERE user_id = $1 AND project_id = $2 AND kind = 'topic' AND deleted_at IS NULL
+			ORDER BY COALESCE(last_message_at, created_at) DESC`, uid, pid)
 		if err != nil {
 			return err
 		}
@@ -30,10 +34,10 @@ func (a *API) ProjectTopicRoutes(r chi.Router) {
 		for rows.Next() {
 			var id uuid.UUID
 			var title *string
-			var archived bool
+			var archived, busy bool
 			var lastMessageAt time.Time
 			var unread int
-			if err := rows.Scan(&id, &title, &archived, &lastMessageAt, &unread); err != nil {
+			if err := rows.Scan(&id, &title, &archived, &lastMessageAt, &unread, &busy); err != nil {
 				return err
 			}
 			t := ""
@@ -42,7 +46,7 @@ func (a *API) ProjectTopicRoutes(r chi.Router) {
 			}
 			items = append(items, map[string]any{
 				"id": id, "title": t, "archived": archived,
-				"lastMessageAt": lastMessageAt, "unreadCount": unread,
+				"lastMessageAt": lastMessageAt, "unreadCount": unread, "busy": busy,
 			})
 		}
 		httpx.JSON(w, http.StatusOK, items)
@@ -79,12 +83,12 @@ func (a *API) ProjectTopicRoutes(r chi.Router) {
 		if err != nil {
 			return apperr.NotFound("project_topic_not_found", "topic not found")
 		}
-		tag, err := a.Pool.Exec(r.Context(), `DELETE FROM conversations WHERE id = $1 AND user_id = $2 AND project_id = $3 AND kind = 'topic'`, tid, uid, pid)
+		c, err := a.Store.DeleteProjectTopic(r.Context(), uid, pid, tid)
 		if err != nil {
 			return err
 		}
-		if tag.RowsAffected() == 0 {
-			return apperr.NotFound("project_topic_not_found", "topic not found")
+		if a.Events != nil {
+			a.Events.Publish(r.Context(), events.Event{Type: events.ConversationUpdated, UserID: &uid, Data: c})
 		}
 		w.WriteHeader(http.StatusNoContent)
 		return nil

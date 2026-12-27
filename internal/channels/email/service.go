@@ -312,7 +312,7 @@ func (m *Mail) thread(ctx context.Context, uid uuid.UUID, l *Letter, mode string
 	var conv uuid.UUID
 	err := postgres.InTx(ctx, m.Pool, func(tx pgx.Tx) error {
 		err := tx.QueryRow(ctx, `SELECT t.conversation_id FROM email_threads t JOIN conversations c ON c.id = t.conversation_id
-			WHERE c.user_id = $1 AND t.message_ids && $2::text[] LIMIT 1`, uid, append(l.IDs(), l.MessageID)).Scan(&conv) // its own ID: a letter deferred after this step
+			WHERE c.user_id = $1 AND c.deleted_at IS NULL AND t.message_ids && $2::text[] LIMIT 1`, uid, append(l.IDs(), l.MessageID)).Scan(&conv) // its own ID: a letter deferred after this step
 		if postgres.IsNoRows(err) {
 			if err := tx.QueryRow(ctx, `INSERT INTO conversations (user_id, kind, title, source, writes_require_confirmation)
 				VALUES ($1,'topic',$2,'email',true) RETURNING id`, uid, clip(CleanSubject(l.Subject), 120)).Scan(&conv); err != nil {
@@ -340,7 +340,7 @@ func (m *Mail) thread(ctx context.Context, uid uuid.UUID, l *Letter, mode string
 		if err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `UPDATE conversations SET archived_at = NULL WHERE id = $1`, conv)
+		_, err = tx.Exec(ctx, `UPDATE conversations SET archived_at = NULL WHERE id = $1 AND deleted_at IS NULL`, conv)
 		return err
 	})
 	return conv, err
@@ -406,7 +406,7 @@ func (m *Mail) send(ctx context.Context, c Credentials, to []string, msg []byte)
 // MarkUnread counts an unread answer of a topic (ML-11, UI-04).
 func (m *Mail) MarkUnread(ctx context.Context, uid, conv uuid.UUID) error {
 	var n int
-	if err := m.Pool.QueryRow(ctx, `UPDATE conversations SET unread_count = unread_count + 1 WHERE id = $1 RETURNING unread_count`, conv).Scan(&n); err != nil {
+	if err := m.Pool.QueryRow(ctx, `UPDATE conversations SET unread_count = unread_count + 1 WHERE id = $1 AND deleted_at IS NULL RETURNING unread_count`, conv).Scan(&n); err != nil {
 		return err
 	}
 	if m.Events != nil {
