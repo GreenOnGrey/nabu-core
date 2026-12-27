@@ -199,13 +199,21 @@ func errorStatus(err error) int {
 // timeout is the HTTP client limit of the call (the kind timeout of a job, or
 // the gateway timeout of a request).
 func (s *Service) callJSON(ctx context.Context, p *Plugin, method, path string, body any, out any, timeout time.Duration) (int, error) {
+	return s.callJSONToken(ctx, p, s.token(p.ID, uuid.Nil, "internal"), method, path, body, out, timeout)
+}
+
+func (s *Service) callJSONAs(ctx context.Context, p *Plugin, uid uuid.UUID, method, path string, body any, out any, timeout time.Duration) (int, error) {
+	return s.callJSONToken(ctx, p, s.token(p.ID, uid, "user"), method, path, body, out, timeout)
+}
+
+func (s *Service) callJSONToken(ctx context.Context, p *Plugin, token, method, path string, body any, out any, timeout time.Duration) (int, error) {
 	raw, _ := json.Marshal(body)
 	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(p.Endpoint, "/")+path, bytes.NewReader(raw))
 	if err != nil {
 		return 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+s.token(p.ID, uuid.Nil, "internal"))
+	req.Header.Set("Authorization", "Bearer "+token)
 	client := s.HTTPClient
 	if client == nil {
 		client = &http.Client{Timeout: timeoutOf(timeout)}

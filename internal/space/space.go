@@ -89,6 +89,8 @@ type Service struct {
 	ExtraSectionsForUser func(ctx context.Context, uid uuid.UUID) []SectionDef
 	// AllExtraSections returns plugin-declared Space sections regardless of access (for TTL exclusions).
 	AllExtraSections func(ctx context.Context) []SectionDef
+	// ExtraSectionEntryLabels resolves display labels for top-level entries of a plugin section.
+	ExtraSectionEntryLabels func(ctx context.Context, uid uuid.UUID, section string, entries []string) map[string]string
 }
 
 // Key is the S3 key of a file.

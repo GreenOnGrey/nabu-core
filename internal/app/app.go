@@ -203,7 +203,7 @@ func newCore(ctx context.Context, cfg *config.Config) (*core, error) {
 	toSpaceSections := func(in []plugins.SpaceSection) []space.SectionDef {
 		out := make([]space.SectionDef, 0, len(in))
 		for _, s := range in {
-			out = append(out, space.SectionDef{Key: s.Key, Root: s.Root, LabelKey: s.LabelKey, Icon: s.Icon, Order: s.Order, ReadOnly: s.ReadOnly})
+			out = append(out, space.SectionDef{Key: s.Key, Root: s.Root, LabelKey: s.LabelKey, Icon: s.Icon, Order: s.Order, ReadOnly: s.ReadOnly, EntryLabels: s.EntryLabels})
 		}
 		return out
 	}
@@ -212,6 +212,9 @@ func newCore(ctx context.Context, cfg *config.Config) (*core, error) {
 	}
 	c.space.AllExtraSections = func(ctx context.Context) []space.SectionDef {
 		return toSpaceSections(c.plugins.AllSpaceSections(ctx))
+	}
+	c.space.ExtraSectionEntryLabels = func(ctx context.Context, uid uuid.UUID, section string, entries []string) map[string]string {
+		return c.plugins.SpaceEntryLabels(ctx, uid, section, entries)
 	}
 	c.services.PluginAgentRuns = c.plugins.ServiceAgentRuns
 	c.services.PluginAgentStats = c.plugins.ServiceAgentStats
