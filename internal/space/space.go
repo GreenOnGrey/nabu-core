@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -68,6 +69,7 @@ type File struct {
 	SHA256     string    `json:"sha256"`
 	ModifiedAt time.Time `json:"modifiedAt"`
 	ModifiedBy string    `json:"modifiedBy"`
+	ReadOnly   bool      `json:"readOnly,omitempty"`
 }
 
 // Service is the space store.
@@ -156,7 +158,36 @@ func (s *Service) Files(ctx context.Context, uid uuid.UUID, prefix string, page 
 // Manifest lists all files of the space.
 func (s *Service) Manifest(ctx context.Context, uid uuid.UUID) ([]File, error) {
 	l, err := s.Files(ctx, uid, "", httpx.Page{Limit: 100000})
-	return l.Items, err
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.Pool.Query(ctx, `SELECT path FROM space_file_entries
+		WHERE user_id = $1 AND deleted_at IS NULL AND readonly_for_agent`, uid)
+	if err == nil {
+		readOnly := map[string]bool{}
+		for rows.Next() {
+			var p string
+			if rows.Scan(&p) == nil {
+				readOnly[p] = true
+			}
+		}
+		rows.Close()
+		for i := range l.Items {
+			l.Items[i].ReadOnly = readOnly[l.Items[i].Path]
+		}
+	}
+	return l.Items, nil
+}
+
+// projectEntryReadOnly reports whether a project file is read-only for the agent.
+func (s *Service) projectEntryReadOnly(ctx context.Context, uid uuid.UUID, p string) (bool, error) {
+	var ro bool
+	err := s.Pool.QueryRow(ctx, `SELECT readonly_for_agent FROM space_file_entries
+		WHERE user_id = $1 AND path_key = $2 AND deleted_at IS NULL`, uid, strings.ToLower(p)).Scan(&ro)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	return ro, err
 }
 
 // Put stores a file; by is agent or user. The quota counts the new size
@@ -400,7 +431,15 @@ func (s *Service) InternalRoutes(r chi.Router) {
 			return nil
 		}))
 		r.Put("/objects", httpx.Handler(func(w http.ResponseWriter, r *http.Request) error {
-			f, err := s.Put(r.Context(), uidOf(r), r.URL.Query().Get("path"), r.Body, r.ContentLength, "agent")
+			p := r.URL.Query().Get("path")
+			ro, err := s.projectEntryReadOnly(r.Context(), uidOf(r), p)
+			if err != nil {
+				return err
+			}
+			if ro {
+				return apperr.Forbidden("project_file_read_only", "the file is read-only for the agent and the web")
+			}
+			f, err := s.Put(r.Context(), uidOf(r), p, r.Body, r.ContentLength, "agent")
 			if err != nil {
 				return err
 			}
@@ -411,7 +450,15 @@ func (s *Service) InternalRoutes(r chi.Router) {
 			return nil
 		}))
 		r.Delete("/objects", httpx.Handler(func(w http.ResponseWriter, r *http.Request) error {
-			if err := s.Delete(r.Context(), uidOf(r), r.URL.Query().Get("path")); err != nil {
+			p := r.URL.Query().Get("path")
+			ro, err := s.projectEntryReadOnly(r.Context(), uidOf(r), p)
+			if err != nil {
+				return err
+			}
+			if ro {
+				return apperr.Forbidden("project_file_read_only", "the file is read-only for the agent and the web")
+			}
+			if err := s.Delete(r.Context(), uidOf(r), p); err != nil {
 				return err
 			}
 			httpx.NoContent(w)

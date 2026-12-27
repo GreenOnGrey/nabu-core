@@ -3,6 +3,7 @@ package workspace
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
@@ -171,6 +172,52 @@ func execLines(t *testing.T, srv *httptest.Server, body map[string]any) (string,
 		}
 	}
 	return out.String(), final
+}
+
+// FTR.NAB.PRJ-0001 R9/R11/R15: a local project file in read-only mode cannot
+// be written or removed by file tools or bash; bash changes are rolled back.
+func TestWorkspaceProjectReadOnly(t *testing.T) {
+	ws, srv, root := wsServer(t)
+	rel := ".projects/p/a.txt"
+	abs := filepath.Join(root, ".projects", "p", "a.txt")
+	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(abs, []byte("original"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ws.ReadOnlyFile = func(p string) bool { return p == rel }
+	ws.ReadOnlyTree = func(p string) bool { return p == rel || p == ".projects/p" }
+	ws.ReadOnlyPaths = func() []string { return []string{rel} }
+	restored := 0
+	ws.RestoreReadOnly = func(_ context.Context, rels []string) error {
+		restored++
+		if len(rels) != 1 || rels[0] != rel {
+			t.Fatalf("restore paths: %v", rels)
+		}
+		return os.WriteFile(abs, []byte("original"), 0o644)
+	}
+	if r, b := call(t, srv, "/v1/fs/write", "ws-token", map[string]string{"path": rel, "content": b64("changed")}); r.StatusCode != 403 || !strings.Contains(string(b), "project_file_read_only") {
+		t.Fatalf("write read-only: %d %s", r.StatusCode, b)
+	}
+	if r, b := call(t, srv, "/v1/fs/delete", "ws-token", map[string]string{"path": rel}); r.StatusCode != 403 || !strings.Contains(string(b), "project_file_read_only") {
+		t.Fatalf("delete read-only: %d %s", r.StatusCode, b)
+	}
+	if r, b := call(t, srv, "/v1/fs/delete", "ws-token", map[string]string{"path": ".projects/p"}); r.StatusCode != 403 || !strings.Contains(string(b), "project_file_read_only") {
+		t.Fatalf("delete project dir: %d %s", r.StatusCode, b)
+	}
+	if got, _ := os.ReadFile(abs); string(got) != "original" {
+		t.Fatalf("read-only file changed: %q", got)
+	}
+	if runtime.GOOS != "windows" {
+		out, fin := execLines(t, srv, map[string]any{"command": "rm -f " + rel, "cwd": ""})
+		if fin["exitCode"].(float64) == 0 || !strings.Contains(out, "project_file_read_only") || restored == 0 {
+			t.Fatalf("bash delete: %q %v restored=%d", out, fin, restored)
+		}
+		if got, err := os.ReadFile(abs); err != nil || string(got) != "original" {
+			t.Fatalf("bash must restore read-only file: %q %v", got, err)
+		}
+	}
 }
 
 // RLY-17 and the clean environment of commands: the token of the run never

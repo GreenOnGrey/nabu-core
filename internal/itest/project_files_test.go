@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -37,7 +38,7 @@ func TestProjectFileChangesAndSpaceEntryLabels(t *testing.T) {
 		VALUES ($1, $2, 'test/blob', 42, decode('0000000000000000000000000000000000000000000000000000000000000000', 'hex'), 'web')`, revID, entryID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, `UPDATE space_file_entries SET current_revision_id = $1, updated_at = now() WHERE id = $2`, revID, entryID); err != nil {
+	if _, err := pool.Exec(ctx, `UPDATE space_file_entries SET current_revision_id = $1, readonly_for_agent = true, updated_at = now() WHERE id = $2`, revID, entryID); err != nil {
 		t.Fatal(err)
 	}
 
@@ -76,6 +77,31 @@ func TestProjectFileChangesAndSpaceEntryLabels(t *testing.T) {
 
 	if _, err := sp.Put(ctx, uid, fullPath, strings.NewReader("hello"), 5, "system"); err != nil {
 		t.Fatal(err)
+	}
+	manifest, err := sp.Manifest(ctx, uid)
+	if err != nil || len(manifest) != 1 || !manifest[0].ReadOnly {
+		t.Fatalf("manifest = %+v, err=%v", manifest, err)
+	}
+	internalRouter := chi.NewRouter()
+	sp.InternalRoutes(internalRouter)
+	internalSrv := httptest.NewServer(internalRouter)
+	defer internalSrv.Close()
+	sboxToken := signer.Issue(jwt.Claims{Audience: jwt.AudSandbox, Subject: "sandbox", User: uid.String()}, time.Hour)
+	doInternal := func(method, path string) int {
+		req, _ := http.NewRequest(method, internalSrv.URL+path, strings.NewReader("changed"))
+		req.Header.Set("Authorization", "Bearer "+sboxToken)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if status := doInternal(http.MethodPut, "/internal/v1/spaces/"+uid.String()+"/objects?path="+fullPath); status != http.StatusForbidden {
+		t.Fatalf("read-only project PUT = %d", status)
+	}
+	if status := doInternal(http.MethodDelete, "/internal/v1/spaces/"+uid.String()+"/objects?path="+fullPath); status != http.StatusForbidden {
+		t.Fatalf("read-only project DELETE = %d", status)
 	}
 	sp.ExtraSectionsForUser = func(context.Context, uuid.UUID) []space.SectionDef {
 		return []space.SectionDef{{Key: "projects", Root: ".projects", LabelKey: "space.blocks.projects", ReadOnly: true, EntryLabels: "/internal/v1/projects/names"}}
