@@ -713,7 +713,7 @@ func (m *Manager) rank(ctx context.Context, now time.Time, ceiling *int) error {
 	if w < 0 {
 		limit = 100000
 	}
-	rows, err := m.Pool.Query(ctx, `SELECT c.user_id FROM messages m JOIN conversations c ON c.id = m.conversation_id
+	rows, err := m.Pool.Query(ctx, `SELECT c.user_id FROM messages m JOIN conversations c ON c.id = m.conversation_id AND c.deleted_at IS NULL
 		JOIN users u ON u.id = c.user_id AND u.status = 'active'
 		WHERE m.role = 'user' AND m.created_at > $1 AND m.channel NOT LIKE 'task:%'
 		GROUP BY c.user_id ORDER BY count(*) DESC, max(m.created_at) DESC LIMIT $2`, now.Add(-m.Cfg.WarmWindow), limit)

@@ -82,7 +82,7 @@ func (s *Service) clock() time.Time {
 // Required reports whether writes of the conversation need a confirmation.
 func (s *Service) Required(ctx context.Context, conv uuid.UUID) bool {
 	var ok bool
-	_ = s.Pool.QueryRow(ctx, `SELECT writes_require_confirmation FROM conversations WHERE id = $1`, conv).Scan(&ok)
+	_ = s.Pool.QueryRow(ctx, `SELECT writes_require_confirmation FROM conversations WHERE id = $1 AND deleted_at IS NULL`, conv).Scan(&ok)
 	return ok
 }
 

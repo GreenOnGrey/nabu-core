@@ -696,6 +696,25 @@ func (a *API) Routes(r chi.Router, site bool) {
 		httpx.JSON(w, 200, c)
 		return nil
 	}))
+	r.Delete("/conversations/{id}", h(func(w http.ResponseWriter, r *http.Request) error {
+		p, err := httpx.MustPrincipal(r)
+		if err != nil {
+			return err
+		}
+		id, err := convID(r, a, p)
+		if err != nil {
+			return err
+		}
+		c, err := a.Store.DeleteArchived(r.Context(), p.UserID, id)
+		if err != nil {
+			return err
+		}
+		if a.Events != nil {
+			a.Events.Publish(r.Context(), events.Event{Type: events.ConversationUpdated, UserID: &p.UserID, Data: c})
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return nil
+	}))
 	r.Post("/conversations/{id}/read", h(func(w http.ResponseWriter, r *http.Request) error {
 		p, err := httpx.MustPrincipal(r)
 		if err != nil {

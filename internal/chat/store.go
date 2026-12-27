@@ -120,7 +120,7 @@ func scanConv(row pgx.Row) (*Conversation, error) {
 
 // Main returns the main conversation of a user.
 func (s *Store) Main(ctx context.Context, uid uuid.UUID) (*Conversation, error) {
-	c, err := scanConv(s.Pool.QueryRow(ctx, `SELECT `+convCols+` FROM conversations WHERE user_id = $1 AND kind = 'main'`, uid))
+	c, err := scanConv(s.Pool.QueryRow(ctx, `SELECT `+convCols+` FROM conversations WHERE user_id = $1 AND kind = 'main' AND deleted_at IS NULL`, uid))
 	if postgres.IsNoRows(err) {
 		if _, err := s.Pool.Exec(ctx, `INSERT INTO conversations (user_id, kind) VALUES ($1,'main') ON CONFLICT DO NOTHING`, uid); err != nil {
 			return nil, err
@@ -132,7 +132,7 @@ func (s *Store) Main(ctx context.Context, uid uuid.UUID) (*Conversation, error) 
 
 // Get loads a conversation of the user.
 func (s *Store) Get(ctx context.Context, uid, id uuid.UUID) (*Conversation, error) {
-	c, err := scanConv(s.Pool.QueryRow(ctx, `SELECT `+convCols+` FROM conversations WHERE id = $1 AND user_id = $2 AND kind <> 'task'`, id, uid))
+	c, err := scanConv(s.Pool.QueryRow(ctx, `SELECT `+convCols+` FROM conversations WHERE id = $1 AND user_id = $2 AND kind <> 'task' AND deleted_at IS NULL`, id, uid))
 	if postgres.IsNoRows(err) {
 		return nil, apperr.NotFound("not_found", "conversation not found")
 	}
@@ -143,7 +143,7 @@ func (s *Store) Get(ctx context.Context, uid, id uuid.UUID) (*Conversation, erro
 // Used only by the internal plugin chat bridge (FTR.NAB.DSH-0002): public
 // routes keep using Get and never see task conversations.
 func (s *Store) GetIncludingTask(ctx context.Context, uid, id uuid.UUID) (*Conversation, error) {
-	c, err := scanConv(s.Pool.QueryRow(ctx, `SELECT `+convCols+` FROM conversations WHERE id = $1 AND user_id = $2`, id, uid))
+	c, err := scanConv(s.Pool.QueryRow(ctx, `SELECT `+convCols+` FROM conversations WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL`, id, uid))
 	if postgres.IsNoRows(err) {
 		return nil, apperr.NotFound("not_found", "conversation not found")
 	}
@@ -155,7 +155,7 @@ func (s *Store) List(ctx context.Context, uid uuid.UUID, archived bool) ([]Conve
 	if _, err := s.Main(ctx, uid); err != nil {
 		return nil, err
 	}
-	rows, err := s.Pool.Query(ctx, `SELECT `+convCols+` FROM conversations WHERE user_id = $1 AND kind IN ('main','topic')
+	rows, err := s.Pool.Query(ctx, `SELECT `+convCols+` FROM conversations WHERE user_id = $1 AND kind IN ('main','topic') AND deleted_at IS NULL
 		AND (kind = 'main' AND NOT $2 OR kind = 'topic' AND (archived_at IS NOT NULL) = $2)
 		ORDER BY kind = 'main' DESC, COALESCE(last_message_at, created_at) DESC`, uid, archived)
 	if err != nil {
@@ -185,7 +185,8 @@ func (s *Store) CreateKindConversation(ctx context.Context, uid uuid.UUID, kind,
 // AnswerFor returns the assistant answer of a user message (or nil while none
 // has been created yet).
 func (s *Store) AnswerFor(ctx context.Context, userMsgID uuid.UUID) (*Message, error) {
-	m, err := scanMsg(s.Pool.QueryRow(ctx, `SELECT `+msgCols+` FROM messages m WHERE m.reply_to=$1 AND m.role='assistant' ORDER BY m.created_at DESC LIMIT 1`, userMsgID))
+	m, err := scanMsg(s.Pool.QueryRow(ctx, `SELECT `+msgCols+` FROM messages m JOIN conversations c ON c.id = m.conversation_id AND c.deleted_at IS NULL
+		WHERE m.reply_to=$1 AND m.role='assistant' ORDER BY m.created_at DESC LIMIT 1`, userMsgID))
 	if err != nil {
 		if postgres.IsNoRows(err) {
 			return nil, nil
@@ -216,29 +217,90 @@ func (s *Store) Patch(ctx context.Context, uid, id uuid.UUID, title *string, arc
 	}
 	_, err = s.Pool.Exec(ctx, `UPDATE conversations SET title = COALESCE($3, title),
 		archived_at = CASE WHEN $4::boolean IS NULL THEN archived_at WHEN $4 THEN COALESCE(archived_at, now()) ELSE NULL END
-		WHERE id = $1 AND user_id = $2`, id, uid, title, archived)
+		WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL`, id, uid, title, archived)
 	if err != nil {
 		return nil, err
 	}
 	return s.Get(ctx, uid, id)
 }
 
+// DeleteArchived soft-deletes an archived topic of the user
+// (FTR.NAB.CMN-0001 R5). The main conversation and active topics stay.
+func (s *Store) DeleteArchived(ctx context.Context, uid, id uuid.UUID) (*Conversation, error) {
+	c, err := s.Get(ctx, uid, id)
+	if err != nil {
+		return nil, err
+	}
+	if c.Kind == "main" {
+		return nil, apperr.Conflict("main_not_deletable", "the main conversation cannot be deleted")
+	}
+	if c.ArchivedAt == nil {
+		return nil, apperr.Conflict("conversation_not_archived", "only an archived topic can be deleted")
+	}
+	return s.softDeleteConversation(ctx, apperr.NotFound("not_found", "conversation not found"),
+		`UPDATE conversations SET deleted_at = now()
+		WHERE id = $1 AND user_id = $2 AND kind = 'topic' AND archived_at IS NOT NULL AND deleted_at IS NULL
+		RETURNING `+convCols, id, uid)
+}
+
+// DeleteProjectTopic soft-deletes a topic of a project (FTR.NAB.PRJ-0001 R4).
+func (s *Store) DeleteProjectTopic(ctx context.Context, uid, pid, tid uuid.UUID) (*Conversation, error) {
+	return s.softDeleteConversation(ctx, apperr.NotFound("project_topic_not_found", "topic not found"),
+		`UPDATE conversations SET deleted_at = now()
+		WHERE id = $1 AND user_id = $2 AND project_id = $3 AND kind = 'topic' AND deleted_at IS NULL
+		RETURNING `+convCols, tid, uid, pid)
+}
+
+func (s *Store) softDeleteConversation(ctx context.Context, notFound error, query string, args ...any) (*Conversation, error) {
+	var c *Conversation
+	err := postgres.InTx(ctx, s.Pool, func(tx pgx.Tx) error {
+		var err error
+		c, err = scanConv(tx.QueryRow(ctx, query, args...))
+		if postgres.IsNoRows(err) {
+			return notFound
+		}
+		if err != nil {
+			return err
+		}
+		return stopDeletedConversation(ctx, tx, c.ID)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// stopDeletedConversation stops the answer being written and drops the turns
+// of a conversation that is no longer visible (FTR.NAB.CMN-0001 R5).
+func stopDeletedConversation(ctx context.Context, tx pgx.Tx, conv uuid.UUID) error {
+	if _, err := tx.Exec(ctx, `UPDATE messages SET stop_requested_at = COALESCE(stop_requested_at, now())
+		WHERE conversation_id = $1 AND role = 'assistant' AND status IN ('pending','streaming')`, conv); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE messages SET queue = 'cancelled'
+		WHERE conversation_id = $1 AND role = 'user' AND queue = 'waiting'`, conv); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `DELETE FROM agent_queue WHERE conversation_id = $1`, conv)
+	return err
+}
+
 // Read resets the unread counter of a conversation (UI-04).
 func (s *Store) Read(ctx context.Context, uid, id uuid.UUID) error {
-	_, err := s.Pool.Exec(ctx, `UPDATE conversations SET unread_count = 0 WHERE id = $1 AND user_id = $2`, id, uid)
+	_, err := s.Pool.Exec(ctx, `UPDATE conversations SET unread_count = 0 WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL`, id, uid)
 	return err
 }
 
 // Source is the source of a conversation: chat, email or group.
 func (s *Store) Source(ctx context.Context, id uuid.UUID) string {
 	var src string
-	_ = s.Pool.QueryRow(ctx, `SELECT source FROM conversations WHERE id = $1`, id).Scan(&src)
+	_ = s.Pool.QueryRow(ctx, `SELECT source FROM conversations WHERE id = $1 AND deleted_at IS NULL`, id).Scan(&src)
 	return src
 }
 
 // ArchiveIdle archives topics without activity (R5: 14 days, CONV-06).
 func (s *Store) ArchiveIdle(ctx context.Context, after time.Duration) ([]uuid.UUID, error) {
-	rows, err := s.Pool.Query(ctx, `UPDATE conversations SET archived_at = now() WHERE kind = 'topic' AND archived_at IS NULL
+	rows, err := s.Pool.Query(ctx, `UPDATE conversations SET archived_at = now() WHERE kind = 'topic' AND archived_at IS NULL AND deleted_at IS NULL
 		AND COALESCE(last_message_at, created_at) < now() - make_interval(secs => $1) RETURNING user_id`, after.Seconds())
 	if err != nil {
 		return nil, err
@@ -301,8 +363,9 @@ func (s *Store) Messages(ctx context.Context, conv uuid.UUID, page httpx.Page) (
 		cond = ` AND (m.created_at, m.id) < ($3, $4)`
 		args = append(args, page.Cursor.T, page.Cursor.ID)
 	}
-	rows, err := s.Pool.Query(ctx, `SELECT `+msgCols+` FROM messages m WHERE m.conversation_id = $1
-		AND m.queue IS DISTINCT FROM 'cancelled'`+cond+
+	rows, err := s.Pool.Query(ctx, `SELECT `+msgCols+` FROM messages m
+		JOIN conversations c ON c.id = m.conversation_id AND c.deleted_at IS NULL
+		WHERE m.conversation_id = $1 AND m.queue IS DISTINCT FROM 'cancelled'`+cond+
 		` ORDER BY m.created_at DESC, m.id DESC LIMIT $2`, args...)
 	if err != nil {
 		return httpx.List[Message]{}, err
@@ -322,7 +385,7 @@ func (s *Store) Messages(ctx context.Context, conv uuid.UUID, page httpx.Page) (
 // Message loads a message of the user.
 func (s *Store) Message(ctx context.Context, uid, id uuid.UUID) (*Message, error) {
 	m, err := scanMsg(s.Pool.QueryRow(ctx, `SELECT `+msgCols+` FROM messages m JOIN conversations c ON c.id = m.conversation_id
-		WHERE m.id = $1 AND c.user_id = $2`, id, uid))
+		WHERE m.id = $1 AND c.user_id = $2 AND c.deleted_at IS NULL`, id, uid))
 	if postgres.IsNoRows(err) {
 		return nil, apperr.NotFound("not_found", "message not found")
 	}
@@ -362,7 +425,11 @@ func (s *Store) AddQueued(ctx context.Context, conv uuid.UUID, u UserMessage, ma
 	}
 	err = pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
 		// the lock first: the count below then sees the messages of the transactions it waited for
-		if _, err := tx.Exec(ctx, `SELECT 1 FROM conversations WHERE id = $1 FOR UPDATE`, conv); err != nil {
+		var locked int
+		if err := tx.QueryRow(ctx, `SELECT 1 FROM conversations WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`, conv).Scan(&locked); err != nil {
+			if postgres.IsNoRows(err) {
+				return apperr.NotFound("not_found", "conversation not found")
+			}
 			return err
 		}
 		var waiting int
@@ -636,7 +703,7 @@ func (s *Store) upsertCard(ctx context.Context, uid, conv uuid.UUID, includeTask
 // before the plugin stored its conversation binding.
 func (s *Store) UpdateCardsByCardID(ctx context.Context, uid uuid.UUID, pluginID, cardID, cardKey string, payload json.RawMessage, text string) ([]Message, error) {
 	rows, err := s.Pool.Query(ctx, `SELECT m.id FROM messages m JOIN conversations c ON c.id=m.conversation_id
-		WHERE c.user_id=$1 AND m.card->>'cardId'=$2 AND m.card->>'pluginId'=$3
+		WHERE c.user_id=$1 AND c.deleted_at IS NULL AND m.card->>'cardId'=$2 AND m.card->>'pluginId'=$3
 		ORDER BY m.created_at`, uid, cardID, pluginID)
 	if err != nil {
 		return nil, err
@@ -681,7 +748,8 @@ func (s *Store) SetCard(ctx context.Context, id uuid.UUID, card json.RawMessage)
 // Notices of products count up to the last answer: later ones come with the
 // next turn (NoticesForTurn, FTR.NAB.CHAT-0002 arch §4).
 func (s *Store) History(ctx context.Context, conv uuid.UUID, n int) ([]Message, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT `+msgCols+` FROM messages m WHERE m.conversation_id = $1
+	rows, err := s.Pool.Query(ctx, `SELECT `+msgCols+` FROM messages m JOIN conversations c ON c.id = m.conversation_id AND c.deleted_at IS NULL
+		WHERE m.conversation_id = $1
 		AND (m.role IN ('user','assistant') OR m.role = 'notice' AND m.created_at < COALESCE((SELECT max(a.created_at) FROM messages a
 			WHERE a.conversation_id = $1 AND a.role = 'assistant' AND a.status = 'done'), '-infinity'::timestamptz))
 		AND m.created_at > COALESCE((SELECT max(e.created_at) FROM messages e WHERE e.conversation_id = $1 AND e.role = 'event'
@@ -793,7 +861,7 @@ func (s *Store) Cancelled(ctx context.Context, id uuid.UUID) bool {
 func (s *Store) Cancel(ctx context.Context, uid, id uuid.UUID) (uuid.UUID, error) {
 	var conv, owner uuid.UUID
 	err := s.Pool.QueryRow(ctx, `UPDATE messages m SET queue = 'cancelled' FROM conversations c
-		WHERE m.id = $1 AND m.role = 'user' AND m.queue = 'waiting' AND c.id = m.conversation_id AND c.user_id = $2
+		WHERE m.id = $1 AND m.role = 'user' AND m.queue = 'waiting' AND c.id = m.conversation_id AND c.user_id = $2 AND c.deleted_at IS NULL
 		RETURNING m.conversation_id, c.user_id`, id, uid).Scan(&conv, &owner)
 	if postgres.IsNoRows(err) {
 		if _, err := s.Message(ctx, uid, id); err != nil {
@@ -820,6 +888,7 @@ func (s *Store) RequestStop(ctx context.Context, uid, id uuid.UUID, stale time.D
 		status = CASE WHEN m.created_at < now() - make_interval(secs => $3) THEN 'stopped' ELSE m.status END
 		FROM conversations c
 		WHERE m.id = $1 AND m.role = 'assistant' AND m.status IN ('pending','streaming') AND c.id = m.conversation_id AND c.user_id = $2
+		AND c.deleted_at IS NULL
 		RETURNING `+msgCols, id, uid, stale.Seconds()))
 	if postgres.IsNoRows(err) {
 		if _, err := s.Message(ctx, uid, id); err != nil {
@@ -888,6 +957,7 @@ func (s *Store) CloseStale(ctx context.Context, olderThan time.Duration, class, 
 	// an answer waiting for a pod to continue it is alive: the turn is in agent_queue
 	rows, err := s.Pool.Query(ctx, `SELECT m.id, c.user_id FROM messages m JOIN conversations c ON c.id = m.conversation_id
 		WHERE m.role = 'assistant' AND m.status IN ('pending','streaming') AND m.created_at < now() - make_interval(secs => $1)
+		AND c.deleted_at IS NULL
 		AND NOT EXISTS (SELECT 1 FROM agent_queue q WHERE q.resume = m.id)
 		ORDER BY m.created_at LIMIT $2`, olderThan.Seconds(), limit)
 	if err != nil {
@@ -1010,7 +1080,7 @@ type Notice struct {
 func (s *Store) AddNotice(ctx context.Context, uid, conv, clientID uuid.UUID, channel string, n Notice) (m *Message, created bool, err error) {
 	err = postgres.InTx(ctx, s.Pool, func(tx pgx.Tx) error {
 		var ok bool
-		if err := tx.QueryRow(ctx, `SELECT true FROM conversations WHERE id = $1 AND user_id = $2 AND kind <> 'task' AND archived_at IS NULL FOR SHARE`,
+		if err := tx.QueryRow(ctx, `SELECT true FROM conversations WHERE id = $1 AND user_id = $2 AND kind <> 'task' AND archived_at IS NULL AND deleted_at IS NULL FOR SHARE`,
 			conv, uid).Scan(&ok); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return apperr.NotFound("not_found", "conversation not found")
@@ -1042,7 +1112,7 @@ func (s *Store) AddNotice(ctx context.Context, uid, conv, clientID uuid.UUID, ch
 // UnreadCount is the unread counter of a conversation.
 func (s *Store) UnreadCount(ctx context.Context, conv uuid.UUID) int {
 	var n int
-	_ = s.Pool.QueryRow(ctx, `SELECT unread_count FROM conversations WHERE id = $1`, conv).Scan(&n)
+	_ = s.Pool.QueryRow(ctx, `SELECT unread_count FROM conversations WHERE id = $1 AND deleted_at IS NULL`, conv).Scan(&n)
 	return n
 }
 
@@ -1054,7 +1124,8 @@ const MaxTurnNotices = 10
 // that answers with the message answer: those after the last finished answer
 // and after the last reset, at most MaxTurnNotices of the latest, oldest first.
 func (s *Store) NoticesForTurn(ctx context.Context, conv, answer uuid.UUID) ([]Message, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT `+msgCols+` FROM messages m WHERE m.conversation_id = $1 AND m.role = 'notice'
+	rows, err := s.Pool.Query(ctx, `SELECT `+msgCols+` FROM messages m JOIN conversations c ON c.id = m.conversation_id AND c.deleted_at IS NULL
+		WHERE m.conversation_id = $1 AND m.role = 'notice'
 		AND m.created_at > COALESCE((SELECT max(a.created_at) FROM messages a WHERE a.conversation_id = $1 AND a.role = 'assistant'
 			AND a.status = 'done' AND a.id <> $2), '-infinity'::timestamptz)
 		AND m.created_at > COALESCE((SELECT max(e.created_at) FROM messages e WHERE e.conversation_id = $1 AND e.role = 'event'

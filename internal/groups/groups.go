@@ -459,7 +459,7 @@ func (s *Service) checkOwner(ctx context.Context, a *Agent, uid uuid.UUID, admin
 	var member bool
 	if a.DataUserID != nil {
 		_ = s.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM messages m JOIN conversations c ON c.id = m.conversation_id
-			WHERE c.user_id = $1 AND m.role = 'user' AND m.context->'group'->>'authorId' = $2::text)`, *a.DataUserID, uid).Scan(&member)
+			WHERE c.user_id = $1 AND c.deleted_at IS NULL AND m.role = 'user' AND m.context->'group'->>'authorId' = $2::text)`, *a.DataUserID, uid).Scan(&member)
 	}
 	if !member {
 		return apperr.Unprocessable("invalid_owner", "the new owner must be a member of the group who wrote to the agent").With("field", "ownerId")
