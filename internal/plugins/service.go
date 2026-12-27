@@ -406,6 +406,45 @@ func (s *Service) Available(ctx context.Context, uid uuid.UUID) ([]PublicPlugin,
 	return out, nil
 }
 
+// AllSpaceSections returns every installed plugin's declared Space sections;
+// disabled plugins keep their roots excluded from TTL cleanup.
+func (s *Service) AllSpaceSections(ctx context.Context) []SpaceSection {
+	plugins, err := s.List(ctx)
+	if err != nil {
+		return nil
+	}
+	var out []SpaceSection
+	for _, p := range plugins {
+		out = append(out, p.Manifest.UI.SpaceSections...)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Order != out[j].Order {
+			return out[i].Order < out[j].Order
+		}
+		return out[i].Key < out[j].Key
+	})
+	return out
+}
+
+// SpaceSectionsForUser returns Space sections of enabled plugins granted to the user.
+func (s *Service) SpaceSectionsForUser(ctx context.Context, uid uuid.UUID) []SpaceSection {
+	available, err := s.Available(ctx, uid)
+	if err != nil {
+		return nil
+	}
+	var out []SpaceSection
+	for _, p := range available {
+		out = append(out, p.UI.SpaceSections...)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Order != out[j].Order {
+			return out[i].Order < out[j].Order
+		}
+		return out[i].Key < out[j].Key
+	})
+	return out
+}
+
 // AgentPrompts returns the system prompts of the enabled plugins granted to
 // the user (FTR.NAB.PLG-0001): they are added to the instructions of the
 // personal agent while the plugin is active.

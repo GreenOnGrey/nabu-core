@@ -200,6 +200,19 @@ func newCore(ctx context.Context, cfg *config.Config) (*core, error) {
 	}
 	c.plugins = &plugins.Service{Pool: pool, Signer: signer, Access: c.access, Events: pub, Ledger: c.ledger,
 		Services: c.services, Models: c.models, Enabled: cfg.PluginsEnabled, Timeout: cfg.PluginGatewayTimeout, MaxBody: cfg.PluginGatewayMaxBody, Installs: installs}
+	toSpaceSections := func(in []plugins.SpaceSection) []space.SectionDef {
+		out := make([]space.SectionDef, 0, len(in))
+		for _, s := range in {
+			out = append(out, space.SectionDef{Key: s.Key, Root: s.Root, LabelKey: s.LabelKey, Icon: s.Icon, Order: s.Order, ReadOnly: s.ReadOnly})
+		}
+		return out
+	}
+	c.space.ExtraSectionsForUser = func(ctx context.Context, uid uuid.UUID) []space.SectionDef {
+		return toSpaceSections(c.plugins.SpaceSectionsForUser(ctx, uid))
+	}
+	c.space.AllExtraSections = func(ctx context.Context) []space.SectionDef {
+		return toSpaceSections(c.plugins.AllSpaceSections(ctx))
+	}
 	c.services.PluginAgentRuns = c.plugins.ServiceAgentRuns
 	c.services.PluginAgentStats = c.plugins.ServiceAgentStats
 	c.plugins.PostMessage = func(ctx context.Context, uid uuid.UUID, title, text string, card json.RawMessage) error {

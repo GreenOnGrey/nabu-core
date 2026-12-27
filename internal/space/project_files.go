@@ -45,7 +45,7 @@ type projectEntryState struct {
 }
 
 func projectBase(projectID string) string {
-	return ProjectsDir + "/" + projectID
+	return ".projects/" + projectID
 }
 
 func cleanProjectPath(raw string) (string, error) {
@@ -451,7 +451,7 @@ func sourceActor(source string) string {
 }
 
 func projectFileFromSpace(f *File) projectFile {
-	return projectFile{Path: strings.TrimPrefix(f.Path, ProjectsDir+"/"), Name: path.Base(f.Path), Size: f.Size, Origin: "cloud", UpdatedAt: f.ModifiedAt}
+	return projectFile{Path: strings.TrimPrefix(f.Path, ".projects/"), Name: path.Base(f.Path), Size: f.Size, Origin: "cloud", UpdatedAt: f.ModifiedAt}
 }
 
 func joinRel(base, name string) string {
