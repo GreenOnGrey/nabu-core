@@ -66,6 +66,7 @@ type Sandbox struct {
 
 	mu        sync.Mutex
 	known     map[string]entry // what the space has, as of the last sync
+	readOnly  map[string]bool  // project files read-only for the agent
 	lastLocal time.Time        // last time a local change was seen
 }
 
@@ -80,7 +81,7 @@ func New(cfg Config) *Sandbox {
 	if cfg.PullEvery <= 0 {
 		cfg.PullEvery = 15 * time.Second
 	}
-	return &Sandbox{cfg: cfg, http: &http.Client{Timeout: 5 * time.Minute}, known: map[string]entry{}}
+	return &Sandbox{cfg: cfg, http: &http.Client{Timeout: 5 * time.Minute}, known: map[string]entry{}, readOnly: map[string]bool{}}
 }
 
 // Excluded reports whether a path is not synced (SPC-06): directory patterns
@@ -119,9 +120,10 @@ func Excluded(rel string, patterns []string) bool {
 }
 
 type remoteFile struct {
-	Path   string `json:"path"`
-	Size   int64  `json:"size"`
-	SHA256 string `json:"sha256"`
+	Path     string `json:"path"`
+	Size     int64  `json:"size"`
+	SHA256   string `json:"sha256"`
+	ReadOnly bool   `json:"readOnly,omitempty"`
 }
 
 // errObjectMissing is the answer of the api for a manifest entry whose object
@@ -216,7 +218,79 @@ func (s *Sandbox) download(ctx context.Context, f remoteFile) error {
 	}
 	s.mu.Lock()
 	s.known[f.Path] = entry{size: st.Size(), mtime: st.ModTime(), sha: f.SHA256}
+	if f.ReadOnly {
+		s.readOnly[f.Path] = true
+	} else {
+		delete(s.readOnly, f.Path)
+	}
 	s.mu.Unlock()
+	return nil
+}
+
+func (s *Sandbox) isReadOnly(rel string) bool {
+	rel = strings.TrimPrefix(filepath.ToSlash(rel), "./")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.readOnly[rel]
+}
+
+func (s *Sandbox) isReadOnlyTree(rel string) bool {
+	rel = strings.TrimPrefix(filepath.ToSlash(rel), "./")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.readOnly[rel] {
+		return true
+	}
+	for p := range s.readOnly {
+		if strings.HasPrefix(p, rel+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Sandbox) readOnlyPaths() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]string, 0, len(s.readOnly))
+	for p := range s.readOnly {
+		out = append(out, p)
+	}
+	return out
+}
+
+func (s *Sandbox) restoreReadOnly(ctx context.Context, rels []string) error {
+	for _, rel := range rels {
+		resp, err := s.api(ctx, http.MethodGet, "objects", rel, nil, nil)
+		if err != nil {
+			return err
+		}
+		data, rerr := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if rerr != nil {
+			return rerr
+		}
+		dst := filepath.Join(s.cfg.Root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return err
+		}
+		tmp := dst + ".nabu-restore"
+		if err := os.WriteFile(tmp, data, 0o644); err != nil {
+			return err
+		}
+		if err := os.Rename(tmp, dst); err != nil {
+			return err
+		}
+		st, err := os.Stat(dst)
+		if err != nil {
+			return err
+		}
+		sum, _ := fileSHA(dst)
+		s.mu.Lock()
+		s.known[rel] = entry{size: st.Size(), mtime: st.ModTime(), sha: sum}
+		s.readOnly[rel] = true
+		s.mu.Unlock()
+	}
 	return nil
 }
 
@@ -297,12 +371,18 @@ func (s *Sandbox) changes(local map[string]entry) []change {
 	defer s.mu.Unlock()
 	var out []change
 	for p, e := range local {
+		if s.readOnly[p] {
+			continue
+		}
 		k, ok := s.known[p]
 		if !ok || k.size != e.size || !k.mtime.Equal(e.mtime) {
 			out = append(out, change{path: p})
 		}
 	}
 	for p := range s.known {
+		if s.readOnly[p] {
+			continue
+		}
 		if _, ok := local[p]; !ok {
 			out = append(out, change{path: p, deleted: true})
 		}
@@ -329,6 +409,9 @@ func (s *Sandbox) upload(ctx context.Context, cs []change) (int, error) {
 	for _, c := range cs {
 		if n >= s.cfg.Batch {
 			break
+		}
+		if s.isReadOnly(c.path) {
+			continue
 		}
 		n++
 		if c.deleted {
@@ -413,14 +496,32 @@ func (s *Sandbox) pull(ctx context.Context, local map[string]entry) error {
 	for _, f := range m {
 		remote[f.Path] = f
 	}
+	s.mu.Lock()
+	for p, f := range remote {
+		if f.ReadOnly {
+			s.readOnly[p] = true
+		} else {
+			delete(s.readOnly, p)
+		}
+	}
+	s.mu.Unlock()
 	for _, f := range m {
 		if Excluded(f.Path, s.cfg.Exclude) {
 			continue
 		}
 		s.mu.Lock()
 		k, ok := s.known[f.Path]
+		ro := s.readOnly[f.Path]
 		s.mu.Unlock()
 		l, hasLocal := local[f.Path]
+		if ro {
+			if !hasLocal || !ok || l.size != k.size || !l.mtime.Equal(k.mtime) {
+				if err := s.download(ctx, f); err != nil {
+					slog.Warn("pull read-only", "path", f.Path, "err", err)
+				}
+			}
+			continue
+		}
 		if ok && k.sha == f.SHA256 {
 			continue
 		}
@@ -449,6 +550,7 @@ func (s *Sandbox) pull(ctx context.Context, local map[string]entry) error {
 	}
 	for _, p := range gone {
 		delete(s.known, p)
+		delete(s.readOnly, p)
 	}
 	s.mu.Unlock()
 	for _, p := range gone {
@@ -524,7 +626,9 @@ func Run(ctx context.Context, cfg Config) error {
 		}
 	}
 	ws := &workspace.Workspace{Root: cfg.Root, Token: cfg.WorkspaceToken, Env: workspace.SandboxEnv(cfg.Root),
-		OnMissing: s.reportMissing, SpaceWait: !cfg.Ephemeral} // a run of a task has no space_wait (SPC-09)
+		OnMissing: s.reportMissing, SpaceWait: !cfg.Ephemeral,
+		ReadOnlyFile: s.isReadOnly, ReadOnlyTree: s.isReadOnlyTree,
+		ReadOnlyPaths: s.readOnlyPaths, RestoreReadOnly: s.restoreReadOnly} // read-only project files (FTR.NAB.PRJ-0001 R9/R11/R15)
 	if cfg.Ephemeral && cfg.Files {
 		m, err := s.fetchFiles(ctx)
 		if err != nil {

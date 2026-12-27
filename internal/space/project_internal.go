@@ -51,7 +51,11 @@ func (s *Service) ProjectInternalRoutes(r chi.Router) {
 		if mode == "" {
 			mode, status = "read_only", "none"
 		}
-		rows, err := s.Pool.Query(r.Context(), `SELECT path, size, modified_at FROM space_files WHERE user_id = $1 AND path LIKE $2 || '/%'`, uid, base)
+		rows, err := s.Pool.Query(r.Context(), `SELECT f.path, f.size, f.modified_at,
+			COALESCE(e.readonly_for_agent, false)
+			FROM space_files f
+			LEFT JOIN space_file_entries e ON e.user_id = f.user_id AND e.path_key = lower(f.path) AND e.deleted_at IS NULL
+			WHERE f.user_id = $1 AND f.path LIKE $2 || '/%'`, uid, base)
 		if err != nil {
 			return err
 		}
@@ -61,11 +65,12 @@ func (s *Service) ProjectInternalRoutes(r chi.Router) {
 			var p string
 			var size int64
 			var modified any
-			if err := rows.Scan(&p, &size, &modified); err != nil {
+			var readOnly bool
+			if err := rows.Scan(&p, &size, &modified, &readOnly); err != nil {
 				return err
 			}
 			rel := strings.TrimPrefix(p, base+"/")
-			files = append(files, map[string]any{"path": rel, "name": rel, "isDir": false, "size": size, "readonlyForAgent": false})
+			files = append(files, map[string]any{"path": rel, "name": rel, "isDir": false, "size": size, "readonlyForAgent": readOnly})
 		}
 		httpx.JSON(w, http.StatusOK, map[string]any{"projectId": pid, "mountMode": mode, "mountStatus": status, "files": files})
 		return rows.Err()

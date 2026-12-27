@@ -49,6 +49,16 @@ type Workspace struct {
 	Changes func(ctx context.Context) (any, error)
 	// Changed tells whether the working copy changed (FTR.HMR.CMN-0008 R7).
 	Changed func() (bool, error)
+	// ReadOnlyFile reports whether a path is a file read-only for the agent
+	// (a local project file in read-only mode, FTR.NAB.PRJ-0001 R9/R11/R15).
+	ReadOnlyFile func(rel string) bool
+	// ReadOnlyTree reports whether a path is a read-only file or a directory
+	// containing one, so removing a directory cannot bypass the protection.
+	ReadOnlyTree func(rel string) bool
+	// ReadOnlyPaths lists the protected paths (relative to the root).
+	ReadOnlyPaths func() []string
+	// RestoreReadOnly restores protected files changed by a shell command.
+	RestoreReadOnly func(ctx context.Context, rels []string) error
 
 	run    sync.Mutex // one bash at a time; the others wait
 	mu     sync.Mutex
@@ -75,6 +85,30 @@ var ErrContextReadOnly = errors.New("context_read_only")
 // ErrSkillMDReserved is a direct write into SKILL.md of a personal skill:
 // it changes only through skill_save (FTR.NAB.SPC-0001 R6).
 var ErrSkillMDReserved = errors.New("skill_md_reserved")
+
+// ErrProjectReadOnly is a write or removal of a project file that is read-only
+// for the agent (FTR.NAB.PRJ-0001 R9/R11/R15).
+var ErrProjectReadOnly = errors.New("project_file_read_only")
+
+func (w *Workspace) relPath(abs string) string {
+	root, err := filepath.Abs(w.Root)
+	if err != nil {
+		return ""
+	}
+	rel, err := filepath.Rel(filepath.Clean(root), filepath.Clean(abs))
+	if err != nil {
+		return ""
+	}
+	return filepath.ToSlash(rel)
+}
+
+func (w *Workspace) readOnlyFile(abs string) bool {
+	return w.ReadOnlyFile != nil && w.ReadOnlyFile(w.relPath(abs))
+}
+
+func (w *Workspace) readOnlyTree(abs string) bool {
+	return w.ReadOnlyTree != nil && w.ReadOnlyTree(w.relPath(abs))
+}
 
 // inSystemDir reports whether an absolute path of the workspace is inside a
 // system section: .context/ or .skills/, except the personal .skills/own/.
@@ -212,6 +246,8 @@ func (w *Workspace) Handler() http.Handler {
 					wsErr(rw, http.StatusForbidden, "context_read_only", "the connected context is read-only: change it in its repository")
 				case errors.Is(err, ErrSkillMDReserved):
 					wsErr(rw, http.StatusForbidden, "skill_md_reserved", "SKILL.md changes only through skill_save")
+				case errors.Is(err, ErrProjectReadOnly):
+					wsErr(rw, http.StatusForbidden, "project_file_read_only", "the file is read-only for the agent and the web")
 				case errors.Is(err, ErrOutside):
 					wsErr(rw, http.StatusForbidden, "path_outside_workspace", "the path is outside the working copy")
 				case errors.Is(err, fs.ErrNotExist):
@@ -360,6 +396,9 @@ func (w *Workspace) access(rw http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	if req.Write && w.readOnlyFile(p) {
+		return ErrProjectReadOnly
+	}
 	flag := os.O_RDONLY
 	if req.Write {
 		flag = os.O_RDWR
@@ -415,6 +454,9 @@ func (w *Workspace) write(rw http.ResponseWriter, r *http.Request) error {
 	if w.inOwnSkillMD(p) {
 		return ErrSkillMDReserved
 	}
+	if w.readOnlyFile(p) {
+		return ErrProjectReadOnly
+	}
 	b, err := base64.StdEncoding.DecodeString(req.Content)
 	if err != nil {
 		return errors.New("content must be base64")
@@ -437,6 +479,9 @@ func (w *Workspace) remove(rw http.ResponseWriter, r *http.Request) error {
 	if w.inSystemDir(p) {
 		return ErrContextReadOnly
 	}
+	if w.readOnlyTree(p) {
+		return ErrProjectReadOnly
+	}
 	root, err := filepath.Abs(w.Root)
 	if err != nil {
 		return err
@@ -458,6 +503,9 @@ func (w *Workspace) mkdir(rw http.ResponseWriter, r *http.Request) error {
 	}
 	if w.inSystemDir(p) {
 		return ErrContextReadOnly
+	}
+	if w.readOnlyFile(p) {
+		return ErrProjectReadOnly
 	}
 	if err := os.MkdirAll(p, 0o755); err != nil {
 		return err
@@ -687,6 +735,58 @@ func isBinary(b []byte) bool {
 	return false
 }
 
+type readOnlyState struct {
+	rel    string
+	exists bool
+	size   int64
+	mod    time.Time
+}
+
+func (w *Workspace) snapshotReadOnly() []readOnlyState {
+	if w.ReadOnlyPaths == nil {
+		return nil
+	}
+	root, err := filepath.Abs(w.Root)
+	if err != nil {
+		return nil
+	}
+	paths := w.ReadOnlyPaths()
+	out := make([]readOnlyState, 0, len(paths))
+	for _, rel := range paths {
+		st, err := os.Stat(filepath.Join(root, filepath.FromSlash(rel)))
+		if err != nil {
+			out = append(out, readOnlyState{rel: rel})
+			continue
+		}
+		out = append(out, readOnlyState{rel: rel, exists: true, size: st.Size(), mod: st.ModTime()})
+	}
+	return out
+}
+
+func (w *Workspace) changedReadOnly(before []readOnlyState) []string {
+	if len(before) == 0 {
+		return nil
+	}
+	root, err := filepath.Abs(w.Root)
+	if err != nil {
+		return nil
+	}
+	var changed []string
+	for _, b := range before {
+		st, err := os.Stat(filepath.Join(root, filepath.FromSlash(b.rel)))
+		if !b.exists {
+			if err == nil {
+				changed = append(changed, b.rel)
+			}
+			continue
+		}
+		if err != nil || st.Size() != b.size || !st.ModTime().Equal(b.mod) {
+			changed = append(changed, b.rel)
+		}
+	}
+	return changed
+}
+
 // exec runs a shell command in the working copy, streaming its output as
 // NDJSON: {"data": base64}… then {"exitCode": n, "timedOut": bool}.
 func (w *Workspace) exec(rw http.ResponseWriter, r *http.Request) error {
@@ -730,6 +830,7 @@ func (w *Workspace) exec(rw http.ResponseWriter, r *http.Request) error {
 	rw.WriteHeader(http.StatusOK)
 	fl, _ := rw.(http.Flusher)
 	enc := json.NewEncoder(rw)
+	protected := w.snapshotReadOnly()
 	if err := cmd.Start(); err != nil {
 		_ = enc.Encode(map[string]any{"data": base64.StdEncoding.EncodeToString([]byte(err.Error() + "\n")), "exitCode": 127})
 		return nil
@@ -770,6 +871,21 @@ func (w *Workspace) exec(rw http.ResponseWriter, r *http.Request) error {
 	var ee *exec.ExitError
 	if werr != nil && !errors.As(werr, &ee) && code == 0 {
 		code = 1
+	}
+	if changed := w.changedReadOnly(protected); len(changed) > 0 {
+		if w.RestoreReadOnly != nil {
+			rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			_ = w.RestoreReadOnly(rctx, changed)
+			rcancel()
+		}
+		msg := "project_file_read_only: read-only project files cannot be changed or removed: " + strings.Join(changed, ", ") + "\n"
+		_ = enc.Encode(map[string]string{"data": base64.StdEncoding.EncodeToString([]byte(msg))})
+		if fl != nil {
+			fl.Flush()
+		}
+		if code == 0 {
+			code = 1
+		}
 	}
 	timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded)
 	aborted := errors.Is(ctx.Err(), context.Canceled)
