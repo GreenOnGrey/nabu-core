@@ -398,7 +398,7 @@ func (s *Service) Available(ctx context.Context, uid uuid.UUID) ([]PublicPlugin,
 		if s.Access != nil && !granted[p.ID] {
 			continue
 		}
-		if len(p.Manifest.UI.Sections) == 0 {
+		if len(p.Manifest.UI.Sections) == 0 && len(p.Manifest.UI.ChatNav) == 0 && len(p.Manifest.UI.ChatContext) == 0 {
 			continue
 		}
 		out = append(out, PublicPlugin{ID: p.ID, Name: p.Name, Version: p.Version, Revision: p.Revision, UI: p.Manifest.UI})
