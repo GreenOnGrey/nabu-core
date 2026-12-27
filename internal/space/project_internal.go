@@ -100,6 +100,18 @@ func (s *Service) ProjectInternalRoutes(r chi.Router) {
 		if err != nil {
 			return err
 		}
+		// An unmounted project has no local files to protect; a mounted read-only
+		// project protects its local files, while full access clears the lock.
+		if status == "none" {
+			_, err = s.Pool.Exec(r.Context(), `UPDATE space_file_entries SET readonly_for_agent = false
+				WHERE user_id = $1 AND project_id = $2`, uid, pid)
+		} else {
+			_, err = s.Pool.Exec(r.Context(), `UPDATE space_file_entries SET readonly_for_agent = (origin = 'local' AND $3)
+				WHERE user_id = $1 AND project_id = $2`, uid, pid, in.Mode != "full_access")
+		}
+		if err != nil {
+			return err
+		}
 		w.WriteHeader(http.StatusNoContent)
 		return nil
 	}))
