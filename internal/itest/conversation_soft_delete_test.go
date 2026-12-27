@@ -12,7 +12,7 @@ import (
 	"github.com/GreenOnGrey/nabu-core/internal/chat"
 )
 
-// FTR.NAB.CMN-0001 R5, CONV-18, CONV-19; FTR.NAB.PRJ-0001 R4, PRJ-11, PRJ-72.
+// FTR.NAB.CMN-0001 R5; FTR.NAB.PRJ-0001 R4.
 func TestConversationSoftDelete(t *testing.T) {
 	ctx := context.Background()
 	st := &chat.Store{Pool: pool}
