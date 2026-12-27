@@ -44,6 +44,7 @@ type UIManifest struct {
 	Cards         []CardRenderer `json:"cards,omitempty"`
 	ChatNav       []ChatSlot     `json:"chatNav,omitempty"`
 	ChatContext   []ChatSlot     `json:"chatContext,omitempty"`
+	ChatPage      bool           `json:"chatPage,omitempty"`
 	SpaceSections []SpaceSection `json:"spaceSections,omitempty"`
 }
 

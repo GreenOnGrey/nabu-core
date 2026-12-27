@@ -33,6 +33,13 @@ func TestManifestValidate(t *testing.T) {
 	if err := m.Validate("demo"); err == nil {
 		t.Fatal("oversized agent prompt accepted")
 	}
+	m.AgentPrompt = ""
+	m.UI.Sections = nil
+	m.UI.AdminSections = []Section{{Key: "demo-admin", LabelKey: "demo.admin"}}
+	m.UI.ChatPage = true
+	if err := m.Validate("demo"); err != nil {
+		t.Fatalf("chat page manifest rejected: %v", err)
+	}
 }
 
 func TestSecretHash(t *testing.T) {
