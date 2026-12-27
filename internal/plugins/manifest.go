@@ -44,6 +44,17 @@ type UIManifest struct {
 	Cards         []CardRenderer `json:"cards,omitempty"`
 	ChatNav       []ChatSlot     `json:"chatNav,omitempty"`
 	ChatContext   []ChatSlot     `json:"chatContext,omitempty"`
+	SpaceSections []SpaceSection `json:"spaceSections,omitempty"`
+}
+
+// SpaceSection declares an extra section of the personal Space (FTR.NAB.PRJ-0001 R8).
+type SpaceSection struct {
+	Key      string `json:"key"`
+	Root     string `json:"root"`
+	LabelKey string `json:"labelKey"`
+	Icon     string `json:"icon,omitempty"`
+	Order    int    `json:"order,omitempty"`
+	ReadOnly bool   `json:"readOnly,omitempty"`
 }
 
 // ChatSlot is a host slot declared by a plugin in the chat UI (FTR.NAB.PRJ-0001 R2, R9).
@@ -117,6 +128,19 @@ func (m Manifest) Validate(wantID string) error {
 		if strings.HasPrefix(s.Path, "/") && !strings.HasPrefix(s.Path, "/plugins/") && !strings.HasPrefix(s.Path, "/admin/plugins/") {
 			return fmt.Errorf("section %q has a non-plugin path %q", s.Key, s.Path)
 		}
+	}
+	spaceKeys := map[string]bool{}
+	for _, s := range m.UI.SpaceSections {
+		if s.Key == "" || s.LabelKey == "" || s.Root == "" {
+			return errors.New("a space section needs key, root and labelKey")
+		}
+		if !strings.HasPrefix(s.Root, ".") || strings.ContainsAny(s.Root, "/\\ ") || s.Root == "." || s.Root == ".." {
+			return fmt.Errorf("space section %q has invalid root %q", s.Key, s.Root)
+		}
+		if spaceKeys[s.Key] || seen[s.Key] {
+			return fmt.Errorf("space section %q is declared twice", s.Key)
+		}
+		spaceKeys[s.Key] = true
 	}
 	if m.MCP.URL != "" && strings.Contains(m.MCP.URL, "://") {
 		return errors.New("mcp.url must be a relative path")

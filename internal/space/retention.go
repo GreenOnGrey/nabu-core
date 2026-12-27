@@ -60,7 +60,10 @@ func (s *Service) cleanupFiles(ctx context.Context, days int, output, dryRun boo
 	if days <= 0 {
 		return CleanupItem{}, nil
 	}
-	cond := `path NOT LIKE '.pi-output/%' AND path NOT LIKE '.context/%' AND path NOT LIKE '.skills/%' AND path NOT LIKE '.projects/%'`
+	cond := `path NOT LIKE '.pi-output/%' AND path NOT LIKE '.context/%' AND path NOT LIKE '.skills/%'`
+	for _, d := range s.extraSections(ctx, nil) {
+		cond += " AND path NOT LIKE '" + d.Root + "/%'"
+	}
 	if output {
 		cond = `path LIKE '.pi-output/%'`
 	}

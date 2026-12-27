@@ -32,20 +32,87 @@ const (
 	SkillsDir = ".skills"
 	// OwnDir is the personal part of SkillsDir; only the user and the agent write there.
 	OwnDir = SkillsDir + "/own"
-	// ProjectsDir holds the files of projects under .projects/<project id>/.
-	ProjectsDir = ".projects"
 
-	SectionOutput   = "output"
-	SectionContext  = "context"
-	SectionSkills   = "skills"
-	SectionProjects = "projects"
-	SectionOther    = "other"
+	SectionOutput  = "output"
+	SectionContext = "context"
+	SectionSkills  = "skills"
+	SectionOther   = "other"
 )
 
 // SectionInfo is the total of one section for GET /space.
 type SectionInfo struct {
 	Bytes int64 `json:"bytes"`
 	Files int   `json:"files"`
+}
+
+// SectionDef is a plugin-declared Space section (FTR.NAB.PRJ-0001 R8).
+type SectionDef struct {
+	Key      string `json:"key"`
+	Root     string `json:"root"`
+	LabelKey string `json:"labelKey"`
+	Icon     string `json:"icon,omitempty"`
+	Order    int    `json:"order,omitempty"`
+	ReadOnly bool   `json:"readOnly,omitempty"`
+}
+
+func (s *Service) extraSections(ctx context.Context, uid *uuid.UUID) []SectionDef {
+	if uid == nil {
+		if s.AllExtraSections != nil {
+			return s.AllExtraSections(ctx)
+		}
+		return nil
+	}
+	if s.ExtraSectionsForUser != nil {
+		return s.ExtraSectionsForUser(ctx, *uid)
+	}
+	return nil
+}
+
+// SectionDefsForUser lists plugin Space sections granted to the user.
+func (s *Service) SectionDefsForUser(ctx context.Context, uid uuid.UUID) []SectionDef {
+	defs := s.extraSections(ctx, &uid)
+	if defs == nil {
+		return []SectionDef{}
+	}
+	return defs
+}
+
+func (s *Service) rootFor(ctx context.Context, section string, uid *uuid.UUID) (string, bool) {
+	if root, ok := Root(section); ok {
+		return root, true
+	}
+	for _, d := range s.extraSections(ctx, uid) {
+		if d.Key == section {
+			return d.Root, true
+		}
+	}
+	return "", false
+}
+
+func (s *Service) sectionOfPath(ctx context.Context, p string, uid *uuid.UUID) (string, bool) {
+	p = strings.TrimPrefix(path.Clean("/"+p), "/")
+	if section, ok := SectionOf(p); ok {
+		return section, true
+	}
+	for _, d := range s.extraSections(ctx, uid) {
+		if p == d.Root || strings.HasPrefix(p, d.Root+"/") {
+			return d.Key, true
+		}
+	}
+	return SectionOther, false
+}
+
+func (s *Service) readOnlyPath(ctx context.Context, p string, uid *uuid.UUID) bool {
+	p = strings.TrimPrefix(path.Clean("/"+p), "/")
+	if ReadOnly(p) {
+		return true
+	}
+	for _, d := range s.extraSections(ctx, uid) {
+		if d.ReadOnly && (p == d.Root || strings.HasPrefix(p, d.Root+"/")) {
+			return true
+		}
+	}
+	return false
 }
 
 // Retention is the TTL of the space, in days; 0 means "do not clean".
@@ -100,8 +167,6 @@ func Root(section string) (string, bool) {
 		return ContextDir, true
 	case SectionSkills:
 		return SkillsDir, true
-	case SectionProjects:
-		return ProjectsDir, true
 	case SectionOther:
 		return "", true
 	}
@@ -118,8 +183,6 @@ func SectionOf(p string) (string, bool) {
 		return SectionContext, true
 	case p == SkillsDir || strings.HasPrefix(p, SkillsDir+"/"):
 		return SectionSkills, true
-	case p == ProjectsDir || strings.HasPrefix(p, ProjectsDir+"/"):
-		return SectionProjects, true
 	}
 	return SectionOther, false
 }
@@ -133,9 +196,6 @@ func ReadOnly(p string) bool {
 	}
 	if p == SkillsDir || strings.HasPrefix(p, SkillsDir+"/") {
 		return p != OwnDir && !strings.HasPrefix(p, OwnDir+"/")
-	}
-	if p == ProjectsDir || strings.HasPrefix(p, ProjectsDir+"/") {
-		return true
 	}
 	return false
 }
@@ -154,7 +214,8 @@ type TreeEntry struct {
 
 // Tree lists the direct children of a folder of a section.
 func (s *Service) Tree(ctx context.Context, uid uuid.UUID, section, p string, hidden bool) ([]TreeEntry, error) {
-	root, ok := Root(section)
+	uidCopy := uid
+	root, ok := s.rootFor(ctx, section, &uidCopy)
 	if !ok {
 		return nil, apperr.BadRequest("invalid_section", "unknown section")
 	}
@@ -182,6 +243,9 @@ func (s *Service) Tree(ctx context.Context, uid uuid.UUID, section, p string, hi
 	exclude := ""
 	if section == SectionOther {
 		exclude = ` AND path NOT LIKE '.pi-output/%' AND path NOT LIKE '.context/%' AND path NOT LIKE '.skills/%'`
+		for _, d := range s.extraSections(ctx, &uidCopy) {
+			exclude += " AND path NOT LIKE '" + d.Root + "/%'"
+		}
 	}
 	rows, err := s.Pool.Query(ctx, `WITH f AS (
 			SELECT path, size, modified_at, modified_by,
@@ -214,7 +278,7 @@ func (s *Service) Tree(ctx context.Context, uid uuid.UUID, section, p string, hi
 		}
 		e.IsDir = dir
 		e.Path = prefix + e.Name
-		e.ReadOnly = ReadOnly(e.Path)
+		e.ReadOnly = s.readOnlyPath(ctx, e.Path, &uidCopy)
 		e.ModifiedAt = modified
 		if by != nil {
 			e.ModifiedBy = *by
@@ -230,7 +294,10 @@ func (s *Service) Tree(ctx context.Context, uid uuid.UUID, section, p string, hi
 // SectionTotals returns the size and the number of files of every section.
 func (s *Service) SectionTotals(ctx context.Context, uid uuid.UUID) (map[string]SectionInfo, error) {
 	out := map[string]SectionInfo{
-		SectionOutput: {}, SectionContext: {}, SectionSkills: {}, SectionProjects: {}, SectionOther: {},
+		SectionOutput: {}, SectionContext: {}, SectionSkills: {}, SectionOther: {},
+	}
+	for _, d := range s.extraSections(ctx, &uid) {
+		out[d.Key] = SectionInfo{}
 	}
 	rows, err := s.Pool.Query(ctx, `SELECT path, size FROM space_files WHERE user_id = $1`, uid)
 	if err != nil {
@@ -243,7 +310,7 @@ func (s *Service) SectionTotals(ctx context.Context, uid uuid.UUID) (map[string]
 		if err := rows.Scan(&p, &size); err != nil {
 			return nil, err
 		}
-		section, _ := SectionOf(p)
+		section, _ := s.sectionOfPath(ctx, p, &uid)
 		i := out[section]
 		i.Bytes += size
 		i.Files++
@@ -259,7 +326,8 @@ func (s *Service) DeleteTree(ctx context.Context, uid uuid.UUID, p string, recur
 	if err != nil {
 		return 0, err
 	}
-	if ReadOnly(p) && !system {
+	uidCopy := uid
+	if s.readOnlyPath(ctx, p, &uidCopy) && !system {
 		return 0, apperr.Forbidden("space_section_read_only", "the section is managed by Nabu")
 	}
 	rows, err := s.Pool.Query(ctx, `SELECT path FROM space_files WHERE user_id = $1 AND (path = $2 OR path LIKE $2 || '/%')`, uid, p)

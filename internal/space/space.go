@@ -85,6 +85,10 @@ type Service struct {
 	// RelayURL and HTTP reach a running sandbox for folder deletion (FTR.NAB.SPC-0001).
 	RelayURL string
 	HTTP     *http.Client
+	// ExtraSectionsForUser returns plugin-declared Space sections for one user.
+	ExtraSectionsForUser func(ctx context.Context, uid uuid.UUID) []SectionDef
+	// AllExtraSections returns plugin-declared Space sections regardless of access (for TTL exclusions).
+	AllExtraSections func(ctx context.Context) []SectionDef
 }
 
 // Key is the S3 key of a file.
@@ -287,7 +291,7 @@ func (s *Service) Routes(r chi.Router) {
 			return err
 		}
 		httpx.JSON(w, 200, map[string]any{"state": i.State, "usedBytes": i.UsedBytes, "quotaBytes": i.QuotaBytes, "files": i.Files,
-			"lastActivityAt": i.LastActive, "enabled": s.Enabled, "sections": sections, "retention": s.Retention(r.Context())})
+			"lastActivityAt": i.LastActive, "enabled": s.Enabled, "sections": sections, "extraSections": s.SectionDefsForUser(r.Context(), p.UserID), "retention": s.Retention(r.Context())})
 		return nil
 	}))
 	r.Get("/space/files", httpx.Handler(func(w http.ResponseWriter, r *http.Request) error {
