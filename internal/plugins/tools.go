@@ -96,7 +96,7 @@ func (s *Service) pluginTools(ctx context.Context, p *Plugin, uid uuid.UUID, sco
 		out = append(out, mcp.Tool{
 			Name:        t.Name,
 			Description: t.Description,
-			InputSchema: t.InputSchema,
+			InputSchema: normalizeInputSchema(t.InputSchema),
 			ReadOnly:    t.Annotations.ReadOnlyHint,
 			Handler: func(ctx context.Context, g mcp.Grant, args json.RawMessage) (string, error) {
 				// Access is checked again on every call (FTR.NAB.PLG-0001 R4, R5).
@@ -112,6 +112,21 @@ func (s *Service) pluginTools(ctx context.Context, p *Plugin, uid uuid.UUID, sco
 		s.storeTools(p.ID, out)
 	}
 	return out, nil
+}
+
+// normalizeInputSchema guarantees an object inputSchema with properties for
+// every plugin tool: MCP clients drop the whole server tool list when one tool
+// has a null or malformed schema (FTR.NAB.PLG-0001 R5, qa PLG-35).
+func normalizeInputSchema(schema map[string]any) map[string]any {
+	out := make(map[string]any, len(schema)+2)
+	for k, v := range schema {
+		out[k] = v
+	}
+	out["type"] = "object"
+	if _, ok := out["properties"].(map[string]any); !ok {
+		out["properties"] = map[string]any{}
+	}
+	return out
 }
 
 type errHTTP int
