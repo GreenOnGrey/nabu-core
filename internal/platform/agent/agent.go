@@ -205,6 +205,10 @@ type Workspace struct {
 	// (/work in a sandbox); the model is shown it instead of the local one of
 	// Pi. Empty when unknown, as in a workspace of a service client.
 	Root string `json:"root,omitempty"`
+	// ProjectPath is the project working directory relative to Root
+	// (FTR.NAB.PRJ-0001 R14): relative paths and bash start there, while
+	// absolute paths still address the whole workspace.
+	ProjectPath string `json:"projectPath,omitempty"`
 }
 
 // HistoryMessage seeds a session that has no snapshot.

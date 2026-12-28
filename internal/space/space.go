@@ -197,6 +197,15 @@ func (s *Service) Put(ctx context.Context, uid uuid.UUID, p string, r io.Reader,
 	if err != nil {
 		return nil, err
 	}
+	f, err := s.putWithoutNotify(ctx, uid, p, r, size, by)
+	if err != nil {
+		return nil, err
+	}
+	s.changed(ctx, uid)
+	return f, nil
+}
+
+func (s *Service) putWithoutNotify(ctx context.Context, uid uuid.UUID, p string, r io.Reader, size int64, by string) (*File, error) {
 	info, err := s.Info(ctx, uid)
 	if err != nil {
 		return nil, err
@@ -229,7 +238,6 @@ func (s *Service) Put(ctx context.Context, uid uuid.UUID, p string, r io.Reader,
 	if err != nil {
 		return nil, err
 	}
-	s.changed(ctx, uid)
 	return &f, nil
 }
 
@@ -282,7 +290,15 @@ func (s *Service) Delete(ctx context.Context, uid uuid.UUID, p string) error {
 	if err != nil {
 		return err
 	}
-	err = postgres.InTx(ctx, s.Pool, func(tx pgx.Tx) error {
+	if err := s.deleteWithoutNotify(ctx, uid, p); err != nil {
+		return err
+	}
+	s.changed(ctx, uid)
+	return nil
+}
+
+func (s *Service) deleteWithoutNotify(ctx context.Context, uid uuid.UUID, p string) error {
+	err := postgres.InTx(ctx, s.Pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `DELETE FROM space_files WHERE user_id = $1 AND path = $2`, uid, p); err != nil {
 			return err
 		}
@@ -293,7 +309,6 @@ func (s *Service) Delete(ctx context.Context, uid uuid.UUID, p string) error {
 		return err
 	}
 	_ = s.S3.Delete(ctx, Key(uid, p))
-	s.changed(ctx, uid)
 	return nil
 }
 
@@ -431,36 +446,52 @@ func (s *Service) InternalRoutes(r chi.Router) {
 			return nil
 		}))
 		r.Put("/objects", httpx.Handler(func(w http.ResponseWriter, r *http.Request) error {
-			p := r.URL.Query().Get("path")
-			ro, err := s.projectEntryReadOnly(r.Context(), uidOf(r), p)
+			uid := uidOf(r)
+			p, err := CleanPath(r.URL.Query().Get("path"))
+			if err != nil {
+				return err
+			}
+			ro, err := s.projectEntryReadOnly(r.Context(), uid, p)
 			if err != nil {
 				return err
 			}
 			if ro {
 				return apperr.Forbidden("project_file_read_only", "the file is read-only for the agent and the web")
 			}
-			f, err := s.Put(r.Context(), uidOf(r), p, r.Body, r.ContentLength, "agent")
+			f, err := s.putWithoutNotify(r.Context(), uid, p, r.Body, r.ContentLength, "agent")
 			if err != nil {
 				return err
 			}
 			if want := r.Header.Get("X-Sha256"); want != "" && want != f.SHA256 {
 				return apperr.Unprocessable("checksum_mismatch", "the content does not match X-Sha256")
 			}
+			if err := s.recordAgentProjectWrite(r.Context(), uid, p, f); err != nil {
+				return err
+			}
+			s.changed(r.Context(), uid)
 			httpx.JSON(w, 200, f)
 			return nil
 		}))
 		r.Delete("/objects", httpx.Handler(func(w http.ResponseWriter, r *http.Request) error {
-			p := r.URL.Query().Get("path")
-			ro, err := s.projectEntryReadOnly(r.Context(), uidOf(r), p)
+			uid := uidOf(r)
+			p, err := CleanPath(r.URL.Query().Get("path"))
+			if err != nil {
+				return err
+			}
+			ro, err := s.projectEntryReadOnly(r.Context(), uid, p)
 			if err != nil {
 				return err
 			}
 			if ro {
 				return apperr.Forbidden("project_file_read_only", "the file is read-only for the agent and the web")
 			}
-			if err := s.Delete(r.Context(), uidOf(r), p); err != nil {
+			if err := s.deleteWithoutNotify(r.Context(), uid, p); err != nil {
 				return err
 			}
+			if err := s.recordAgentProjectDelete(r.Context(), uid, p); err != nil {
+				return err
+			}
+			s.changed(r.Context(), uid)
 			httpx.NoContent(w)
 			return nil
 		}))

@@ -54,6 +54,8 @@ const NOTE = process.env.NABU_WORKSPACE_NOTE ?? "";
 // The working directory as the commands of the workspace see it (/work); "."
 // when the engine does not know it.
 const ROOT = process.env.NABU_WORKSPACE_ROOT || ".";
+// The project directory of a project topic, relative to ROOT (FTR.NAB.PRJ-0001 R14).
+const PROJECT_PATH = (process.env.NABU_WORKSPACE_PROJECT_PATH || "").replace(/^\/+|\/+$/g, "");
 // Pi advertises the skills it loads in its agent directory; they live in the agent
 // pod, not in the workspace, so read serves them locally (FTR.NAB.CMN-0001 arch §5.1).
 const AGENT_SKILLS = process.env.PI_CODING_AGENT_DIR ? path.resolve(process.env.PI_CODING_AGENT_DIR, "skills") : "";
@@ -77,8 +79,14 @@ class WorkspaceError extends Error {
 function remotePath(localCwd: string, p: string): string {
 	const abs = path.resolve(localCwd, p);
 	const rel = path.relative(localCwd, abs);
-	if (path.isAbsolute(p) && (rel === ".." || rel.startsWith(`..${path.sep}`))) return abs.split(path.sep).join("/");
-	return rel.split(path.sep).join("/");
+	if (path.isAbsolute(p) && (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel))) {
+		return abs.split(path.sep).join("/");
+	}
+	const local = rel.split(path.sep).join("/");
+	if (local === OUTPUT_DIR || local.startsWith(`${OUTPUT_DIR}/`)) return local;
+	if (!PROJECT_PATH) return local;
+	if (!local) return PROJECT_PATH;
+	return path.posix.join(PROJECT_PATH, local);
 }
 
 function inside(root: string, abs: string): boolean {
@@ -122,6 +130,7 @@ const OUTPUT_RULE = `${OUTPUT_DIR} holds the full output of your tools and is cl
 function outputPath(remote: string): boolean {
 	let p = remote;
 	if (ROOT !== "." && (p === ROOT || p.startsWith(`${ROOT}/`))) p = p.slice(ROOT.length).replace(/^\/+/, "");
+	if (PROJECT_PATH && (p === PROJECT_PATH || p.startsWith(`${PROJECT_PATH}/`))) p = p.slice(PROJECT_PATH.length).replace(/^\/+/, "");
 	return p === OUTPUT_DIR || p.startsWith(`${OUTPUT_DIR}/`);
 }
 
@@ -489,8 +498,9 @@ export default function (pi: ExtensionAPI) {
 		if (!remote) return undefined;
 		if (!pruned) {
 			pruned = true;
+			const outputAtRoot = ROOT === "." ? OUTPUT_DIR : `${ROOT}/${OUTPUT_DIR}`;
 			void bashOps(localCwd)
-				.exec(`find ${OUTPUT_DIR} -type f -mmin +${OUTPUT_KEEP_MINUTES} -delete 2>/dev/null; true`, localCwd, { onData: () => { }, timeout: 30 })
+				.exec(`find ${outputAtRoot} -type f -mmin +${OUTPUT_KEEP_MINUTES} -delete 2>/dev/null; true`, localCwd, { onData: () => { }, timeout: 30 })
 				.catch(() => { });
 		}
 		const content = event.content.map((block) => (block.type === "text" ? { ...block, text: block.text.split(local).join(remote) } : block));

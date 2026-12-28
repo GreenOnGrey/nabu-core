@@ -49,6 +49,7 @@ type Claims struct {
 	// User, Conversation, Channel, Run, Task scope MCP and sandbox tokens.
 	User         string `json:"uid,omitempty"`
 	Conversation string `json:"conv,omitempty"`
+	Project      string `json:"prj,omitempty"`
 	Channel      string `json:"ch,omitempty"`
 	Run          string `json:"run,omitempty"`
 	Task         string `json:"task,omitempty"`

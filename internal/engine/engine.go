@@ -39,6 +39,7 @@ import (
 	"github.com/GreenOnGrey/nabu-core/internal/platform/metrics"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/postgres"
 	"github.com/GreenOnGrey/nabu-core/internal/platform/storage"
+	"github.com/GreenOnGrey/nabu-core/internal/plugins"
 	"github.com/GreenOnGrey/nabu-core/internal/services"
 	"github.com/GreenOnGrey/nabu-core/internal/space"
 	"github.com/GreenOnGrey/nabu-core/internal/tasks"
@@ -109,6 +110,9 @@ type Engine struct {
 	Connected func(ctx context.Context, workspaceID string) bool
 	// PluginPrompts returns the prompts of the active plugins of a user (FTR.NAB.PLG-0001).
 	PluginPrompts func(ctx context.Context, uid uuid.UUID) []string
+	// PluginProjectContext returns the project context of a project topic
+	// (FTR.NAB.PRJ-0001 R14); nil — no project context.
+	PluginProjectContext func(ctx context.Context, uid, projectID uuid.UUID) *plugins.AgentProjectContext
 
 	locks sync.Map // conversation → *sync.Mutex
 }
@@ -203,19 +207,34 @@ func (e *Engine) personalRequest(ctx context.Context, u *users.User, conv uuid.U
 	if e.Space != nil && e.Space.Enabled {
 		e.ensureSkillItems(ctx, u.ID, cat)
 	}
+	var project *plugins.AgentProjectContext
+	if conv != uuid.Nil && e.Chat != nil && e.PluginProjectContext != nil {
+		if c, cerr := e.Chat.Get(ctx, u.ID, conv); cerr == nil && c.ProjectID != nil {
+			project = e.PluginProjectContext(ctx, u.ID, *c.ProjectID)
+		}
+	}
+	projectPath := ""
+	workspaceNote := "The working directory is the user's personal space in Nabu: files persist between conversations and the user sees them in the Space section. Paths are relative to its root. " + SpaceNote + e.Sandboxes.ProxyNote(ctx, u.ID)
+	if project != nil {
+		projectPath = plugins.ProjectPath(project.ProjectID, project.Path)
+		workspaceNote = "Your working directory for this project conversation is the project folder " + projectPath +
+			"/ inside the user's personal space in Nabu: relative file paths and bash start there; use absolute paths " +
+			"such as /work/.context/..., /work/.skills/... and /work/... for the rest of the space. " +
+			plugins.ProjectInspectRule + " " + SpaceNote + e.Sandboxes.ProxyNote(ctx, u.ID)
+	}
 	if e.Space.Enabled {
 		wsID := space.WorkspaceID(u.ID)
 		call := e.Signer.Issue(jwt.Claims{Audience: jwt.AudCall, Workspace: wsID}, tokenTTL)
 		secrets = append(secrets, call)
 		req.Workspace = &agent.Workspace{ID: wsID, URL: e.Cfg.RelayInternalURL + "/internal/v1/workspaces/" + wsID, Token: call,
-			Note: "The working directory is the user's personal space in Nabu: files persist between conversations and the user sees them in the Space section. Paths are relative to its root. " + SpaceNote + e.Sandboxes.ProxyNote(ctx, u.ID), Root: space.SandboxRoot}
+			Note: workspaceNote, Root: space.SandboxRoot, ProjectPath: projectPath}
 	}
 	req.Subagents = e.Cfg.Subagents // FTR.NAB.CMN-0009 tech §2.1
 	var pluginPrompts []string
 	if e.PluginPrompts != nil {
 		pluginPrompts = e.PluginPrompts(ctx, u.ID)
 	}
-	p := Persona{User: u, Agent: ag, Spaces: e.Space.Enabled, Now: time.Now(), Catalog: titles, Documents: cat.Documents, Plugins: pluginPrompts}
+	p := Persona{User: u, Agent: ag, Spaces: e.Space.Enabled, Now: time.Now(), Catalog: titles, Documents: cat.Documents, Plugins: pluginPrompts, Project: project}
 	req.SystemAppend = p.Instructions()
 	if card != "" {
 		req.SystemAppend += "\n\n" + card

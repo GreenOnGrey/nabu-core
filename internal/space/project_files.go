@@ -213,7 +213,7 @@ func (s *Service) ProjectFileRoutes(r chi.Router) {
 			return nil
 		}
 		body := http.MaxBytesReader(w, r.Body, s.MaxFile)
-		f, err := s.Put(r.Context(), p.UserID, fullPath, body, r.ContentLength, sourceActor(source))
+		f, err := s.putWithoutNotify(r.Context(), p.UserID, fullPath, body, r.ContentLength, sourceActor(source))
 		if err != nil {
 			return err
 		}
@@ -226,18 +226,11 @@ func (s *Service) ProjectFileRoutes(r chi.Router) {
 		mode := "read_only"
 		_ = s.Pool.QueryRow(r.Context(), `SELECT mode FROM project_workspace_state WHERE project_id = $1 AND user_id = $2`, pid, p.UserID).Scan(&mode)
 		readonly := origin == "local" && mode != "full_access"
-		entryID, oldRev, err := s.upsertProjectEntry(r, p.UserID, pid, fullPath, origin, readonly, state)
+		revID, err := s.appendProjectRevision(r.Context(), p.UserID, pid, fullPath, f, origin, readonly, state, source)
 		if err != nil {
 			return err
 		}
-		sum, _ := hex.DecodeString(f.SHA256)
-		var revID uuid.UUID
-		err = s.Pool.QueryRow(r.Context(), `INSERT INTO space_file_revisions (entry_id, blob_key, size, sha256, base_revision_id, created_by)
-			VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`, entryID, Key(p.UserID, fullPath), f.Size, sum, oldRev, source).Scan(&revID)
-		if err != nil {
-			return err
-		}
-		_, _ = s.Pool.Exec(r.Context(), `UPDATE space_file_entries SET current_revision_id = $1, deleted_at = NULL, updated_at = now() WHERE id = $2`, revID, entryID)
+		s.changed(r.Context(), p.UserID)
 		out := projectFileFromSpace(f)
 		out.Path = relPath
 		out.Origin = origin
@@ -300,12 +293,13 @@ func (s *Service) ProjectFileRoutes(r chi.Router) {
 		if baseRevision != "" && (state == nil || state.Revision == nil || state.Revision.String() != baseRevision) {
 			return apperr.Conflict("file_revision_conflict", "the file has a newer revision")
 		}
-		if err := s.Delete(r.Context(), p.UserID, fullPath); err != nil {
+		if err := s.deleteWithoutNotify(r.Context(), p.UserID, fullPath); err != nil {
 			return err
 		}
 		if state != nil {
 			_, _ = s.Pool.Exec(r.Context(), `UPDATE space_file_entries SET deleted_at = now(), updated_at = now() WHERE id = $1`, state.EntryID)
 		}
+		s.changed(r.Context(), p.UserID)
 		w.WriteHeader(http.StatusNoContent)
 		return nil
 	}))
@@ -435,16 +429,39 @@ func mustPrincipalID(r *http.Request) uuid.UUID {
 	return p.UserID
 }
 
-func (s *Service) upsertProjectEntry(r *http.Request, uid, pid uuid.UUID, fullPath, origin string, readonly bool, state *projectEntryState) (uuid.UUID, *uuid.UUID, error) {
+func (s *Service) upsertProjectEntry(ctx context.Context, uid, pid uuid.UUID, fullPath, origin string, readonly bool, state *projectEntryState) (uuid.UUID, *uuid.UUID, error) {
 	if state == nil {
 		var id uuid.UUID
-		err := s.Pool.QueryRow(r.Context(), `INSERT INTO space_file_entries (user_id, project_id, path, path_key, origin, readonly_for_agent, updated_at)
-			VALUES ($1, $2, $3, $4, $5, $6, now()) ON CONFLICT (user_id, path_key) DO UPDATE SET origin = EXCLUDED.origin,
-			readonly_for_agent = EXCLUDED.readonly_for_agent, updated_at = now() RETURNING id`, uid, pid, fullPath, strings.ToLower(fullPath), origin, readonly).Scan(&id)
+		err := s.Pool.QueryRow(ctx, `INSERT INTO space_file_entries (user_id, project_id, path, path_key, origin, readonly_for_agent, updated_at)
+			VALUES ($1, $2, $3, $4, $5, $6, now()) ON CONFLICT (user_id, path_key) DO UPDATE SET project_id = EXCLUDED.project_id,
+			path = EXCLUDED.path, origin = EXCLUDED.origin, readonly_for_agent = EXCLUDED.readonly_for_agent, updated_at = now() RETURNING id`,
+			uid, pid, fullPath, strings.ToLower(fullPath), origin, readonly).Scan(&id)
 		return id, nil, err
 	}
-	_, err := s.Pool.Exec(r.Context(), `UPDATE space_file_entries SET origin = $1, readonly_for_agent = $2, updated_at = now() WHERE id = $3`, origin, readonly, state.EntryID)
+	_, err := s.Pool.Exec(ctx, `UPDATE space_file_entries SET project_id = $1, path = $2, origin = $3, readonly_for_agent = $4, updated_at = now() WHERE id = $5`,
+		pid, fullPath, origin, readonly, state.EntryID)
 	return state.EntryID, state.Revision, err
+}
+
+func (s *Service) appendProjectRevision(ctx context.Context, uid, pid uuid.UUID, fullPath string, f *File, origin string, readonly bool, state *projectEntryState, source string) (uuid.UUID, error) {
+	entryID, oldRev, err := s.upsertProjectEntry(ctx, uid, pid, fullPath, origin, readonly, state)
+	if err != nil {
+		return uuid.Nil, err
+	}
+	sum, err := hex.DecodeString(f.SHA256)
+	if err != nil {
+		return uuid.Nil, err
+	}
+	var revID uuid.UUID
+	err = s.Pool.QueryRow(ctx, `INSERT INTO space_file_revisions (entry_id, blob_key, size, sha256, base_revision_id, created_by)
+		VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`, entryID, Key(uid, fullPath), f.Size, sum, oldRev, source).Scan(&revID)
+	if err != nil {
+		return uuid.Nil, err
+	}
+	if _, err = s.Pool.Exec(ctx, `UPDATE space_file_entries SET current_revision_id = $1, deleted_at = NULL, updated_at = now() WHERE id = $2`, revID, entryID); err != nil {
+		return uuid.Nil, err
+	}
+	return revID, nil
 }
 
 func sourceActor(source string) string {
