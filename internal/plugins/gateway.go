@@ -29,6 +29,10 @@ func (s *Service) tokenConv(id string, uid uuid.UUID, scope string, conv uuid.UU
 }
 
 func (s *Service) tokenConvTTL(id string, uid uuid.UUID, scope string, conv uuid.UUID, ttl time.Duration) string {
+	return s.tokenConvProjectTTL(id, uid, scope, conv, "", ttl)
+}
+
+func (s *Service) tokenConvProjectTTL(id string, uid uuid.UUID, scope string, conv uuid.UUID, project string, ttl time.Duration) string {
 	c := jwt.Claims{
 		Subject:  scope + ":" + uid.String(),
 		Audience: Audience(id),
@@ -37,6 +41,9 @@ func (s *Service) tokenConvTTL(id string, uid uuid.UUID, scope string, conv uuid
 	}
 	if conv != uuid.Nil {
 		c.Conversation = conv.String()
+	}
+	if project != "" {
+		c.Project = project
 	}
 	return s.Signer.Issue(c, ttl)
 }

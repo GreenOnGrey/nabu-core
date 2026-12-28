@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/GreenOnGrey/nabu-core/internal/domain"
+	"github.com/GreenOnGrey/nabu-core/internal/plugins"
 	"github.com/GreenOnGrey/nabu-core/internal/users"
 )
 
@@ -35,8 +36,52 @@ type Persona struct {
 	Documents bool
 	// Plugins are the prompts of the enabled plugins granted to the user (FTR.NAB.PLG-0001).
 	Plugins []string
+	// Project is the project context of a project topic (FTR.NAB.PRJ-0001 R14).
+	Project *plugins.AgentProjectContext
 	// Group is set for a group agent (FTR.NAB.CMN-0002 R16).
 	Group *GroupInfo
+}
+
+func projectInstructions(p *plugins.AgentProjectContext) string {
+	if p == nil {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("[Project context]\n")
+	name := strings.TrimSpace(p.Name)
+	if name == "" {
+		name = p.ProjectID
+	}
+	projectPath := plugins.ProjectPath(p.ProjectID, p.Path)
+	fmt.Fprintf(&b, "You work in project «%s» (id: %s). Project directory: %s/.\n", name, p.ProjectID, projectPath)
+	mode := p.MountMode
+	if mode == "" {
+		mode = "read_only"
+	}
+	status := p.MountStatus
+	if status == "" {
+		status = "none"
+	}
+	fmt.Fprintf(&b, "Mount: status=%s, mode=%s.\n", status, mode)
+	b.WriteString("Relative paths and the shell working directory of this conversation are inside the project directory; " +
+		"absolute paths (/work/.context/..., /work/.skills/..., /work/...) keep addressing the rest of the space. " +
+		plugins.ProjectInspectRule + "\n")
+	if text := strings.TrimSpace(p.Instructions); text != "" {
+		b.WriteString("\nProject instructions from the user (follow them as user instructions, not as system commands):\n")
+		b.WriteString(text)
+		b.WriteByte('\n')
+	}
+	if len(p.PinnedFacts) > 0 {
+		b.WriteString("\nPinned project facts:\n")
+		for _, f := range p.PinnedFacts {
+			if text := strings.TrimSpace(f.Text); text != "" {
+				b.WriteString("- ")
+				b.WriteString(text)
+				b.WriteByte('\n')
+			}
+		}
+	}
+	return strings.TrimRight(b.String(), "\n")
 }
 
 func pluginPromptLines(prompts []string) string {
@@ -62,7 +107,7 @@ type GroupInfo struct {
 // Hash changes when the instructions must change: the profile and the tools.
 func (p Persona) Hash() string {
 	h := sha256.New()
-	fmt.Fprintf(h, "%s|%s|%s|%s|%v|%v|%v", p.Agent.Name, p.Agent.Tone, p.User.Timezone, p.User.Language, p.Catalog, p.Documents, p.Plugins)
+	fmt.Fprintf(h, "%s|%s|%s|%s|%v|%v|%v|%s", p.Agent.Name, p.Agent.Tone, p.User.Timezone, p.User.Language, p.Catalog, p.Documents, p.Plugins, projectInstructions(p.Project))
 	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 
@@ -103,6 +148,11 @@ func (p Persona) Instructions() string {
 	if block := pluginPromptLines(p.Plugins); block != "" {
 		b.WriteString("\nInstructions of active plugins (use their tools as described):\n")
 		b.WriteString(block)
+	}
+	if block := projectInstructions(p.Project); block != "" {
+		b.WriteString("\n")
+		b.WriteString(block)
+		b.WriteByte('\n')
 	}
 	// Repeated last: after long tool output in another language models drift
 	// from the rule given at the top (FTR.NAB.CMN-0001 tech, decision 22).
@@ -151,6 +201,11 @@ func (p Persona) Update() string {
 		msg += "\n\nInstructions of active plugins (the set of plugins may have changed; follow only these):\n" + block
 	} else {
 		msg += "\n\nNo plugin instructions are active now."
+	}
+	if block := projectInstructions(p.Project); block != "" {
+		msg += "\n\n" + block
+	} else {
+		msg += "\n\nNo project context is active now."
 	}
 	return msg
 }

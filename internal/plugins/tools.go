@@ -137,7 +137,14 @@ func (s *Service) callTool(ctx context.Context, pluginID string, uid, conv uuid.
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
-	req.Header.Set("Authorization", "Bearer "+s.tokenConv(p.ID, uid, "user", conv))
+	project := ""
+	if conv != uuid.Nil && s.Pool != nil {
+		var pid *uuid.UUID
+		if err := s.Pool.QueryRow(ctx, `SELECT project_id FROM conversations WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL`, conv, uid).Scan(&pid); err == nil && pid != nil {
+			project = pid.String()
+		}
+	}
+	req.Header.Set("Authorization", "Bearer "+s.tokenConvProjectTTL(p.ID, uid, "user", conv, project, time.Minute))
 	resp, err := s.client().Do(req)
 	if err != nil {
 		s.auditEvent(ctx, p.ID, &uid, false, name, &p.ID, json.RawMessage(args), http.StatusServiceUnavailable, err.Error())

@@ -15,6 +15,24 @@ func codemodeReq(codemode bool) agent.SessionRequest {
 	}
 }
 
+// FTR.NAB.PRJ-0001 R14 (qa PRJ-79): the workspace receives the project
+// directory of a project topic separately from its root.
+func TestWorkspaceProjectPathEnv(t *testing.T) {
+	req := codemodeReq(false)
+	req.Workspace = &agent.Workspace{ID: "w", URL: "http://relay/ws", Token: "tok", Root: "/work", ProjectPath: ".projects/abc"}
+	env := Env(Layout{Root: "/tmp/session"}, req, Options{})
+	if !slices.Contains(env, "NABU_WORKSPACE_PROJECT_PATH=.projects/abc") {
+		t.Fatalf("project path env is missing: %v", env)
+	}
+	req.Workspace.ProjectPath = ""
+	env = Env(Layout{Root: "/tmp/session"}, req, Options{})
+	for _, item := range env {
+		if len(item) >= len("NABU_WORKSPACE_PROJECT_PATH=") && item[:len("NABU_WORKSPACE_PROJECT_PATH=")] == "NABU_WORKSPACE_PROJECT_PATH=" {
+			t.Fatalf("empty project path must not be passed: %s", item)
+		}
+	}
+}
+
 // MDL-19 (FTR.NAB.CHAT-0001 R8, FTR.NAB.CMN-0001 tech §9):
 // codemode adds the tool to defaultTools and fixes the mode in settings.json.
 func TestSettingsCodemode(t *testing.T) {
