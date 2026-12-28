@@ -71,6 +71,9 @@ func (a *API) ProjectTopicRoutes(r chi.Router) {
 		if err != nil {
 			return err
 		}
+		if a.Events != nil {
+			a.Events.Publish(r.Context(), events.Event{Type: events.ConversationUpdated, UserID: &uid, Data: c})
+		}
 		httpx.JSON(w, http.StatusCreated, map[string]any{"conversationId": c.ID})
 		return nil
 	}))
