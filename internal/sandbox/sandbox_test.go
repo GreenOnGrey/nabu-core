@@ -3,6 +3,7 @@ package sandbox
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -67,6 +68,75 @@ func TestSyncPullsWhileUploading(t *testing.T) {
 			t.Fatalf("the uploaded file did not reach the working copy: manifests %d, uploads %d", pulls.Load(), uploads.Load())
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// FTR.NAB.PRJ-0001 R14 (qa PRJ-84): several files written by the agent (a
+// document result and its Markdown source) must reach the space together; the
+// quiet-period signature must not depend on map iteration order.
+func TestSyncUploadsMultipleChangesAfterQuiet(t *testing.T) {
+	const user = "u1"
+	var mu sync.Mutex
+	uploaded := map[string][]byte{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/internal/v1/spaces/"+user+"/manifest":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode([]remoteFile{})
+		case r.Method == http.MethodPut && r.URL.Path == "/internal/v1/spaces/"+user+"/objects":
+			data, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			uploaded[r.URL.Query().Get("path")] = data
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	root := t.TempDir()
+	paths := []string{"a.md", "b.docx", "c.txt", "d.docx", "e.md", "f.txt", "g.docx", "h.md"}
+	for _, p := range paths {
+		if err := os.WriteFile(filepath.Join(root, p), []byte(p), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := New(Config{UserID: user, Root: root, APIURL: srv.URL, SandboxToken: "t", Quiet: 10 * time.Millisecond, PullEvery: time.Hour})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); s.Sync(ctx) }()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	deadline := time.Now().Add(2500 * time.Millisecond)
+	for {
+		mu.Lock()
+		n := len(uploaded)
+		mu.Unlock()
+		if n == len(paths) {
+			return
+		}
+		if time.Now().After(deadline) {
+			mu.Lock()
+			defer mu.Unlock()
+			t.Fatalf("only %d of %d files uploaded: %v", n, len(paths), uploaded)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestSignatureIsStableForMultipleChanges(t *testing.T) {
+	local := map[string]entry{
+		"b.docx": {size: 2, mtime: time.Unix(1, 0)},
+		"a.md":   {size: 1, mtime: time.Unix(2, 0)},
+	}
+	one := signature([]change{{path: "b.docx"}, {path: "a.md"}}, local)
+	two := signature([]change{{path: "a.md"}, {path: "b.docx"}}, local)
+	if one != two || one == "" {
+		t.Fatalf("signature depends on order: %q vs %q", one, two)
 	}
 }
 

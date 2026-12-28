@@ -21,6 +21,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -387,6 +388,7 @@ func (s *Sandbox) changes(local map[string]entry) []change {
 			out = append(out, change{path: p, deleted: true})
 		}
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].path < out[j].path })
 	return out
 }
 
@@ -603,8 +605,10 @@ func (s *Sandbox) Sync(ctx context.Context) {
 }
 
 func signature(cs []change, local map[string]entry) string {
+	ordered := append([]change(nil), cs...)
+	sort.Slice(ordered, func(i, j int) bool { return ordered[i].path < ordered[j].path })
 	var b bytes.Buffer
-	for _, c := range cs {
+	for _, c := range ordered {
 		e := local[c.path]
 		fmt.Fprintf(&b, "%s|%v|%d|%d;", c.path, c.deleted, e.size, e.mtime.UnixNano())
 	}
