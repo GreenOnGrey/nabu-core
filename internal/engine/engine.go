@@ -569,6 +569,9 @@ type collector struct {
 	stall                *stallDetector
 	stallKind            string
 	stalled, stalledTool string
+	stopReason           string
+	outputTokens         int64
+	reasoningTokens      int64
 	wrapup               bool
 	abort                func()
 	// The silence watchdog (FTR.NAB.CMN-0010 R10): the moment of the last
@@ -723,6 +726,8 @@ func (c *collector) handle(ev agent.Event) {
 		c.compactions = append(c.compactions, ev)
 	case agent.EventContext:
 		c.contextTokens, c.contextWindow = ev.ContextTokens, ev.ContextWindow
+	case agent.EventSettled:
+		c.stopReason, c.outputTokens, c.reasoningTokens = ev.StopReason, ev.OutputTokens, ev.ReasoningTokens
 	}
 }
 
@@ -1031,9 +1036,16 @@ func (e *Engine) HandleInbound(ctx context.Context, key, value []byte) error {
 	switch {
 	case e.Chat.Source(ctx, in.ConversationID) == "email":
 		// R8: a letter in the thread when the bot was the only recipient,
-		// otherwise the topic with an unread mark; a failure stays in the topic.
-		if e.Mail != nil && status == "done" {
-			if err := e.Mail.Reply(context.WithoutCancel(ctx), u.ID, in.ConversationID, res.text, e.outFiles(u.ID, final.Attachments), started); err != nil {
+		// otherwise the topic with an unread mark; a failure goes by letter too
+		// so the user sees what happened without opening the site.
+		if e.Mail != nil && (status == "done" || status == "failed") {
+			text := res.text
+			files := e.outFiles(u.ID, final.Attachments)
+			if status == "failed" {
+				text = errorText(u.Language, res.errClass)
+				files = nil
+			}
+			if err := e.Mail.Reply(context.WithoutCancel(ctx), u.ID, in.ConversationID, text, files, started); err != nil {
 				slog.WarnContext(ctx, "mail reply", "conversation", in.ConversationID, "err", err)
 			}
 		}
@@ -1071,6 +1083,16 @@ func channelLabel(ch string) string {
 // retryable: every failed answer keeps «Retry» (R30); after an
 // administrator fixes the connection the retry succeeds (CONV-09).
 func retryable(string) bool { return true }
+
+// emptyAnswerClass is the class of a turn that ended without visible text,
+// tool steps and attachments: an exhausted output limit is told apart from
+// other empty answers (FTR.NAB.CMN-0001 R21).
+func emptyAnswerClass(stopReason string) string {
+	if stopReason == "length" {
+		return string(agent.ErrOutputLimit)
+	}
+	return string(agent.ErrEmptyAnswer)
+}
 
 // closeAnswer closes an answer that no turn writes any more (FTR.NAB.CHAT-0004
 // R13): the user sees the failure and the Retry button, and the conversation
@@ -1523,6 +1545,19 @@ func (e *Engine) personalTurn(ctx context.Context, lease *agentpods.Lease, asked
 	case err != nil:
 		res.errClass, res.errText = operatorClass(err), operatorText(err)
 	}
+	if res.errClass == "" && res.stalled == "" && !res.podLost && strings.TrimSpace(res.text) == "" && len(res.steps) == 0 {
+		hasAttachments := false
+		if m, merr := e.Chat.Message(ctx, u.ID, msgID); merr == nil && len(m.Attachments) > 0 {
+			hasAttachments = true
+		}
+		if !hasAttachments {
+			res.errClass = emptyAnswerClass(col.stopReason)
+			res.errText = fmt.Sprintf("stopReason=%s output=%d reasoning=%d", col.stopReason, col.outputTokens, col.reasoningTokens)
+			slog.WarnContext(ctx, "empty model answer", "agent", b.persona.Agent.Name, "model", b.model.ModelID,
+				"channel", ch, "stop_reason", col.stopReason, "output_tokens", col.outputTokens,
+				"reasoning_tokens", col.reasoningTokens, "error_class", res.errClass)
+		}
+	}
 	return res
 }
 
@@ -1774,6 +1809,8 @@ var errorTexts = map[string]map[string]string{
 		"user_blocked":         "Access to the agent is closed for your account.",
 		"no_models_granted":    "No model is available to you — ask an administrator.",
 		"skill_unavailable":    "The skill is not available in this conversation — pick it again from the list.",
+		"output_limit":         "The model used up its output limit and returned no answer. Please try again or choose another model.",
+		"empty_answer":         "The model returned no answer. Please try again.",
 	},
 	"ru": {
 		"insufficient_balance": "У провайдера моделей закончился баланс. Его должен пополнить администратор.",
@@ -1791,6 +1828,8 @@ var errorTexts = map[string]map[string]string{
 		"user_blocked":         "Доступ к агенту для вашей учётной записи закрыт.",
 		"no_models_granted":    "Вам не доступна ни одна модель — обратитесь к администратору.",
 		"skill_unavailable":    "Скилл недоступен в этом разговоре — выберите его заново из списка.",
+		"output_limit":         "Модель исчерпала лимит вывода и не вернула ответ. Повторите запрос или выберите другую модель.",
+		"empty_answer":         "Модель не вернула ответ. Повторите запрос.",
 	},
 }
 

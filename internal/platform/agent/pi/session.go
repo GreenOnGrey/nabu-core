@@ -197,7 +197,8 @@ func (s *Session) Prompt(ctx context.Context, p agent.PromptRequest, emit func(a
 		s.usage(ctx, emit)
 		if res.err == nil {
 			s.contextFill(ctx, emit)
-			emit(agent.Event{Type: agent.EventSettled})
+			emit(agent.Event{Type: agent.EventSettled, StopReason: res.stopReason,
+				OutputTokens: res.outputTokens, ReasoningTokens: res.reasoningTokens})
 			return nil
 		}
 		if res.err.Class == agent.ErrContextOverflow && !compacted {
@@ -214,7 +215,19 @@ func (s *Session) Prompt(ctx context.Context, p agent.PromptRequest, emit func(a
 }
 
 type runResult struct {
-	err *agent.Classified // the run ended with a provider error
+	err             *agent.Classified // the run ended with a provider error
+	stopReason      string            // stopReason of the last assistant message
+	outputTokens    int64
+	reasoningTokens int64
+}
+
+// stopMeta extracts the stop reason and the token use of an assistant message:
+// an output limit leaves the turn with reasoning tokens but no visible text.
+func stopMeta(m pirpc.Message) (string, int64, int64) {
+	if m.Usage == nil {
+		return m.StopReason, 0, 0
+	}
+	return m.StopReason, m.Usage.Output, m.Usage.Reasoning
 }
 
 // run performs one prompt and translates Pi's events.
@@ -260,6 +273,7 @@ func (s *Session) run(ctx context.Context, p pirpc.PromptParams, emit func(agent
 			if me.Message.Role != "assistant" {
 				return
 			}
+			res.stopReason, res.outputTokens, res.reasoningTokens = stopMeta(me.Message)
 			switch me.Message.StopReason {
 			case "error":
 				lastErr = me.Message.ErrorMessage

@@ -352,16 +352,43 @@ func (s *Service) runJob(ctx context.Context, j Job) {
 	_, _ = s.Pool.Exec(context.WithoutCancel(ctx), `UPDATE plugin_job_runs SET state=$2, finished_at=now(), error=$3 WHERE run_id=$1`,
 		runID, map[bool]string{true: "ok", false: "error"}[okRun], nilIfEmpty(errText))
 	if !okRun {
-		if attempt < jk.MaxAttempts {
-			_, _ = s.Pool.Exec(ctx, `UPDATE plugin_jobs SET next_run_at=now() + interval '1 minute', updated_at=now() WHERE id=$1 AND state='active'`, j.ID)
-		} else {
+		state, next := failureSchedule(j, attempt, jk.MaxAttempts, time.Now())
+		switch {
+		case state == "error":
 			_, _ = s.Pool.Exec(ctx, `UPDATE plugin_jobs SET state='error', updated_at=now() WHERE id=$1`, j.ID)
+		case next != nil:
+			_, _ = s.Pool.Exec(ctx, `UPDATE plugin_jobs SET state='active', next_run_at=$2, updated_at=now() WHERE id=$1`, j.ID, *next)
+		default:
+			_, _ = s.Pool.Exec(ctx, `UPDATE plugin_jobs SET state='active', next_run_at=now() + interval '1 minute', updated_at=now() WHERE id=$1 AND state='active'`, j.ID)
 		}
 	}
 	s.auditJob(ctx, p.ID, j.UserID, j.Kind, j.ID, runID, okRun, errText)
 	if s.OnJobHook != nil {
 		s.OnJobHook(ctx, p.ID, j.Kind, okRun)
 	}
+}
+
+// failureSchedule decides the state and the next run of a failed job: a
+// one-time job goes to error after maxAttempts, a recurring job stays active
+// and is scheduled for its next occurrence (FTR.NAB.PLG-0001 R7).
+func failureSchedule(j Job, attempt, maxAttempts int, now time.Time) (string, *time.Time) {
+	if j.Schedule == nil || *j.Schedule == "" {
+		if attempt < maxAttempts {
+			return "active", nil
+		}
+		return "error", nil
+	}
+	if attempt < maxAttempts {
+		return "active", nil
+	}
+	tz := ""
+	if j.Timezone != nil {
+		tz = *j.Timezone
+	}
+	if next, err := nextRunIn(*j.Schedule, now, tz); err == nil {
+		return "active", &next
+	}
+	return "active", nil
 }
 
 func nilIfEmpty(s string) *string {

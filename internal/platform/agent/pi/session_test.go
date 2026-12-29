@@ -1,6 +1,10 @@
 package pi
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/GreenOnGrey/nabu-core/pkg/pirpc"
+)
 
 // A direct call of a tool outside the turn's set is recognized as Pi's
 // fallback or as a hint of the nabu-workspace extension's directCallError.
@@ -41,5 +45,17 @@ func TestStderrSummary(t *testing.T) {
 	}
 	if got := stderrSummary(""); got != "" {
 		t.Fatalf("empty summary %q", got)
+	}
+}
+
+// FTR.NAB.CMN-0001 R21: an output limit reaches the turn with its tokens.
+func TestStopMeta(t *testing.T) {
+	reason, output, reasoning := stopMeta(pirpc.Message{StopReason: "length", Usage: &pirpc.Usage{Output: 16000, Reasoning: 15999}})
+	if reason != "length" || output != 16000 || reasoning != 15999 {
+		t.Fatalf("stopMeta = %q %d %d", reason, output, reasoning)
+	}
+	reason, output, reasoning = stopMeta(pirpc.Message{StopReason: "stop"})
+	if reason != "stop" || output != 0 || reasoning != 0 {
+		t.Fatalf("stopMeta without usage = %q %d %d", reason, output, reasoning)
 	}
 }
