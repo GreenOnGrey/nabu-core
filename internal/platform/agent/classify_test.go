@@ -46,6 +46,9 @@ func TestClassBehaviour(t *testing.T) {
 	if !ErrRateLimit.Retryable() || !ErrUnavailable.Retryable() {
 		t.Fatal("transient errors are retryable")
 	}
+	if !ErrOutputLimit.Retryable() || !ErrEmptyAnswer.Retryable() {
+		t.Fatal("empty answers and output limits must be retryable")
+	}
 	if !ErrInsufficientBalance.ConnectionProblem() || !ErrAuth.ConnectionProblem() || ErrRateLimit.ConnectionProblem() {
 		t.Fatal("connection problems")
 	}

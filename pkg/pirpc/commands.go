@@ -92,6 +92,7 @@ type SessionStats struct {
 type Usage struct {
 	Input       int64 `json:"input"`
 	Output      int64 `json:"output"`
+	Reasoning   int64 `json:"reasoning,omitempty"`
 	CacheRead   int64 `json:"cacheRead"`
 	CacheWrite  int64 `json:"cacheWrite"`
 	TotalTokens int64 `json:"totalTokens"`

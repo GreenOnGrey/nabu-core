@@ -41,12 +41,18 @@ const (
 	// FTR.NAB.CMN-0003 tech §6.4): the class told «unavailable» before, and an administrator read it as a model
 	// that was down instead of a batch that did not fit.
 	ErrTimeout ErrorClass = "timeout"
+	// ErrOutputLimit is an empty visible answer because the model exhausted its
+	// output tokens on reasoning (stopReason=length).
+	ErrOutputLimit ErrorClass = "output_limit"
+	// ErrEmptyAnswer is a completed turn with no visible answer, tool steps or attachments.
+	ErrEmptyAnswer ErrorClass = "empty_answer"
 )
 
 // Retryable reports whether the user may retry later without an
 // administrator fixing the connection.
 func (c ErrorClass) Retryable() bool {
-	return c == ErrRateLimit || c == ErrUnavailable || c == ErrAgentCrashed || c == ErrContextOverflow || c == ErrTimeout
+	return c == ErrRateLimit || c == ErrUnavailable || c == ErrAgentCrashed || c == ErrContextOverflow || c == ErrTimeout ||
+		c == ErrOutputLimit || c == ErrEmptyAnswer
 }
 
 // Cost is a price in US dollars per million tokens.
@@ -363,10 +369,16 @@ type Event struct {
 	// Aborted marks a settled run stopped by abort: the stream still ends normally.
 	Aborted bool `json:"aborted,omitempty"`
 	// Auto marks a compaction the harness made itself (FTR.NAB.CHAT-0001 R2).
-	Auto          bool           `json:"auto,omitempty"`
-	ContextTokens int64          `json:"contextTokens,omitempty"`
-	ContextWindow int64          `json:"contextWindow,omitempty"`
-	Subagent      *SubagentState `json:"subagent,omitempty"`
+	Auto          bool  `json:"auto,omitempty"`
+	ContextTokens int64 `json:"contextTokens,omitempty"`
+	ContextWindow int64 `json:"contextWindow,omitempty"`
+	// StopReason of the last assistant message and its output/reasoning tokens
+	// (settled event): the turn result uses them to tell an empty answer from
+	// an output limit (FTR.NAB.CMN-0001 R21).
+	StopReason      string         `json:"stopReason,omitempty"`
+	OutputTokens    int64          `json:"outputTokens,omitempty"`
+	ReasoningTokens int64          `json:"reasoningTokens,omitempty"`
+	Subagent        *SubagentState `json:"subagent,omitempty"`
 	// Of marks a tool call or result of a subagent, "<call>/<task>": the
 	// worker audits it (FTR.NAB.CMN-0009 R9), the answer does not show it.
 	Of string `json:"of,omitempty"`
